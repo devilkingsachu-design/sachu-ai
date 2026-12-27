@@ -1,0 +1,550 @@
+import { useState } from 'react';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Loader2,
+  Mic,
+  Smartphone,
+  Sparkles,
+  SunMedium,
+  Trash2,
+} from 'lucide-react';
+import { BRANDING, GEMINI_MODELS } from '../config/branding';
+import { validateApiKey } from '../services/aiClient';
+import type { AIProvider, GeminiModelId, StoredSettings } from '../types/assistant';
+import { PermissionHub } from './PermissionHub';
+
+interface EvoHomeSettingsProps {
+  settings: StoredSettings;
+  onUpdateSettings: (patch: Partial<StoredSettings>) => void;
+  onClearKeys: () => void;
+  onBack: () => void;
+  onNotice: (message: string) => void;
+  onRunDailyBriefing: () => void;
+}
+
+/**
+ * Full-screen "SACHU EVO HOME" management & settings interface.
+ */
+export function EvoHomeSettings({
+  settings,
+  onUpdateSettings,
+  onClearKeys,
+  onBack,
+  onNotice,
+  onRunDailyBriefing,
+}: EvoHomeSettingsProps) {
+  const [activeTab, setActiveTab] = useState<'devices' | 'settings'>('settings');
+  const [showGeminiKey, setShowGeminiKey] = useState(false);
+  const [showOpenRouterKey, setShowOpenRouterKey] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    savedInPreview?: boolean;
+  } | null>(null);
+
+  const handleSetDefaultAssistant = () => {
+    if (window.AndroidBridge?.setDefaultAssistant) {
+      window.AndroidBridge.setDefaultAssistant();
+    } else {
+      onNotice('Available inside the Android APK wrapper. Open Settings -> Default apps -> Digital assistant app.');
+    }
+  };
+
+  const handleToggleFloatingOrb = () => {
+    const next = !settings.floatingOrbEnabled;
+    onUpdateSettings({ floatingOrbEnabled: next });
+    window.AndroidBridge?.toggleFloatingOrb(next);
+    if (!window.AndroidBridge) {
+      onNotice(next ? 'Interactive browser orb preview enabled.' : 'Floating orb preview disabled.');
+    }
+  };
+
+  const handleSetLiveWallpaper = () => {
+    if (window.AndroidBridge?.setLiveWallpaper) {
+      window.AndroidBridge.setLiveWallpaper();
+    } else {
+      onNotice('Install the Android APK from /android-wrapper to apply the Quantum Core Live Wallpaper.');
+    }
+  };
+
+  const handleTestConnection = async () => {
+    const provider: AIProvider = settings.provider;
+    const key = provider === 'gemini' ? settings.geminiKey : settings.openRouterKey;
+    setTesting(true);
+    setTestResult(null);
+    const res = await validateApiKey(provider, key, settings.geminiModel);
+    setTesting(false);
+    setTestResult(res);
+  };
+
+  const handleClear = () => {
+    setTestResult(null);
+    onClearKeys();
+  };
+
+  return (
+    <div className="fixed inset-0 z-30 flex flex-col bg-black text-white">
+      {/* Header */}
+      <header className="shrink-0 border-b border-white/10 bg-[#05070A] px-4 pt-5 sm:px-6">
+        <div className="mx-auto flex max-w-2xl items-center gap-3 pb-4">
+          <button
+            type="button"
+            onClick={onBack}
+            aria-label="Back to assistant"
+            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-[#0E1218] text-slate-200 transition-colors hover:border-white/25 hover:text-white"
+          >
+            <ArrowLeft className="h-4 w-4" />
+          </button>
+          <h1 className="text-sm font-semibold tracking-[0.22em] text-white sm:text-base">
+            {BRANDING.EVO_HOME_TITLE}
+          </h1>
+        </div>
+
+        {/* Tabs */}
+        <div className="mx-auto flex max-w-2xl items-center gap-7">
+          <button
+            type="button"
+            onClick={() => setActiveTab('devices')}
+            className={`relative cursor-pointer pb-3 text-xs font-medium tracking-[0.16em] transition-colors ${
+              activeTab === 'devices' ? 'text-white' : 'text-slate-500 hover:text-slate-300'
+            }`}
+          >
+            DEVICES (0)
+            {activeTab === 'devices' && (
+              <span className="absolute inset-x-0 bottom-0 h-0.5 bg-white" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('settings')}
+            className={`relative cursor-pointer pb-3 text-xs font-medium tracking-[0.16em] transition-colors ${
+              activeTab === 'settings' ? 'text-white' : 'text-slate-500 hover:text-slate-300'
+            }`}
+          >
+            SETTINGS
+            {activeTab === 'settings' && (
+              <span className="absolute inset-x-0 bottom-0 h-0.5 bg-white" />
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Content */}
+      <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+        {activeTab === 'devices' ? (
+          <div className="mx-auto flex max-w-2xl flex-col items-center justify-center rounded-2xl border border-white/10 bg-[#0E1218] px-6 py-16 text-center">
+            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-full border border-white/15 bg-black/60 text-slate-400">
+              <Smartphone className="h-5 w-5" />
+            </div>
+            <h2 className="text-sm font-medium tracking-[0.12em] text-white">
+              No Linked Devices Yet
+            </h2>
+            <p className="mt-2 max-w-sm text-xs leading-relaxed text-slate-400">
+              Pair additional displays or wearable companions running {BRANDING.APP_NAME} to synchronize your assistant experience.
+            </p>
+          </div>
+        ) : (
+          <div className="mx-auto max-w-2xl space-y-4 pb-10">
+            {/* a) PRIMARY DEVICE BRAIN */}
+            <section className="rounded-2xl border border-white/10 bg-[#0E1218] p-5">
+              <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
+                PRIMARY DEVICE BRAIN
+              </h2>
+              <p className="mt-1 text-xs text-slate-400">
+                Replace Google Assistant with {BRANDING.ASSISTANT_FULL_NAME}
+              </p>
+
+              <div className="mt-4 rounded-xl border border-cyan-400/25 bg-cyan-950/25 p-4">
+                <div className="text-[11px] font-semibold tracking-[0.14em] text-cyan-300">
+                  ACTIVATION STEPS
+                </div>
+                <ol className="mt-2 space-y-1.5 text-xs text-cyan-50/90">
+                  <li>1. Tap &apos;Set Default Assistant&apos; below</li>
+                  <li>2. Tap &apos;Default assist app&apos;</li>
+                  <li>3. Select &apos;{BRANDING.ASSISTANT_FULL_NAME}&apos;</li>
+                </ol>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleSetDefaultAssistant}
+                className="mt-4 h-12 w-full cursor-pointer rounded-xl bg-white text-xs font-semibold tracking-[0.16em] text-black transition-colors hover:bg-slate-200"
+              >
+                SET DEFAULT ASSISTANT
+              </button>
+            </section>
+
+            {/* b) FLOATING HOLOGRAPHIC ORB */}
+            <section className="flex items-center justify-between gap-4 rounded-2xl border border-white/10 bg-[#0E1218] p-5">
+              <div>
+                <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
+                  FLOATING HOLOGRAPHIC ORB
+                </h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  Pulsing Cyan/Magenta Canvas Over All Apps
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.floatingOrbEnabled}
+                aria-label="Toggle floating holographic orb"
+                onClick={handleToggleFloatingOrb}
+                className={`relative h-8 w-14 shrink-0 cursor-pointer rounded-full border transition-colors ${
+                  settings.floatingOrbEnabled
+                    ? 'border-cyan-300/70 bg-cyan-500/35'
+                    : 'border-white/15 bg-black/60'
+                }`}
+              >
+                <span
+                  className={`absolute top-1 h-5.5 w-5.5 rounded-full transition-transform ${
+                    settings.floatingOrbEnabled
+                      ? 'translate-x-7 bg-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.8)]'
+                      : 'translate-x-1 bg-slate-400'
+                  }`}
+                />
+              </button>
+            </section>
+
+            {/* c) Quantum Core Live Wallpaper */}
+            <section className="rounded-2xl border border-cyan-400/45 bg-[#0E1218] p-5 shadow-[0_0_32px_rgba(34,211,238,0.08)]">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">
+                    {BRANDING.WALLPAPER_TITLE}
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-400">
+                    {BRANDING.WALLPAPER_SUBTITLE}
+                  </p>
+                </div>
+                <span className="shrink-0 rounded-full border border-teal-400/40 bg-teal-500/15 px-2.5 py-0.5 text-[10px] font-semibold tracking-[0.14em] text-teal-300">
+                  READY
+                </span>
+              </div>
+
+              <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-black/40 px-3.5 py-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-white">
+                    Show Steps &amp; Calories HUD on Lockscreen
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-400">
+                    Displays live daily step count and calories burned beneath the hologram.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.wallpaperFitnessHudEnabled}
+                  aria-label="Show Steps and Calories HUD on Lockscreen"
+                  onClick={() => {
+                    const next = !settings.wallpaperFitnessHudEnabled;
+                    onUpdateSettings({ wallpaperFitnessHudEnabled: next });
+                    window.AndroidBridge?.setWallpaperFitnessHud?.(next);
+                    onNotice(
+                      next
+                        ? 'Lockscreen Steps & Calories HUD enabled.'
+                        : 'Lockscreen Steps & Calories HUD hidden.'
+                    );
+                  }}
+                  className={`relative h-7 w-12 shrink-0 cursor-pointer rounded-full border transition-colors ${
+                    settings.wallpaperFitnessHudEnabled
+                      ? 'border-cyan-300/70 bg-cyan-500/35'
+                      : 'border-white/15 bg-black/60'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 h-5.5 w-5.5 rounded-full transition-transform ${
+                      settings.wallpaperFitnessHudEnabled
+                        ? 'translate-x-5.5 bg-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.8)]'
+                        : 'translate-x-0.5 bg-slate-400'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleSetLiveWallpaper}
+                className="mt-4 flex h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-cyan-400 text-xs font-semibold tracking-[0.16em] text-black transition-colors hover:bg-cyan-300"
+              >
+                <Sparkles className="h-4 w-4" aria-hidden="true" />
+                <span>SET AS LIVE WALLPAPER</span>
+              </button>
+            </section>
+
+            {/* c2) ALL-ACCESS PERMISSION HUB */}
+            <PermissionHub
+              onNotice={onNotice}
+              onEnableOverlay={() => {
+                onUpdateSettings({ floatingOrbEnabled: true });
+                window.AndroidBridge?.toggleFloatingOrb(true);
+                if (!window.AndroidBridge) {
+                  onNotice('Interactive browser orb preview enabled. Install the APK for system overlay.');
+                }
+              }}
+            />
+
+            {/* c3) ALWAYS-ON WAKE WORD & DAILY BRIEFING */}
+            <section className="rounded-2xl border border-white/10 bg-[#0E1218] p-5 space-y-4">
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-start gap-2.5">
+                  <Mic className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" aria-hidden="true" />
+                  <div>
+                    <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
+                      ALWAYS-ON WAKE WORD
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-400">
+                      Hands-free background listening for &quot;Hey Sachu&quot;
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.wakeWordEnabled}
+                  aria-label="Toggle Hey Sachu wake word"
+                  onClick={() => {
+                    const next = !settings.wakeWordEnabled;
+                    onUpdateSettings({ wakeWordEnabled: next });
+                    onNotice(next ? 'Wake word listening enabled ("Hey Sachu").' : 'Wake word listening paused.');
+                  }}
+                  className={`relative h-8 w-14 shrink-0 cursor-pointer rounded-full border transition-colors ${
+                    settings.wakeWordEnabled
+                      ? 'border-cyan-300/70 bg-cyan-500/35'
+                      : 'border-white/15 bg-black/60'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-1 h-5.5 w-5.5 rounded-full transition-transform ${
+                      settings.wakeWordEnabled
+                        ? 'translate-x-7 bg-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.8)]'
+                        : 'translate-x-1 bg-slate-400'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="border-t border-white/10 pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <SunMedium className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+                    <div>
+                      <h3 className="text-xs font-semibold tracking-[0.16em] text-white">
+                        DAILY BRIEFING ROUTINE
+                      </h3>
+                      <p className="mt-0.5 text-xs text-slate-400">
+                        Battery, location context, unread messages/emails, and today&apos;s calendar.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onBack();
+                      onRunDailyBriefing();
+                    }}
+                    className="h-10 shrink-0 cursor-pointer rounded-xl bg-white px-4 text-[11px] font-semibold tracking-[0.14em] text-black transition-colors hover:bg-cyan-100"
+                  >
+                    RUN BRIEFING
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            {/* d) PRIMARY AI PROVIDER */}
+            <section className="rounded-2xl border border-white/10 bg-[#0E1218] p-5">
+              <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
+                PRIMARY AI PROVIDER
+              </h2>
+              <div className="mt-3.5 grid grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateSettings({ provider: 'gemini' });
+                    setTestResult(null);
+                  }}
+                  className={`h-11 cursor-pointer rounded-xl border px-3 text-xs font-medium transition-colors ${
+                    settings.provider === 'gemini'
+                      ? 'border-white bg-white text-black'
+                      : 'border-white/15 bg-black/50 text-slate-300 hover:border-white/30'
+                  }`}
+                >
+                  Google Gemini
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateSettings({ provider: 'openrouter' });
+                    setTestResult(null);
+                  }}
+                  className={`h-11 cursor-pointer rounded-xl border px-3 text-xs font-medium transition-colors ${
+                    settings.provider === 'openrouter'
+                      ? 'border-white bg-white text-black'
+                      : 'border-white/15 bg-black/50 text-slate-300 hover:border-white/30'
+                  }`}
+                >
+                  OpenRouter (Free)
+                </button>
+              </div>
+            </section>
+
+            {/* e) API KEYS */}
+            <section className="rounded-2xl border border-white/10 bg-[#0E1218] p-5 space-y-4">
+              <div>
+                <label
+                  htmlFor="settings-gemini-key"
+                  className="mb-2 block text-[11px] font-semibold tracking-[0.16em] text-white"
+                >
+                  GOOGLE GEMINI API KEY
+                </label>
+                <div className="relative">
+                  <input
+                    id="settings-gemini-key"
+                    type={showGeminiKey ? 'text' : 'password'}
+                    value={settings.geminiKey}
+                    onChange={(e) => {
+                      onUpdateSettings({ geminiKey: e.target.value });
+                      setTestResult(null);
+                    }}
+                    placeholder="Paste your Gemini API key…"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="h-11 w-full rounded-xl border border-white/15 bg-black/60 pr-11 pl-4 text-sm text-white placeholder:text-slate-500 focus:border-cyan-300/60 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowGeminiKey((v) => !v)}
+                    aria-label={showGeminiKey ? 'Hide Gemini API key' : 'Show Gemini API key'}
+                    className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-slate-400 hover:text-white"
+                  >
+                    {showGeminiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="settings-openrouter-key"
+                  className="mb-2 block text-[11px] font-semibold tracking-[0.16em] text-slate-300"
+                >
+                  OPENROUTER API KEY (OPTIONAL)
+                </label>
+                <div className="relative">
+                  <input
+                    id="settings-openrouter-key"
+                    type={showOpenRouterKey ? 'text' : 'password'}
+                    value={settings.openRouterKey}
+                    onChange={(e) => {
+                      onUpdateSettings({ openRouterKey: e.target.value });
+                      setTestResult(null);
+                    }}
+                    placeholder="Paste your OpenRouter API key…"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="h-11 w-full rounded-xl border border-white/15 bg-black/60 pr-11 pl-4 text-sm text-white placeholder:text-slate-500 focus:border-cyan-300/60 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowOpenRouterKey((v) => !v)}
+                    aria-label={showOpenRouterKey ? 'Hide OpenRouter API key' : 'Show OpenRouter API key'}
+                    className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-slate-400 hover:text-white"
+                  >
+                    {showOpenRouterKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={handleTestConnection}
+                  disabled={testing}
+                  className="inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-xl border border-cyan-300/40 bg-cyan-500/12 px-4 text-xs font-medium tracking-[0.12em] text-cyan-200 transition-colors hover:bg-cyan-500/20 disabled:opacity-60"
+                >
+                  {testing ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>TESTING…</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>TEST CONNECTION</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleClear}
+                  className="inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-xl border border-rose-400/30 bg-rose-500/10 px-4 text-xs font-medium tracking-[0.12em] text-rose-200 transition-colors hover:bg-rose-500/20"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>CLEAR / RESET KEYS</span>
+                </button>
+              </div>
+
+              {testResult && (
+                <div
+                  role="status"
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+                    testResult.savedInPreview
+                      ? 'border-amber-300/35 bg-amber-500/10 text-amber-100'
+                      : testResult.ok
+                        ? 'border-teal-400/35 bg-teal-500/10 text-teal-200'
+                        : 'border-rose-400/35 bg-rose-500/10 text-rose-200'
+                  }`}
+                >
+                  {testResult.message}
+                </div>
+              )}
+            </section>
+
+            {/* f) ACTIVE MODEL ENGINE */}
+            <section className="rounded-2xl border border-white/10 bg-[#0E1218] p-5">
+              <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
+                ACTIVE MODEL ENGINE
+              </h2>
+              <div className="mt-3.5 space-y-2.5">
+                {GEMINI_MODELS.map((model) => {
+                  const selected = settings.geminiModel === model.id;
+                  return (
+                    <label
+                      key={model.id}
+                      className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 transition-colors ${
+                        selected
+                          ? 'border-white/40 bg-white/[0.06]'
+                          : 'border-white/10 bg-black/40 hover:border-white/25'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="gemini-model"
+                        value={model.id}
+                        checked={selected}
+                        onChange={() =>
+                          onUpdateSettings({ geminiModel: model.id as GeminiModelId })
+                        }
+                        className="mt-0.5 h-4 w-4 accent-white"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-white">{model.label}</div>
+                        <div className="mt-0.5 text-[11px] text-slate-400">
+                          {model.description}
+                        </div>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

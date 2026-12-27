@@ -1,0 +1,9 @@
+{
+  "appId": "com.sachu.ai",
+  "appName": "Sachu AI",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https"
+  }
+}

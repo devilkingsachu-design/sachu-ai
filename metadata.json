@@ -1,0 +1,6 @@
+{
+  "name": "Holographic Energy Core",
+  "description": "Close-up macro 3D animation of a luminous futuristic AI holographic energy core floating in pitch-black space with morphing dotted contour lines, cyan-white filaments, and orbiting geometric rings.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

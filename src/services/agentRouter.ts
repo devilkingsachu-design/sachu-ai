@@ -1,0 +1,642 @@
+import type {
+  CalendarEventItem,
+  DeviceStatus,
+  InstalledAppItem,
+  NotificationItem,
+  PendingConfirmation,
+  SmsMessage,
+  UnwantedFileItem,
+} from '../types/assistant';
+
+export interface AgentRouteResult {
+  handled: boolean;
+  reply?: string;
+  pendingConfirmation?: PendingConfirmation;
+  /** Optional extra context to feed into the LLM if the user asked an open-ended question referencing device data. */
+  deviceContext?: string;
+}
+
+function safeParseJson<T>(raw: string | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function parseActionStatus(raw: string | undefined, fallbackError: string): { ok: boolean; message: string } {
+  const parsed = safeParseJson<{ ok?: boolean; message?: string; error?: string }>(raw, {});
+  if (typeof parsed.ok === 'boolean') {
+    return { ok: parsed.ok, message: parsed.message || parsed.error || (parsed.ok ? 'Done.' : fallbackError) };
+  }
+  return { ok: false, message: fallbackError };
+}
+
+async function getBrowserBatterySummary(): Promise<string> {
+  try {
+    const nav = navigator as Navigator & {
+      getBattery?: () => Promise<{ level: number; charging: boolean }>;
+    };
+    if (!nav.getBattery) return '';
+    const battery = await nav.getBattery();
+    const pct = Math.round(battery.level * 100);
+    return `Battery is at ${pct}%${battery.charging ? ' (charging)' : ''}.`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Generates a spoken & readable Daily Briefing combining battery, location/weather context,
+ * unread notifications/emails, recent SMS, and today's calendar schedule.
+ */
+export async function buildDailyBriefing(): Promise<string> {
+  const bridge = window.AndroidBridge;
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const parts: string[] = [`${greeting}, sir. Here is your daily briefing.`];
+
+  // Battery & location context
+  if (bridge?.getDeviceStatusJson) {
+    const status = safeParseJson<DeviceStatus>(bridge.getDeviceStatusJson(), {
+      batteryPct: -1,
+      charging: false,
+    });
+    if (status.batteryPct >= 0) {
+      parts.push(
+        `Battery is at ${status.batteryPct}%${status.charging ? ' and charging' : ''}.`
+      );
+    }
+    if (status.location?.lat !== undefined && status.location?.lng !== undefined) {
+      parts.push(
+        `Current coordinates are ${status.location.lat.toFixed(2)}, ${status.location.lng.toFixed(2)}.`
+      );
+    }
+  } else {
+    const webBattery = await getBrowserBatterySummary();
+    if (webBattery) parts.push(webBattery);
+  }
+
+  // Unread notifications & emails
+  if (bridge?.getRecentNotifications) {
+    const items = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
+    if (items.length > 0) {
+      const apps = Array.from(new Set(items.slice(0, 6).map((n) => n.app))).join(', ');
+      parts.push(`You have ${items.length} recent notification${items.length === 1 ? '' : 's'} from ${apps}.`);
+      const latest = items[0];
+      parts.push(`Latest: ${latest.app} from ${latest.title || 'Unknown'} — ${latest.text.slice(0, 90)}.`);
+    } else {
+      parts.push('No unread notifications waiting.');
+    }
+  }
+
+  // Recent SMS
+  if (bridge?.getRecentSms) {
+    const sms = safeParseJson<SmsMessage[]>(bridge.getRecentSms(3), []);
+    if (sms.length > 0) {
+      parts.push(`Recent SMS from ${sms[0].sender}: "${sms[0].body.slice(0, 80)}".`);
+    }
+  }
+
+  // Today's calendar events
+  if (bridge?.getUpcomingEventsJson) {
+    const events = safeParseJson<CalendarEventItem[]>(bridge.getUpcomingEventsJson(1), []);
+    if (events.length > 0) {
+      const summary = events
+        .slice(0, 3)
+        .map((ev) => {
+          const time = new Date(ev.start).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+          return `${ev.title} at ${time}`;
+        })
+        .join('; ');
+      parts.push(`Today's schedule: ${summary}.`);
+    } else {
+      parts.push('Your calendar is clear for the next 24 hours.');
+    }
+  }
+
+  if (!bridge) {
+    parts.push('Install the Android APK and grant the Permission Hub entries to include live emails, messages, location, and calendar events.');
+  }
+
+  return parts.join(' ');
+}
+
+/**
+ * Executes an explicitly confirmed pending action triggered by the user from the HUD confirmation card.
+ */
+export function executeConfirmedAction(confirmation: PendingConfirmation): string {
+  const bridge = window.AndroidBridge;
+  if (!bridge) {
+    return 'This action executes natively inside the Android APK wrapper.';
+  }
+
+  switch (confirmation.kind) {
+    case 'send_sms': {
+      const res = parseActionStatus(
+        bridge.sendSms?.(confirmation.payload.target, confirmation.payload.body),
+        'Failed to send SMS.'
+      );
+      return res.message;
+    }
+    case 'reply_notification': {
+      const res = parseActionStatus(
+        bridge.replyToNotification?.(confirmation.payload.key, confirmation.payload.body),
+        'Failed to send reply.'
+      );
+      return res.message;
+    }
+    case 'delete_files': {
+      const paths = confirmation.selectedPaths ?? [];
+      if (paths.length === 0) return 'No files selected for deletion.';
+      const res = safeParseJson<{ ok?: boolean; deletedCount?: number; failedCount?: number; message?: string }>(
+        bridge.deleteFiles?.(JSON.stringify(paths)),
+        {}
+      );
+      if (typeof res.deletedCount === 'number') {
+        return `Deleted ${res.deletedCount} file${res.deletedCount === 1 ? '' : 's'}${res.failedCount ? ` (${res.failedCount} skipped)` : ''}.`;
+      }
+      return res.message || 'Unable to delete selected files.';
+    }
+    case 'call_contact': {
+      const res = parseActionStatus(
+        bridge.callContact?.(confirmation.payload.target),
+        'Unable to place call.'
+      );
+      return res.message;
+    }
+    case 'uninstall_app': {
+      const ok = bridge.uninstallApp?.(confirmation.payload.packageName) ?? false;
+      return ok
+        ? `Opened Android uninstall confirmation for ${confirmation.payload.name}.`
+        : `Unable to uninstall ${confirmation.payload.name}.`;
+    }
+    default:
+      return 'Action cancelled.';
+  }
+}
+
+/**
+ * Routes natural-language autonomous device commands before and alongside Gemini/OpenRouter.
+ */
+export async function routeAutonomousCommand(rawInput: string): Promise<AgentRouteResult> {
+  const input = rawInput.trim();
+  const lower = input.toLowerCase();
+  const bridge = window.AndroidBridge;
+
+  if (!input) return { handled: false };
+
+  // 1. Daily / Morning Briefing (English + Tamil/Tanglish)
+  if (
+    lower.includes('daily briefing') ||
+    lower.includes('morning briefing') ||
+    lower === 'brief me' ||
+    lower === 'status report' ||
+    lower.includes('briefing sollunga') ||
+    lower.includes('briefing sollu')
+  ) {
+    const reply = await buildDailyBriefing();
+    return { handled: true, reply };
+  }
+
+  // 1b. Battery level query (English + Tamil/Tanglish)
+  const isTanglishBattery =
+    lower.includes('evlo') ||
+    lower.includes('irukku') ||
+    lower.includes('sollu') ||
+    lower.includes('pannu');
+  if (
+    lower.includes('battery evlo') ||
+    lower.includes('charge evlo') ||
+    lower.includes('battery level') ||
+    lower.includes('battery percentage') ||
+    lower.includes('battery status') ||
+    (lower.includes('battery') && isTanglishBattery)
+  ) {
+    if (bridge?.getDeviceStatusJson) {
+      const st = safeParseJson<DeviceStatus>(bridge.getDeviceStatusJson(), {
+        batteryPct: -1,
+        charging: false,
+      });
+      if (st.batteryPct >= 0) {
+        return {
+          handled: true,
+          reply: isTanglishBattery
+            ? `Battery ${st.batteryPct}% irukku, sir.${st.charging ? ' Charge aagitu irukku.' : ''}`
+            : `Battery is at ${st.batteryPct}%${st.charging ? ' and charging' : ''}.`,
+        };
+      }
+    }
+    const webBattery = await getBrowserBatterySummary();
+    return {
+      handled: true,
+      reply: webBattery || (isTanglishBattery ? 'Battery status ippo kidaikala, sir.' : 'Battery telemetry is unavailable on this browser.'),
+    };
+  }
+
+  // 2. Clipboard read (works in browser HTTPS or APK)
+  if (lower.includes('clipboard')) {
+    if (bridge?.getClipboardText) {
+      const text = bridge.getClipboardText().trim();
+      return {
+        handled: true,
+        reply: text ? `Your clipboard contains: "${text.slice(0, 260)}".` : 'Your clipboard is empty.',
+      };
+    }
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      return {
+        handled: true,
+        reply: text ? `Your clipboard contains: "${text.slice(0, 260)}".` : 'Your clipboard is empty.',
+      };
+    } catch {
+      return {
+        handled: true,
+        reply: 'Clipboard access is blocked in this browser view. Grant permission or run inside the Android APK.',
+      };
+    }
+  }
+
+  // 3. Google Maps navigation (English + Tanglish)
+  const navMatch =
+    input.match(/^(?:navigate to|directions to|take me to|route to)\s+(.+)$/i) ||
+    input.match(/^(.+?)\s+ku\s+(?:vazhi kaattu|route podu|navigate pannu)$/i);
+  if (navMatch) {
+    const destination = navMatch[1].trim();
+    if (bridge?.navigateTo) {
+      const res = parseActionStatus(bridge.navigateTo(destination), `Unable to navigate to ${destination}.`);
+      return { handled: true, reply: res.message };
+    }
+    return {
+      handled: true,
+      reply: `Google Maps navigation to "${destination}" is ready in the Android APK wrapper.`,
+    };
+  }
+
+  // 4. Reply to recent notification (WhatsApp / Gmail / Telegram / SMS)
+  const replyMatch = input.match(/^reply to\s+(.+?)\s+(?:saying|with|:)\s+(.+)$/i);
+  if (replyMatch) {
+    const targetName = replyMatch[1].trim();
+    const replyBody = replyMatch[2].trim();
+    if (!bridge?.getRecentNotifications || !bridge.replyToNotification) {
+      return { handled: true, reply: 'Notification replies require the Android APK with Notification Listener enabled.' };
+    }
+    const items = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
+    const found = items.find(
+      (n) =>
+        n.canReply &&
+        (n.title.toLowerCase().includes(targetName.toLowerCase()) ||
+          n.app.toLowerCase().includes(targetName.toLowerCase()))
+    );
+    if (!found) {
+      return {
+        handled: true,
+        reply: `No replyable notification found matching "${targetName}". Enable Notification Listener and check recent messages.`,
+      };
+    }
+    return {
+      handled: true,
+      reply: `Ready to reply to ${found.title || found.app} on ${found.app}. Please confirm below.`,
+      pendingConfirmation: {
+        id: `reply-${Date.now()}`,
+        kind: 'reply_notification',
+        title: `Reply via ${found.app}`,
+        description: `To ${found.title || found.app}: "${replyBody}"`,
+        confirmLabel: 'SEND REPLY',
+        payload: { key: found.key, body: replyBody },
+      },
+    };
+  }
+
+  // 5. Read notifications / WhatsApp / Gmail / Telegram (English + Tamil/Tanglish)
+  if (
+    lower.includes('read notifications') ||
+    lower.includes('check notifications') ||
+    lower.includes('notification read pannu') ||
+    lower.includes('notifications read pannu') ||
+    lower.includes('messages read pannu') ||
+    lower.includes('message read pannu') ||
+    lower.includes('check whatsapp') ||
+    lower.includes('whatsapp check pannu') ||
+    lower.includes('whatsapp read pannu') ||
+    lower.includes('check gmail') ||
+    lower.includes('gmail check pannu') ||
+    lower.includes('check email') ||
+    lower.includes('mail read pannu') ||
+    lower.includes('check telegram') ||
+    lower.includes('telegram check pannu') ||
+    lower.includes('unread messages')
+  ) {
+    if (!bridge?.getRecentNotifications) {
+      return {
+        handled: true,
+        reply: lower.includes('pannu')
+          ? 'Notifications read panna Android APK la Notification Listener on pannunga, sir.'
+          : 'Notification & mail reading runs natively inside the Android APK.',
+      };
+    }
+    const all = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
+    const filter = lower.includes('whatsapp')
+      ? 'whatsapp'
+      : lower.includes('gmail') || lower.includes('email')
+        ? 'gmail'
+        : lower.includes('telegram')
+          ? 'telegram'
+          : '';
+    const filtered = filter
+      ? all.filter((n) => n.app.toLowerCase().includes(filter) || n.packageName.toLowerCase().includes(filter))
+      : all;
+    if (filtered.length === 0) {
+      return { handled: true, reply: filter ? `No recent ${filter} notifications found.` : 'No recent notifications found.' };
+    }
+    const summary = filtered
+      .slice(0, 5)
+      .map((n) => `${n.app} (${n.title || 'Alert'}): ${n.text.slice(0, 80)}`)
+      .join(' | ');
+    return {
+      handled: true,
+      reply: `Found ${filtered.length} notification${filtered.length === 1 ? '' : 's'}. ${summary}`,
+    };
+  }
+
+  // 6. Send SMS (confirmation required)
+  const smsMatch = input.match(/^(?:send sms to|sms|text)\s+(.+?)\s+(?:saying|with|:)\s+(.+)$/i);
+  if (smsMatch) {
+    const target = smsMatch[1].trim();
+    const body = smsMatch[2].trim();
+    if (!bridge?.sendSms) {
+      return { handled: true, reply: 'Sending SMS requires the Android APK with SMS permission.' };
+    }
+    return {
+      handled: true,
+      reply: `Prepared SMS to ${target}. Please confirm before sending.`,
+      pendingConfirmation: {
+        id: `sms-${Date.now()}`,
+        kind: 'send_sms',
+        title: 'Confirm SMS Dispatch',
+        description: `Send to ${target}: "${body}"`,
+        confirmLabel: 'SEND SMS',
+        payload: { target, body },
+      },
+    };
+  }
+
+  // 7. Read SMS inbox (English + Tamil/Tanglish)
+  if (
+    lower.includes('read sms') ||
+    lower.includes('check sms') ||
+    lower.includes('sms read pannu') ||
+    lower.includes('check texts') ||
+    lower.includes('read texts')
+  ) {
+    if (!bridge?.getRecentSms) {
+      return {
+        handled: true,
+        reply: lower.includes('pannu')
+          ? 'SMS inbox read panna Android APK use pannunga, sir.'
+          : 'Reading your SMS inbox runs natively inside the Android APK.',
+      };
+    }
+    const sms = safeParseJson<SmsMessage[]>(bridge.getRecentSms(5), []);
+    if (sms.length === 0) return { handled: true, reply: 'No recent SMS messages found (check READ_SMS permission).' };
+    const summary = sms.map((m) => `${m.sender}: ${m.body.slice(0, 70)}`).join(' | ');
+    return { handled: true, reply: `Latest SMS messages: ${summary}` };
+  }
+
+  // 8. Phone calls (answer/reject direct, outgoing call requires confirmation)
+  if (lower === 'answer call' || lower === 'accept call' || lower === 'pick up call') {
+    if (!bridge?.controlCall) return { handled: true, reply: 'Call control requires the Android APK.' };
+    return { handled: true, reply: parseActionStatus(bridge.controlCall('answer'), 'Could not answer call.').message };
+  }
+  if (lower === 'reject call' || lower === 'end call' || lower === 'hang up') {
+    if (!bridge?.controlCall) return { handled: true, reply: 'Call control requires the Android APK.' };
+    return { handled: true, reply: parseActionStatus(bridge.controlCall('reject'), 'Could not end call.').message };
+  }
+  const callMatch = input.match(/^call\s+(.+)$/i);
+  if (callMatch && !lower.startsWith('call me')) {
+    const target = callMatch[1].trim();
+    if (!bridge?.callContact) {
+      return { handled: true, reply: `Calling ${target} requires the Android APK with CALL_PHONE permission.` };
+    }
+    return {
+      handled: true,
+      reply: `Confirm outgoing call to ${target}.`,
+      pendingConfirmation: {
+        id: `call-${Date.now()}`,
+        kind: 'call_contact',
+        title: 'Confirm Phone Call',
+        description: `Place a call to ${target}?`,
+        confirmLabel: 'CALL NOW',
+        payload: { target },
+      },
+    };
+  }
+
+  // 9. Storage scan & junk/duplicate/APK cleanup (English + Tamil/Tanglish)
+  if (
+    lower.includes('scan storage') ||
+    lower.includes('storage scan pannu') ||
+    lower.includes('scan junk') ||
+    lower.includes('junk clean pannu') ||
+    lower.includes('find junk') ||
+    lower.includes('clean junk') ||
+    lower.includes('old apk') ||
+    lower.includes('duplicate files') ||
+    lower.includes('large files')
+  ) {
+    if (!bridge?.scanUnwantedFiles) {
+      return { handled: true, reply: 'Storage scanning for junk, duplicates, APKs, and large files runs inside the Android APK.' };
+    }
+    const files = safeParseJson<UnwantedFileItem[]>(bridge.scanUnwantedFiles(), []);
+    if (files.length === 0) {
+      return { handled: true, reply: 'No junk, duplicate, old APK, or large files (>50 MB) were found.' };
+    }
+    const totalBytes = files.reduce((acc, f) => acc + f.sizeBytes, 0);
+    const defaultSelected = files.filter((f) => f.category !== 'large').map((f) => f.path);
+    return {
+      handled: true,
+      reply: `Found ${files.length} candidate file${files.length === 1 ? '' : 's'} totaling ${formatBytes(totalBytes)}. Review and confirm which items to delete.`,
+      pendingConfirmation: {
+        id: `del-${Date.now()}`,
+        kind: 'delete_files',
+        title: 'Confirm File Deletion',
+        description: 'Select the files you want removed permanently from device storage.',
+        confirmLabel: 'DELETE SELECTED',
+        files: files.slice(0, 12),
+        selectedPaths: defaultSelected.slice(0, 12),
+        payload: {},
+      },
+    };
+  }
+
+  // 10. Installed apps list / launch / uninstall
+  if (lower.includes('list apps') || lower.includes('installed apps')) {
+    if (!bridge?.getInstalledApps) return { handled: true, reply: 'App management runs natively inside the Android APK.' };
+    const apps = safeParseJson<InstalledAppItem[]>(bridge.getInstalledApps(), []);
+    const userApps = apps.filter((a) => !a.isSystem);
+    const sample = (userApps.length > 0 ? userApps : apps).slice(0, 12).map((a) => a.name).join(', ');
+    return {
+      handled: true,
+      reply: `Found ${apps.length} launchable apps (${userApps.length} user-installed). Examples: ${sample}.`,
+    };
+  }
+
+  const uninstallMatch = input.match(/^uninstall\s+(.+)$/i);
+  if (uninstallMatch) {
+    const query = uninstallMatch[1].trim().toLowerCase();
+    if (!bridge?.getInstalledApps || !bridge.uninstallApp) {
+      return { handled: true, reply: 'App uninstallation runs natively inside the Android APK.' };
+    }
+    const apps = safeParseJson<InstalledAppItem[]>(bridge.getInstalledApps(), []);
+    const match = apps.find((a) => a.name.toLowerCase().includes(query) || a.packageName.toLowerCase() === query);
+    if (!match) return { handled: true, reply: `Could not find an installed app matching "${uninstallMatch[1].trim()}".` };
+    return {
+      handled: true,
+      reply: `Confirm uninstalling ${match.name}.`,
+      pendingConfirmation: {
+        id: `uninst-${Date.now()}`,
+        kind: 'uninstall_app',
+        title: 'Confirm App Uninstall',
+        description: `Launch Android uninstall prompt for ${match.name} (${match.packageName})?`,
+        confirmLabel: 'UNINSTALL',
+        payload: { name: match.name, packageName: match.packageName },
+      },
+    };
+  }
+
+  const openMatch = input.match(/^(?:open|launch)\s+(.+)$/i);
+  if (openMatch && !lower.includes('notifications') && !lower.includes('wifi') && !lower.includes('bluetooth')) {
+    const query = openMatch[1].trim().toLowerCase();
+    if (bridge?.getInstalledApps && bridge.launchApp) {
+      const apps = safeParseJson<InstalledAppItem[]>(bridge.getInstalledApps(), []);
+      const match = apps.find((a) => a.name.toLowerCase().includes(query));
+      if (match) {
+        const ok = bridge.launchApp(match.packageName);
+        return { handled: true, reply: ok ? `Opening ${match.name}.` : `Unable to open ${match.name}.` };
+      }
+    }
+  }
+
+  // 11. Hardware & System Controls (English + Tamil/Tanglish)
+  const brightnessMatch =
+    lower.match(/brightness\s+(?:to\s+)?(\d{1,3})/) ||
+    lower.match(/brightness\s+(\d{1,3})\s*(?:vai|set pannu)?/);
+  if (brightnessMatch) {
+    const val = Math.min(100, Math.max(0, Number(brightnessMatch[1])));
+    if (!bridge?.setSystemSetting) return { handled: true, reply: 'Brightness control runs inside the Android APK.' };
+    return { handled: true, reply: parseActionStatus(bridge.setSystemSetting('brightness', String(val)), 'Brightness update failed.').message };
+  }
+
+  const volMatch = lower.match(/(ring|alarm|media)?\s*volume\s+(?:to\s+)?(\d{1,3})/);
+  if (volMatch) {
+    const kind = volMatch[1] === 'ring' ? 'volume_ring' : volMatch[1] === 'alarm' ? 'volume_alarm' : 'volume_media';
+    const val = Math.min(100, Math.max(0, Number(volMatch[2])));
+    if (!bridge?.setSystemSetting) return { handled: true, reply: 'Volume slider control runs inside the Android APK.' };
+    return { handled: true, reply: parseActionStatus(bridge.setSystemSetting(kind, String(val)), 'Volume update failed.').message };
+  }
+
+  if (lower.includes('dnd') || lower.includes('do not disturb')) {
+    const enable = !lower.includes('off') && !lower.includes('disable') && !lower.includes('stop');
+    if (!bridge?.setSystemSetting) return { handled: true, reply: 'Do Not Disturb control runs inside the Android APK.' };
+    return { handled: true, reply: parseActionStatus(bridge.setSystemSetting('dnd', enable ? 'on' : 'off'), 'DND toggle failed.').message };
+  }
+
+  if (
+    lower.includes('flashlight') ||
+    lower.includes('torch') ||
+    lower.includes('light podu') ||
+    lower.includes('light off pannu') ||
+    lower.includes('light on pannu')
+  ) {
+    const enable = !lower.includes('off') && !lower.includes('disable') && !lower.includes('aanaichidu');
+    if (!bridge?.setSystemSetting) {
+      return {
+        handled: true,
+        reply: lower.includes('pannu') || lower.includes('podu')
+          ? `Flashlight ${enable ? 'on' : 'off'} panna Android APK la run pannunga, sir.`
+          : 'Flashlight control runs inside the Android APK.',
+      };
+    }
+    const res = parseActionStatus(bridge.setSystemSetting('flashlight', enable ? 'on' : 'off'), 'Flashlight toggle failed.');
+    if (res.ok && (lower.includes('pannu') || lower.includes('podu'))) {
+      return { handled: true, reply: `Flashlight ${enable ? 'on' : 'off'} panniten, sir.` };
+    }
+    return { handled: true, reply: res.message };
+  }
+
+  if (lower.includes('wi-fi') || lower.includes('wifi')) {
+    if (!bridge?.setSystemSetting) return { handled: true, reply: 'Opening the Wi-Fi panel runs inside the Android APK.' };
+    return { handled: true, reply: parseActionStatus(bridge.setSystemSetting('wifi_panel', 'open'), 'Unable to open Wi-Fi panel.').message };
+  }
+
+  if (lower.includes('bluetooth')) {
+    if (!bridge?.setSystemSetting) return { handled: true, reply: 'Opening Bluetooth settings runs inside the Android APK.' };
+    return { handled: true, reply: parseActionStatus(bridge.setSystemSetting('bluetooth_panel', 'open'), 'Unable to open Bluetooth settings.').message };
+  }
+
+  const alarmMatch = lower.match(/alarm(?:\s+for|\s+at)?\s+(\d{1,2}):(\d{2})/);
+  if (alarmMatch) {
+    if (!bridge?.setSystemSetting) return { handled: true, reply: 'Setting device alarms runs inside the Android APK.' };
+    return {
+      handled: true,
+      reply: parseActionStatus(
+        bridge.setSystemSetting('alarm', `${alarmMatch[1]}:${alarmMatch[2]}`),
+        'Unable to set alarm.'
+      ).message,
+    };
+  }
+
+  // 12. Accessibility Global Navigation & Scroll Pilot
+  const globalActions: Array<[RegExp, string, string]> = [
+    [/^(?:go home|home screen)$/, 'home', 'Navigating home.'],
+    [/^(?:go back|press back)$/, 'back', 'Going back.'],
+    [/^(?:recents|recent apps)$/, 'recents', 'Opening recent apps.'],
+    [/^(?:open notifications|pull down notifications)$/, 'notifications', 'Opening notifications shade.'],
+    [/^(?:quick settings|open quick settings)$/, 'quick_settings', 'Opening quick settings.'],
+  ];
+  for (const [pattern, action, msg] of globalActions) {
+    if (pattern.test(lower)) {
+      if (!bridge?.performSystemAction) {
+        return { handled: true, reply: 'Global navigation actions require the Android APK Accessibility service.' };
+      }
+      const ok = bridge.performSystemAction(action);
+      return { handled: true, reply: ok ? msg : 'Enable Sachu AI in Accessibility settings first.' };
+    }
+  }
+
+  if (lower === 'scroll down' || lower === 'scroll up') {
+    if (!bridge?.runPilotAction) {
+      return { handled: true, reply: 'UI scrolling automation requires the Android APK Accessibility pilot.' };
+    }
+    const dir = lower.endsWith('up') ? 'up' : 'down';
+    const raw = bridge.runPilotAction(JSON.stringify({ type: 'scroll', direction: dir }));
+    const parsed = safeParseJson<{ ok?: boolean; error?: string; results?: Array<{ message?: string }> }>(raw, {});
+    return {
+      handled: true,
+      reply: parsed.results?.[0]?.message || parsed.error || (parsed.ok ? `Scrolled ${dir}.` : `Unable to scroll ${dir}.`),
+    };
+  }
+
+  // 13. Not a direct local command — pass to Gemini/OpenRouter (with brief calendar/battery context if relevant)
+  let deviceContext: string | undefined;
+  if (bridge && (lower.includes('calendar') || lower.includes('schedule') || lower.includes('battery'))) {
+    const snippets: string[] = [];
+    if (bridge.getDeviceStatusJson) {
+      snippets.push(`DeviceStatus=${bridge.getDeviceStatusJson()}`);
+    }
+    if (bridge.getUpcomingEventsJson) {
+      snippets.push(`UpcomingEvents=${bridge.getUpcomingEventsJson(3)}`);
+    }
+    if (snippets.length > 0) deviceContext = snippets.join('\n');
+  }
+
+  return { handled: false, deviceContext };
+}

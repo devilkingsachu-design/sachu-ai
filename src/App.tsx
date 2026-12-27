@@ -1,0 +1,1280 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowUp,
+  Camera,
+  FileText,
+  Image as ImageIcon,
+  Maximize2,
+  Minimize2,
+  Mic,
+  MicOff,
+  PhoneCall,
+  PhoneOff,
+  Plus,
+  Power,
+  Settings,
+  X,
+} from 'lucide-react';
+import { BRANDING } from './config/branding';
+import { mountEnergyCoreScene, type CoreSceneController } from './core/scene';
+import {
+  clearStoredKeys,
+  loadStoredSettings,
+  saveStoredSettings,
+  sendAssistantMessage,
+} from './services/aiClient';
+import { SachuVoiceEngine } from './services/voiceEngine';
+import { SachuWakeWordListener } from './services/wakeWord';
+import {
+  buildDailyBriefing,
+  executeConfirmedAction,
+  routeAutonomousCommand,
+} from './services/agentRouter';
+import { ScreenWakeLockManager } from './audio/wakeLock';
+import type {
+  AIProvider,
+  AssistantStatus,
+  ChatAttachment,
+  ChatMessage,
+  PendingConfirmation,
+  StoredSettings,
+} from './types/assistant';
+import { OrbAvatar } from './components/OrbAvatar';
+import { InitializeCoreModal } from './components/InitializeCoreModal';
+import { EvoHomeSettings } from './components/EvoHomeSettings';
+import { FloatingOrbPreview } from './components/FloatingOrbPreview';
+import { TelemetryBar } from './components/TelemetryBar';
+
+function formatTimestamp(date = new Date()): string {
+  return date.toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function resolveDocumentMimeType(file: File): string {
+  if (file.type) return file.type;
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.md')) return 'text/markdown';
+  if (lower.endsWith('.txt')) return 'text/plain';
+  return 'application/octet-stream';
+}
+
+const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+
+function createGreetingMessage(): ChatMessage {
+  return {
+    id: `greet-${Date.now()}`,
+    role: 'assistant',
+    text: BRANDING.GREETING_MESSAGE,
+    timestamp: formatTimestamp(),
+  };
+}
+
+export default function App() {
+  const canvasHostRef = useRef<HTMLDivElement | null>(null);
+  const sceneControllerRef = useRef<CoreSceneController | null>(null);
+  const voiceEngineRef = useRef<SachuVoiceEngine | null>(null);
+  const wakeWordRef = useRef<SachuWakeWordListener | null>(null);
+  const wakeLockRef = useRef<ScreenWakeLockManager | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const docInputRef = useRef<HTMLInputElement | null>(null);
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const [settings, setSettings] = useState<StoredSettings>(() => loadStoredSettings());
+  const hasAnyKey = Boolean(settings.geminiKey || settings.openRouterKey);
+
+  const [showSettings, setShowSettings] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [liveCallActive, setLiveCallActive] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [status, setStatus] = useState<AssistantStatus>(() =>
+    hasAnyKey ? 'READY' : 'API KEY REQUIRED'
+  );
+  const [messages, setMessages] = useState<ChatMessage[]>(() => [createGreetingMessage()]);
+  const [inputText, setInputText] = useState('');
+  const [interimTranscript, setInterimTranscript] = useState('');
+  const [attachedFile, setAttachedFile] = useState<ChatAttachment | null>(null);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [previewInfoNote, setPreviewInfoNote] = useState<string | null>(null);
+  const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
+  const [sending, setSending] = useState(false);
+
+  const toastTimerRef = useRef<number | null>(null);
+  const liveCallTimerRef = useRef<number | null>(null);
+  const settingsRef = useRef(settings);
+  const messagesRef = useRef(messages);
+  const mutedRef = useRef(muted);
+  const liveCallRef = useRef(liveCallActive);
+  const statusRef = useRef(status);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
+
+  useEffect(() => {
+    liveCallRef.current = liveCallActive;
+  }, [liveCallActive]);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  // Close attachment popup menu when tapping outside or pressing Escape
+  useEffect(() => {
+    if (!attachMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
+      if (attachMenuRef.current && !attachMenuRef.current.contains(e.target as Node)) {
+        setAttachMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAttachMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [attachMenuOpen]);
+
+  const showNotice = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3600);
+  }, []);
+
+  // Mount Three.js harmonic particle sphere & voice/wake-lock engines once
+  useEffect(() => {
+    const voiceEngine = new SachuVoiceEngine();
+    const wakeWord = new SachuWakeWordListener();
+    const wakeLock = new ScreenWakeLockManager();
+    voiceEngineRef.current = voiceEngine;
+    wakeWordRef.current = wakeWord;
+    wakeLockRef.current = wakeLock;
+
+    const host = canvasHostRef.current;
+    const controller = host
+      ? mountEnergyCoreScene(host, (out) => {
+          voiceEngine.sampleTelemetry(out);
+        })
+      : null;
+    sceneControllerRef.current = controller;
+
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (liveCallTimerRef.current) window.clearTimeout(liveCallTimerRef.current);
+      wakeWord.stop();
+      voiceEngine.dispose();
+      void wakeLock.disable();
+      controller?.dispose();
+      sceneControllerRef.current = null;
+      voiceEngineRef.current = null;
+      wakeWordRef.current = null;
+      wakeLockRef.current = null;
+    };
+  }, []);
+
+  // Keep full-screen hologram & transparent chat layout intact; expand icon now toggles Telemetry Bar
+  useEffect(() => {
+    sceneControllerRef.current?.setExpanded(false);
+  }, []);
+
+  // Accelerate 360-degree hologram rotation smoothly during THINKING & SPEAKING
+  useEffect(() => {
+    sceneControllerRef.current?.setStatus(status);
+  }, [status]);
+
+  // Keep latest message visible in chat HUD
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages, interimTranscript, expanded]);
+
+  // Sync status whenever key presence changes while idle
+  useEffect(() => {
+    if (!hasAnyKey) {
+      setStatus('API KEY REQUIRED');
+    } else if (status === 'API KEY REQUIRED') {
+      setStatus('READY');
+    }
+  }, [hasAnyKey, status]);
+
+  const handleUpdateSettings = useCallback((patch: Partial<StoredSettings>) => {
+    saveStoredSettings(patch);
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleActivateCore = useCallback(
+    (provider: AIProvider, apiKey: string, infoNote?: string) => {
+      const trimmedKey = apiKey.trim();
+      const patch: Partial<StoredSettings> =
+        provider === 'gemini'
+          ? { provider, geminiKey: trimmedKey }
+          : { provider, openRouterKey: trimmedKey };
+      saveStoredSettings(patch);
+      setSettings((prev) => ({ ...prev, ...patch }));
+      setStatus('READY');
+      if (infoNote) {
+        setPreviewInfoNote(infoNote);
+      } else {
+        setPreviewInfoNote(null);
+        showNotice(`${BRANDING.ASSISTANT_SHORT_NAME} core activated.`);
+      }
+    },
+    [showNotice]
+  );
+
+  const handleClearKeys = useCallback(() => {
+    if (liveCallTimerRef.current) {
+      window.clearTimeout(liveCallTimerRef.current);
+      liveCallTimerRef.current = null;
+    }
+    setLiveCallActive(false);
+    liveCallRef.current = false;
+    clearStoredKeys();
+    setSettings((prev) => ({ ...prev, geminiKey: '', openRouterKey: '' }));
+    setPreviewInfoNote(null);
+    voiceEngineRef.current?.stopListening();
+    voiceEngineRef.current?.stopSpeaking();
+    void wakeLockRef.current?.disable();
+    setStatus('API KEY REQUIRED');
+    setShowSettings(false);
+    showNotice('API keys cleared from this device.');
+  }, [showNotice]);
+
+  const startLiveCallListening = useCallback(async () => {
+    const engine = voiceEngineRef.current;
+    if (!engine || !liveCallRef.current) return false;
+
+    let handledFinal = false;
+    statusRef.current = 'LISTENING';
+    setStatus('LISTENING');
+    setInterimTranscript('');
+
+    const started = await engine.startListening({
+      onInterim: (text) => setInterimTranscript(text),
+      onFinal: (text) => {
+        handledFinal = true;
+        setInterimTranscript('');
+        void handleSendRef.current(text, null);
+      },
+      onEnd: () => {
+        setInterimTranscript('');
+        if (handledFinal || !liveCallRef.current || statusRef.current !== 'LISTENING') {
+          if (!liveCallRef.current) {
+            setStatus((prev) => (prev === 'LISTENING' ? 'READY' : prev));
+          }
+          return;
+        }
+        if (liveCallTimerRef.current) window.clearTimeout(liveCallTimerRef.current);
+        liveCallTimerRef.current = window.setTimeout(() => {
+          liveCallTimerRef.current = null;
+          if (!liveCallRef.current || statusRef.current !== 'LISTENING') return;
+          void startLiveCallListening();
+        }, 320);
+      },
+      onError: (msg) => {
+        setInterimTranscript('');
+        if (liveCallTimerRef.current) {
+          window.clearTimeout(liveCallTimerRef.current);
+          liveCallTimerRef.current = null;
+        }
+        setLiveCallActive(false);
+        liveCallRef.current = false;
+        setStatus('READY');
+        void wakeLockRef.current?.disable();
+        showNotice(msg);
+      },
+    });
+
+    if (!started && liveCallRef.current) {
+      setLiveCallActive(false);
+      liveCallRef.current = false;
+      setStatus('READY');
+      await wakeLockRef.current?.disable();
+    }
+    return started;
+  }, [showNotice]);
+
+  const scheduleLiveCallRelisten = useCallback(() => {
+    if (!liveCallRef.current) {
+      setStatus('READY');
+      void wakeLockRef.current?.disable();
+      return;
+    }
+    if (liveCallTimerRef.current) window.clearTimeout(liveCallTimerRef.current);
+    liveCallTimerRef.current = window.setTimeout(() => {
+      liveCallTimerRef.current = null;
+      if (!liveCallRef.current || !voiceEngineRef.current) return;
+      void startLiveCallListening();
+    }, 320);
+  }, [startLiveCallListening]);
+
+  const handleSend = useCallback(
+    async (overridePrompt?: string, overrideAttachment?: ChatAttachment | null) => {
+      const currentSettings = settingsRef.current;
+      if (!currentSettings.geminiKey && !currentSettings.openRouterKey) {
+        setStatus('API KEY REQUIRED');
+        return;
+      }
+
+      const rawText = (overridePrompt ?? inputText).trim();
+      const fileAttachment = overrideAttachment !== undefined ? overrideAttachment : attachedFile;
+      if (!rawText && !fileAttachment) return;
+      if (sending) return;
+
+      // Support natural voice/text hang-up during continuous Live Voice Call mode
+      const normalizedCmd = rawText.toLowerCase();
+      if (
+        liveCallRef.current &&
+        (normalizedCmd === 'end call' ||
+          normalizedCmd === 'stop call' ||
+          normalizedCmd === 'hang up' ||
+          normalizedCmd === 'call cut pannu' ||
+          normalizedCmd === 'call end pannu')
+      ) {
+        if (liveCallTimerRef.current) {
+          window.clearTimeout(liveCallTimerRef.current);
+          liveCallTimerRef.current = null;
+        }
+        setLiveCallActive(false);
+        liveCallRef.current = false;
+        voiceEngineRef.current?.stopListening();
+        voiceEngineRef.current?.stopSpeaking();
+        setInterimTranscript('');
+        if (overridePrompt === undefined) setInputText('');
+        setMessages((prev) => [
+          ...prev,
+          { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+          {
+            id: `a-${Date.now() + 1}`,
+            role: 'assistant',
+            text: normalizedCmd.includes('pannu')
+              ? 'Live call cut panniten, sir. Epothum ready-ah irukken.'
+              : 'Live voice call ended. Standing by, sir.',
+            timestamp: formatTimestamp(),
+          },
+        ]);
+        setStatus('READY');
+        void wakeLockRef.current?.disable();
+        return;
+      }
+
+      const defaultLabel =
+        fileAttachment?.kind === 'document'
+          ? 'Explain and solve the questions in this document step by step.'
+          : 'Solve and explain this uploaded question step by step.';
+
+      const userMessage: ChatMessage = {
+        id: `u-${Date.now()}`,
+        role: 'user',
+        text: rawText || defaultLabel,
+        timestamp: formatTimestamp(),
+        imageDataUrl: fileAttachment?.kind === 'image' ? fileAttachment.dataUrl : undefined,
+        attachment: fileAttachment ?? undefined,
+      };
+
+      const historySnapshot = [...messagesRef.current];
+      setMessages((prev) => [...prev, userMessage]);
+      if (overridePrompt === undefined) setInputText('');
+      if (overrideAttachment === undefined) setAttachedFile(null);
+      setAttachMenuOpen(false);
+      setInterimTranscript('');
+      setSending(true);
+      statusRef.current = 'THINKING';
+      setStatus('THINKING');
+
+      const voiceEngine = voiceEngineRef.current;
+      voiceEngine?.stopListening();
+      voiceEngine?.stopSpeaking();
+      void wakeLockRef.current?.enable();
+
+      const speakAndAppend = (replyText: string) => {
+        const assistantMsg: ChatMessage = {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          text: replyText,
+          timestamp: formatTimestamp(),
+        };
+        setMessages((prev) => [...prev, assistantMsg]);
+
+        if (!mutedRef.current && voiceEngine) {
+          setStatus('SPEAKING');
+          voiceEngine.speak(replyText, {
+            onStart: () => setStatus('SPEAKING'),
+            onEnd: () => {
+              scheduleLiveCallRelisten();
+            },
+          });
+        } else {
+          scheduleLiveCallRelisten();
+        }
+      };
+
+      try {
+        // 1. Check autonomous local/device command router first (when no file is attached)
+        let deviceContext: string | undefined;
+        if (!fileAttachment && rawText) {
+          const routed = await routeAutonomousCommand(rawText);
+          if (routed.pendingConfirmation) {
+            setPendingConfirmation(routed.pendingConfirmation);
+          }
+          if (routed.handled && routed.reply) {
+            speakAndAppend(routed.reply);
+            return;
+          }
+          deviceContext = routed.deviceContext;
+        }
+
+        // 2. Otherwise dispatch to user's Gemini or OpenRouter model (with optional device context)
+        const enrichedPrompt = deviceContext
+          ? `${rawText}\n\n[Live device context]\n${deviceContext}`
+          : rawText;
+
+        const replyText = await sendAssistantMessage({
+          settings: currentSettings,
+          history: historySnapshot,
+          prompt: enrichedPrompt,
+          attachment: fileAttachment ?? undefined,
+        });
+
+        speakAndAppend(replyText);
+      } catch (err) {
+        const errText = err instanceof Error ? err.message : 'Unable to reach AI provider.';
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `e-${Date.now()}`,
+            role: 'assistant',
+            text: errText,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+        setStatus('READY');
+        void wakeLockRef.current?.disable();
+      } finally {
+        setSending(false);
+      }
+    },
+    [attachedFile, inputText, scheduleLiveCallRelisten, sending]
+  );
+
+  const handleConfirmPending = useCallback(() => {
+    if (!pendingConfirmation) return;
+    const current = pendingConfirmation;
+    setPendingConfirmation(null);
+    const outcome = executeConfirmedAction(current);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `c-${Date.now()}`,
+        role: 'assistant',
+        text: outcome,
+        timestamp: formatTimestamp(),
+      },
+    ]);
+    if (!mutedRef.current && voiceEngineRef.current) {
+      setStatus('SPEAKING');
+      voiceEngineRef.current.speak(outcome, {
+        onStart: () => setStatus('SPEAKING'),
+        onEnd: () => setStatus('READY'),
+      });
+    }
+  }, [pendingConfirmation]);
+
+  const handleToggleConfirmedFile = useCallback((path: string) => {
+    setPendingConfirmation((prev) => {
+      if (!prev || prev.kind !== 'delete_files') return prev;
+      const current = new Set(prev.selectedPaths ?? []);
+      if (current.has(path)) current.delete(path);
+      else current.add(path);
+      return { ...prev, selectedPaths: Array.from(current) };
+    });
+  }, []);
+
+  const handleRunDailyBriefing = useCallback(async () => {
+    setStatus('THINKING');
+    const summary = await buildDailyBriefing();
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `b-${Date.now()}`,
+        role: 'assistant',
+        text: summary,
+        timestamp: formatTimestamp(),
+      },
+    ]);
+    if (!mutedRef.current && voiceEngineRef.current) {
+      setStatus('SPEAKING');
+      voiceEngineRef.current.speak(summary, {
+        onStart: () => setStatus('SPEAKING'),
+        onEnd: () => setStatus('READY'),
+      });
+    } else {
+      setStatus('READY');
+    }
+  }, []);
+
+  // Background wake-word listener ("Hey Sachu") — pauses automatically while busy
+  const handleSendRef = useRef(handleSend);
+  useEffect(() => {
+    handleSendRef.current = handleSend;
+  }, [handleSend]);
+
+  useEffect(() => {
+    const ww = wakeWordRef.current;
+    if (!ww) return;
+    if (!settings.wakeWordEnabled || !hasAnyKey) {
+      ww.stop();
+      return;
+    }
+    const ok = ww.start((trailing) => {
+      if (trailing) {
+        void handleSendRef.current(trailing, null);
+      } else {
+        showNotice('Yes, sir? Listening…');
+        void voiceEngineRef.current?.startListening({
+          onInterim: (text) => setInterimTranscript(text),
+          onFinal: (text) => {
+            setInterimTranscript('');
+            void handleSendRef.current(text, null);
+          },
+          onEnd: () => {
+            setInterimTranscript('');
+            setStatus((prev) => (prev === 'LISTENING' ? 'READY' : prev));
+          },
+          onError: () => {
+            setInterimTranscript('');
+            setStatus((prev) => (prev === 'LISTENING' ? 'READY' : prev));
+          },
+        });
+        setStatus('LISTENING');
+      }
+    });
+    if (!ok) {
+      showNotice('Wake word listening is not supported in this browser.');
+    }
+    return () => ww.stop();
+  }, [settings.wakeWordEnabled, hasAnyKey, showNotice]);
+
+  useEffect(() => {
+    const busy =
+      liveCallActive ||
+      status === 'LISTENING' ||
+      status === 'THINKING' ||
+      status === 'SPEAKING' ||
+      showSettings;
+    wakeWordRef.current?.setPaused(busy);
+  }, [liveCallActive, status, showSettings]);
+
+  const handleToggleLiveCall = useCallback(async () => {
+    const engine = voiceEngineRef.current;
+    if (!engine) return;
+
+    if (!settingsRef.current.geminiKey && !settingsRef.current.openRouterKey) {
+      setStatus('API KEY REQUIRED');
+      return;
+    }
+
+    if (liveCallRef.current) {
+      if (liveCallTimerRef.current) {
+        window.clearTimeout(liveCallTimerRef.current);
+        liveCallTimerRef.current = null;
+      }
+      setLiveCallActive(false);
+      liveCallRef.current = false;
+      engine.stopListening();
+      engine.stopSpeaking();
+      setInterimTranscript('');
+      setStatus('READY');
+      await wakeLockRef.current?.disable();
+      showNotice('Live voice call ended.');
+      return;
+    }
+
+    if (mutedRef.current) {
+      setMuted(false);
+      engine.setMuted(false);
+    }
+
+    setLiveCallActive(true);
+    liveCallRef.current = true;
+    await wakeLockRef.current?.enable();
+    showNotice('Live voice call active — say "End call" to stop.');
+
+    await startLiveCallListening();
+  }, [showNotice, startLiveCallListening]);
+
+  const handleToggleMic = useCallback(async () => {
+    const engine = voiceEngineRef.current;
+    if (!engine) return;
+
+    if (!settingsRef.current.geminiKey && !settingsRef.current.openRouterKey) {
+      setStatus('API KEY REQUIRED');
+      return;
+    }
+
+    if (status === 'LISTENING' || status === 'SPEAKING') {
+      engine.stopSpeaking();
+      engine.stopListening();
+      setInterimTranscript('');
+      setStatus('READY');
+      if (!liveCallRef.current) {
+        await wakeLockRef.current?.disable();
+      }
+      return;
+    }
+
+    if (mutedRef.current) {
+      setMuted(false);
+      engine.setMuted(false);
+    }
+
+    await wakeLockRef.current?.enable();
+    setStatus('LISTENING');
+    setInterimTranscript('');
+
+    const started = await engine.startListening({
+      onInterim: (text) => {
+        setInterimTranscript(text);
+      },
+      onFinal: (text) => {
+        setInterimTranscript('');
+        void handleSend(text, attachedFile);
+      },
+      onEnd: () => {
+        setInterimTranscript('');
+        setStatus((prev) => (prev === 'LISTENING' ? 'READY' : prev));
+        void wakeLockRef.current?.disable();
+      },
+      onError: (msg) => {
+        setInterimTranscript('');
+        setStatus('READY');
+        void wakeLockRef.current?.disable();
+        showNotice(msg);
+      },
+    });
+
+    if (!started) {
+      setStatus('READY');
+      await wakeLockRef.current?.disable();
+    }
+  }, [attachedFile, handleSend, showNotice, status]);
+
+  const handlePowerReset = useCallback(() => {
+    if (liveCallTimerRef.current) {
+      window.clearTimeout(liveCallTimerRef.current);
+      liveCallTimerRef.current = null;
+    }
+    setLiveCallActive(false);
+    liveCallRef.current = false;
+    const engine = voiceEngineRef.current;
+    engine?.stopListening();
+    engine?.stopSpeaking();
+    void wakeLockRef.current?.disable();
+
+    const nextMuted = !mutedRef.current;
+    setMuted(nextMuted);
+    engine?.setMuted(nextMuted);
+
+    setMessages([createGreetingMessage()]);
+    setAttachedFile(null);
+    setAttachMenuOpen(false);
+    setInputText('');
+    setInterimTranscript('');
+    setStatus(hasAnyKey ? 'READY' : 'API KEY REQUIRED');
+    showNotice(nextMuted ? 'Session reset & audio muted.' : 'Session reset & audio active.');
+  }, [hasAnyKey, showNotice]);
+
+  const handleFilePick = (
+    e: React.ChangeEvent<HTMLInputElement>,
+    kind: 'image' | 'document'
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    setAttachMenuOpen(false);
+    if (!file) return;
+
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      showNotice('File is too large. Please upload a file under 15 MB.');
+      return;
+    }
+
+    if (kind === 'image') {
+      if (!file.type.startsWith('image/')) {
+        showNotice('Please select a valid image file.');
+        return;
+      }
+    } else {
+      const lower = file.name.toLowerCase();
+      const allowed =
+        lower.endsWith('.pdf') ||
+        lower.endsWith('.txt') ||
+        lower.endsWith('.md') ||
+        file.type === 'application/pdf' ||
+        file.type === 'text/plain' ||
+        file.type === 'text/markdown';
+      if (!allowed) {
+        showNotice('Please select a PDF, TXT, or MD document.');
+        return;
+      }
+    }
+
+    const mimeType = kind === 'image' ? file.type || 'image/jpeg' : resolveDocumentMimeType(file);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setAttachedFile({
+          kind,
+          name: file.name,
+          mimeType,
+          dataUrl: reader.result,
+          sizeBytes: file.size,
+        });
+      }
+    };
+    reader.onerror = () => {
+      showNotice('Unable to read the selected file.');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  return (
+    <div
+      className="relative h-screen w-screen overflow-hidden bg-black text-white"
+      style={{ fontFamily: "'Outfit', system-ui, -apple-system, sans-serif" }}
+    >
+      {/* Unified full-screen pure OLED #000000 starfield + 3D Harmonic Particle Core canvas */}
+      <div
+        ref={canvasHostRef}
+        aria-label={`${BRANDING.APP_NAME} 3D harmonic particle sphere`}
+        className="fixed inset-0 z-0 h-full w-full touch-none overflow-hidden bg-black"
+      />
+
+      {/* Top Header */}
+      <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between px-5 pt-5 sm:px-7 sm:pt-6">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="relative flex h-2.5 w-2.5 shrink-0 items-center justify-center">
+            {liveCallActive && (
+              <span
+                aria-hidden="true"
+                className="absolute inline-flex h-5 w-5 animate-ping rounded-full bg-cyan-300/60"
+              />
+            )}
+            <span
+              aria-hidden="true"
+              className={`relative h-2 w-2 rounded-full ${
+                status === 'API KEY REQUIRED'
+                  ? 'bg-amber-300 shadow-[0_0_10px_rgba(252,211,77,0.85)]'
+                  : liveCallActive
+                    ? 'bg-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.95)]'
+                    : 'bg-white shadow-[0_0_10px_rgba(255,255,255,0.95),0_0_20px_rgba(165,243,252,0.75)]'
+              }`}
+            />
+          </span>
+          <div className="min-w-0">
+            <h1 className="truncate text-sm font-medium tracking-[0.28em] text-white sm:text-base">
+              {BRANDING.APP_NAME_SPACED}
+            </h1>
+            <p
+              className="mt-0.5 text-[10px] font-medium tracking-[0.2em] text-slate-400"
+              style={{ fontFamily: "'JetBrains Mono', monospace" }}
+            >
+              {liveCallActive ? `LIVE CALL · ${status}` : status}
+            </p>
+          </div>
+        </div>
+
+        <div className="pointer-events-auto flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => void handleToggleLiveCall()}
+            aria-pressed={liveCallActive}
+            aria-label={liveCallActive ? 'End live voice call' : 'Start live voice call'}
+            title={liveCallActive ? 'End live voice call' : 'Continuous live voice call'}
+            className={`flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border transition-colors ${
+              liveCallActive
+                ? 'border-cyan-300/80 bg-cyan-400/20 text-cyan-200 shadow-[0_0_18px_rgba(34,211,238,0.35)]'
+                : 'border-white/10 bg-[#0B0F16]/75 text-slate-300 hover:border-cyan-300/40 hover:text-cyan-200'
+            }`}
+          >
+            {liveCallActive ? <PhoneOff className="h-4 w-4" /> : <PhoneCall className="h-4 w-4" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            aria-pressed={expanded}
+            aria-label={expanded ? 'Hide system telemetry bar' : 'Show system telemetry bar'}
+            title={expanded ? 'Hide telemetry bar' : 'System telemetry bar'}
+            className={`flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border transition-colors ${
+              expanded
+                ? 'border-cyan-300/60 bg-cyan-400/15 text-cyan-200'
+                : 'border-white/10 bg-[#0B0F16]/75 text-slate-300 hover:border-white/25 hover:text-white'
+            }`}
+          >
+            {expanded ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowSettings(true)}
+            aria-label={`Open ${BRANDING.EVO_HOME_TITLE}`}
+            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-[#0B0F16]/75 text-slate-300 transition-colors hover:border-white/25 hover:text-white"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handlePowerReset}
+            aria-label="Reset session and toggle mute"
+            title={muted ? 'Unmute & reset session' : 'Mute & reset session'}
+            className={`flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border transition-colors ${
+              muted
+                ? 'border-rose-400/60 bg-rose-500/20 text-rose-300'
+                : 'border-rose-500/30 bg-[#0B0F16]/75 text-rose-400 hover:border-rose-400/60 hover:bg-rose-500/15 hover:text-rose-300'
+            }`}
+          >
+            <Power className="h-4 w-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* Expandable System Telemetry Bar (toggled via top-right expand icon) */}
+      {expanded && !showSettings && <TelemetryBar />}
+
+      {/* Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          className={`pointer-events-none fixed left-1/2 z-40 max-w-[90vw] -translate-x-1/2 rounded-full border border-cyan-200/25 bg-[#0C121B]/95 px-4 py-2 text-center text-xs text-cyan-100 shadow-[0_8px_30px_rgba(0,0,0,0.85)] ${
+            expanded ? 'top-48 sm:top-44' : 'top-20'
+          }`}
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Persistent Info Note when Gemini key is saved under AI Studio preview restriction */}
+      {previewInfoNote && !showSettings && (
+        <div
+          role="status"
+          className={`fixed left-1/2 z-30 flex w-[min(92vw,34rem)] -translate-x-1/2 items-start justify-between gap-3 rounded-xl border border-amber-300/30 bg-[#14120C]/95 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-amber-100 shadow-[0_10px_30px_rgba(0,0,0,0.85)] ${
+            expanded ? 'top-48 sm:top-44' : 'top-20'
+          }`}
+        >
+          <span>{previewInfoNote}</span>
+          <button
+            type="button"
+            onClick={() => setPreviewInfoNote(null)}
+            aria-label="Dismiss info note"
+            className="mt-0.5 flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-amber-200/80 hover:bg-amber-200/15 hover:text-amber-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Transparent Floating Chat Layer (z-10) over full-screen starfield canvas (always visible) */}
+      {(
+        <>
+          <div className="pointer-events-none fixed inset-x-0 top-[34vh] bottom-[76px] z-10 flex flex-col items-center bg-transparent px-4 sm:px-6">
+            <div className="flex min-h-0 w-full max-w-2xl flex-1 flex-col gap-3 bg-transparent">
+              {/* Scrollable message container with fade mask applied ONLY to this wrapper */}
+              <div
+                ref={chatScrollRef}
+                className="pointer-events-auto flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto bg-transparent pt-6 pb-2 pr-0.5 [mask-image:linear-gradient(to_bottom,transparent_0%,black_18%,black_100%)] [-webkit-mask-image:linear-gradient(to_bottom,transparent_0%,black_18%,black_100%)]"
+              >
+                {messages.map((msg) => {
+                  const isAssistant = msg.role === 'assistant';
+                  return (
+                    <article
+                      key={msg.id}
+                      className={`first:mt-auto rounded-2xl border px-4 py-3.5 shadow-[0_10px_32px_rgba(0,0,0,0.65)] ${
+                      isAssistant
+                        ? 'border-white/10 bg-[#11151C]/90'
+                        : 'ml-auto max-w-[88%] border-cyan-300/20 bg-[#111822]/90'
+                    }`}
+                  >
+                    <div className="mb-1.5 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        {isAssistant && <OrbAvatar size={24} />}
+                        <span
+                          className={`text-[11px] font-semibold tracking-[0.16em] ${
+                            isAssistant ? 'text-cyan-100/95' : 'text-slate-300'
+                          }`}
+                        >
+                          {isAssistant ? BRANDING.ASSISTANT_SHORT_NAME : 'YOU'}
+                        </span>
+                      </div>
+                      <span
+                        className="text-[10px] text-slate-500 tabular-nums"
+                        style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                      >
+                        {msg.timestamp}
+                      </span>
+                    </div>
+
+                    {msg.attachment?.kind === 'document' ? (
+                      <div className="mb-2 inline-flex max-w-full items-center gap-2 rounded-xl border border-cyan-300/25 bg-black/45 px-3 py-2 text-xs text-cyan-100">
+                        <FileText className="h-4 w-4 shrink-0 text-cyan-300" aria-hidden="true" />
+                        <span className="truncate font-medium">{msg.attachment.name}</span>
+                        {msg.attachment.sizeBytes ? (
+                          <span className="shrink-0 text-[10px] text-slate-400">
+                            {formatFileSize(msg.attachment.sizeBytes)}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : (
+                      (msg.attachment?.dataUrl || msg.imageDataUrl) && (
+                        <img
+                          src={msg.attachment?.dataUrl ?? msg.imageDataUrl}
+                          alt={msg.attachment?.name || 'Attached query'}
+                          className="mb-2 max-h-40 rounded-xl border border-white/10 object-cover"
+                        />
+                      )
+                    )}
+
+                    <p className="text-[13.5px] leading-relaxed text-slate-100 sm:text-sm">
+                      {msg.text}
+                    </p>
+                  </article>
+                );
+              })}
+
+              {interimTranscript && (
+                <article className="ml-auto max-w-[88%] rounded-2xl border border-cyan-300/30 bg-[#0E1621]/90 px-4 py-2.5 text-xs italic text-cyan-100/90">
+                  {interimTranscript}…
+                </article>
+              )}
+            </div>
+
+            {/* Explicit User Confirmation Card for sensitive/destructive actions */}
+            {pendingConfirmation && (
+              <div
+                role="alertdialog"
+                aria-label={pendingConfirmation.title}
+                className="pointer-events-auto rounded-2xl border border-amber-300/35 bg-[#12100B]/95 p-4 shadow-[0_12px_36px_rgba(0,0,0,0.85)]"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-xs font-semibold tracking-[0.16em] text-amber-200">
+                      {pendingConfirmation.title.toUpperCase()}
+                    </h3>
+                    <p className="mt-1 text-xs text-slate-200">
+                      {pendingConfirmation.description}
+                    </p>
+                  </div>
+                </div>
+
+                {pendingConfirmation.kind === 'delete_files' && pendingConfirmation.files && (
+                  <div className="mt-3 max-h-36 space-y-1.5 overflow-y-auto pr-1">
+                    {pendingConfirmation.files.map((file) => {
+                      const checked = pendingConfirmation.selectedPaths?.includes(file.path) ?? false;
+                      const sizeMb = (file.sizeBytes / (1024 * 1024)).toFixed(2);
+                      return (
+                        <label
+                          key={file.path}
+                          className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/50 px-2.5 py-2 text-[11px]"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => handleToggleConfirmedFile(file.path)}
+                              className="h-3.5 w-3.5 accent-amber-300"
+                            />
+                            <span className="truncate text-slate-100">{file.name}</span>
+                          </span>
+                          <span className="shrink-0 text-[10px] uppercase tracking-[0.1em] text-slate-400">
+                            {file.category} · {sizeMb} MB
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="mt-3.5 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPendingConfirmation(null)}
+                    className="h-9 cursor-pointer rounded-xl border border-white/15 bg-black/50 px-3.5 text-[11px] font-medium tracking-[0.12em] text-slate-300 hover:border-white/30 hover:text-white"
+                  >
+                    CANCEL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmPending}
+                    className="h-9 cursor-pointer rounded-xl bg-amber-300 px-4 text-[11px] font-semibold tracking-[0.12em] text-black hover:bg-amber-200"
+                  >
+                    {pendingConfirmation.confirmLabel}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Compact removable attachment preview chip (image thumbnail or PDF/doc chip) */}
+            {attachedFile && (
+              <div className="pointer-events-auto flex max-w-full items-center gap-2.5 self-start rounded-xl border border-cyan-200/25 bg-[#101620]/95 p-2 pr-2.5 shadow-[0_10px_28px_rgba(0,0,0,0.75)]">
+                {attachedFile.kind === 'image' ? (
+                  <img
+                    src={attachedFile.dataUrl}
+                    alt={attachedFile.name}
+                    className="h-11 w-11 shrink-0 rounded-lg object-cover border border-white/10"
+                  />
+                ) : (
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-cyan-300/30 bg-cyan-500/15 text-cyan-200">
+                    <FileText className="h-5 w-5" aria-hidden="true" />
+                  </div>
+                )}
+                <div className="min-w-0 max-w-[14rem]">
+                  <div className="truncate text-xs font-medium text-white">
+                    {attachedFile.name}
+                  </div>
+                  <div className="mt-0.5 text-[10px] tracking-[0.06em] text-slate-400">
+                    {attachedFile.kind === 'document'
+                      ? `${attachedFile.name.toLowerCase().endsWith('.pdf') ? 'PDF' : 'DOC'}${attachedFile.sizeBytes ? ` · ${formatFileSize(attachedFile.sizeBytes)}` : ''}`
+                      : `Image ready${attachedFile.sizeBytes ? ` · ${formatFileSize(attachedFile.sizeBytes)}` : ''}`}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAttachedFile(null)}
+                  aria-label="Remove attached file"
+                  className="ml-0.5 flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white/10 text-slate-300 transition-colors hover:bg-white/20 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+            </div>
+          </div>
+
+          {/* Bottom Input Pill floating transparently over the bottom starfield */}
+          <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex justify-center bg-transparent px-4 pb-3 sm:px-6">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSend();
+              }}
+              className="pointer-events-auto relative flex w-full max-w-2xl items-center gap-2 rounded-full border border-white/15 bg-[#0E1218]/94 px-2.5 py-2 shadow-[0_12px_40px_rgba(0,0,0,0.85)]"
+            >
+              {/* Hidden file pickers for Camera, Gallery Image, and PDF / Text Documents */}
+              <input
+                ref={cameraInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={(e) => handleFilePick(e, 'image')}
+                className="hidden"
+              />
+              <input
+                ref={galleryInputRef}
+                type="file"
+                accept="image/*"
+                onChange={(e) => handleFilePick(e, 'image')}
+                className="hidden"
+              />
+              <input
+                ref={docInputRef}
+                type="file"
+                accept=".pdf,.txt,.md,application/pdf,text/plain,text/markdown"
+                onChange={(e) => handleFilePick(e, 'document')}
+                className="hidden"
+              />
+
+              {/* Circular + Attachment Menu Button & Dark Glassmorphic Popup */}
+              <div ref={attachMenuRef} className="relative shrink-0">
+                {attachMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Attachment options"
+                    className="absolute bottom-[calc(100%+12px)] left-0 z-30 w-56 overflow-hidden rounded-2xl border border-cyan-200/20 bg-[#0B0F17]/95 p-1.5 shadow-[0_16px_44px_rgba(0,0,0,0.9)]"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAttachMenuOpen(false);
+                        cameraInputRef.current?.click();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left text-xs font-medium text-slate-100 transition-colors hover:bg-white/10 hover:text-cyan-100"
+                    >
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-cyan-300/25 bg-cyan-500/12 text-cyan-200">
+                        <Camera className="h-4 w-4" aria-hidden="true" />
+                      </span>
+                      <span>
+                        <span className="block">Take Photo</span>
+                        <span className="block text-[10px] font-normal text-slate-400">
+                          Snap notes or textbook
+                        </span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAttachMenuOpen(false);
+                        galleryInputRef.current?.click();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left text-xs font-medium text-slate-100 transition-colors hover:bg-white/10 hover:text-cyan-100"
+                    >
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/[0.06] text-slate-200">
+                        <ImageIcon className="h-4 w-4" aria-hidden="true" />
+                      </span>
+                      <span>
+                        <span className="block">Upload Image</span>
+                        <span className="block text-[10px] font-normal text-slate-400">
+                          Screenshots &amp; diagrams
+                        </span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAttachMenuOpen(false);
+                        docInputRef.current?.click();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left text-xs font-medium text-slate-100 transition-colors hover:bg-white/10 hover:text-cyan-100"
+                    >
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-amber-300/25 bg-amber-500/12 text-amber-200">
+                        <FileText className="h-4 w-4" aria-hidden="true" />
+                      </span>
+                      <span>
+                        <span className="block">Upload PDF / Document</span>
+                        <span className="block text-[10px] font-normal text-slate-400">
+                          .pdf, .txt, .md notes
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setAttachMenuOpen((v) => !v)}
+                  aria-haspopup="menu"
+                  aria-expanded={attachMenuOpen}
+                  aria-label="Open attachment menu"
+                  title="Attach photo, image, or PDF document"
+                  className={`flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full border transition-all ${
+                    attachMenuOpen
+                      ? 'rotate-45 border-cyan-300/60 bg-cyan-400/20 text-cyan-100'
+                      : 'border-white/15 bg-white/[0.06] text-slate-200 hover:border-cyan-300/40 hover:bg-white/12 hover:text-white'
+                  }`}
+                >
+                  <Plus className="h-4.5 w-4.5" />
+                </button>
+              </div>
+
+              <input
+                type="text"
+                value={inputText}
+                onChange={(e) => setInputText(e.target.value)}
+                placeholder={BRANDING.INPUT_PLACEHOLDER}
+                disabled={sending}
+                className="h-10 min-w-0 flex-1 bg-transparent px-1 text-sm text-white placeholder:text-slate-500 focus:outline-none disabled:opacity-60"
+              />
+
+              <button
+                type="button"
+                onClick={() => void handleToggleMic()}
+                aria-pressed={status === 'LISTENING'}
+                aria-label={status === 'LISTENING' ? 'Stop listening' : 'Start voice input'}
+                className={`flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                  status === 'LISTENING'
+                    ? 'bg-cyan-400/25 text-cyan-200 ring-1 ring-cyan-300/60'
+                    : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+              >
+                {status === 'LISTENING' ? (
+                  <MicOff className="h-4.5 w-4.5" />
+                ) : (
+                  <Mic className="h-4.5 w-4.5" />
+                )}
+              </button>
+
+              <button
+                type="submit"
+                disabled={sending || (!inputText.trim() && !attachedFile)}
+                aria-label="Send message"
+                className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-black transition-colors hover:bg-cyan-100 disabled:cursor-not-allowed disabled:bg-white/15 disabled:text-slate-500"
+              >
+                <ArrowUp className="h-4.5 w-4.5" />
+              </button>
+            </form>
+          </div>
+        </>
+      )}
+
+      {/* Interactive draggable cyan/magenta glowing mini orb preview (browser mode) */}
+      {settings.floatingOrbEnabled && !window.AndroidBridge && (
+        <FloatingOrbPreview
+          onTap={() => {
+            setShowSettings(false);
+            setExpanded(false);
+          }}
+        />
+      )}
+
+      {/* Full-screen SACHU EVO HOME Settings Screen */}
+      {showSettings && (
+        <EvoHomeSettings
+          settings={settings}
+          onUpdateSettings={handleUpdateSettings}
+          onClearKeys={handleClearKeys}
+          onBack={() => setShowSettings(false)}
+          onNotice={showNotice}
+          onRunDailyBriefing={() => void handleRunDailyBriefing()}
+        />
+      )}
+
+      {/* First-Launch INITIALIZE CORE Onboarding Modal */}
+      {!hasAnyKey && !showSettings && (
+        <InitializeCoreModal
+          initialProvider={settings.provider}
+          geminiModel={settings.geminiModel}
+          onActivate={handleActivateCore}
+        />
+      )}
+    </div>
+  );
+}

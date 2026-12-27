@@ -1,0 +1,526 @@
+import {
+  BRANDING,
+  DEFAULT_GEMINI_MODEL,
+  OPENROUTER_DEFAULT_MODEL,
+  STORAGE_KEYS,
+} from '../config/branding';
+import type {
+  AIProvider,
+  ChatAttachment,
+  ChatMessage,
+  GeminiModelId,
+  StoredSettings,
+} from '../types/assistant';
+
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
+
+export const PREVIEW_PROXY_INFO_NOTE =
+  'Gemini key saved (AI Studio preview blocks direct Google API calls; works natively in APK or use OpenRouter in preview).';
+
+export function isProxyGenerationDisabled(message: string): boolean {
+  return message.toUpperCase().includes('PROXY_GENERATION_DISABLED');
+}
+
+/**
+ * Loads user-owned settings strictly from device localStorage.
+ * Zero default API keys are ever hardcoded or bundled.
+ */
+export function loadStoredSettings(): StoredSettings {
+  const geminiKey = (localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ?? '').trim();
+  const openRouterKey = (localStorage.getItem(STORAGE_KEYS.OPENROUTER_API_KEY) ?? '').trim();
+  const rawProvider = localStorage.getItem(STORAGE_KEYS.PRIMARY_PROVIDER);
+  const provider: AIProvider =
+    rawProvider === 'openrouter' || rawProvider === 'gemini'
+      ? rawProvider
+      : geminiKey
+        ? 'gemini'
+        : openRouterKey
+          ? 'openrouter'
+          : 'gemini';
+
+  const rawModel = localStorage.getItem(STORAGE_KEYS.GEMINI_MODEL);
+  const geminiModel: GeminiModelId =
+    rawModel === 'gemini-3.5-flash' || rawModel === 'gemini-3.5-flash-lite'
+      ? rawModel
+      : DEFAULT_GEMINI_MODEL;
+
+  if (rawModel && rawModel !== geminiModel) {
+    localStorage.setItem(STORAGE_KEYS.GEMINI_MODEL, geminiModel);
+  }
+
+  const floatingOrbEnabled =
+    localStorage.getItem(STORAGE_KEYS.FLOATING_ORB_ENABLED) === 'true';
+
+  const wakeWordEnabled =
+    localStorage.getItem(STORAGE_KEYS.WAKE_WORD_ENABLED) === 'true';
+
+  const nativeFitnessHud = window.AndroidBridge?.getWallpaperFitnessHud?.();
+  const storedFitnessHud = localStorage.getItem(STORAGE_KEYS.WALLPAPER_FITNESS_HUD);
+  const wallpaperFitnessHudEnabled =
+    typeof nativeFitnessHud === 'boolean'
+      ? nativeFitnessHud
+      : storedFitnessHud !== 'false';
+
+  return {
+    geminiKey,
+    openRouterKey,
+    provider,
+    geminiModel,
+    floatingOrbEnabled,
+    wakeWordEnabled,
+    wallpaperFitnessHudEnabled,
+  };
+}
+
+export function saveStoredSettings(next: Partial<StoredSettings>): void {
+  if (next.geminiKey !== undefined) {
+    const val = next.geminiKey.trim();
+    if (val) localStorage.setItem(STORAGE_KEYS.GEMINI_API_KEY, val);
+    else localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
+  }
+  if (next.openRouterKey !== undefined) {
+    const val = next.openRouterKey.trim();
+    if (val) localStorage.setItem(STORAGE_KEYS.OPENROUTER_API_KEY, val);
+    else localStorage.removeItem(STORAGE_KEYS.OPENROUTER_API_KEY);
+  }
+  if (next.provider !== undefined) {
+    localStorage.setItem(STORAGE_KEYS.PRIMARY_PROVIDER, next.provider);
+  }
+  if (next.geminiModel !== undefined) {
+    localStorage.setItem(STORAGE_KEYS.GEMINI_MODEL, next.geminiModel);
+  }
+  if (next.floatingOrbEnabled !== undefined) {
+    localStorage.setItem(
+      STORAGE_KEYS.FLOATING_ORB_ENABLED,
+      next.floatingOrbEnabled ? 'true' : 'false'
+    );
+  }
+  if (next.wakeWordEnabled !== undefined) {
+    localStorage.setItem(
+      STORAGE_KEYS.WAKE_WORD_ENABLED,
+      next.wakeWordEnabled ? 'true' : 'false'
+    );
+    window.AndroidBridge?.setWakeWordEnabled?.(next.wakeWordEnabled);
+  }
+  if (next.wallpaperFitnessHudEnabled !== undefined) {
+    localStorage.setItem(
+      STORAGE_KEYS.WALLPAPER_FITNESS_HUD,
+      next.wallpaperFitnessHudEnabled ? 'true' : 'false'
+    );
+    window.AndroidBridge?.setWallpaperFitnessHud?.(next.wallpaperFitnessHudEnabled);
+  }
+}
+
+export function clearStoredKeys(): void {
+  localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
+  localStorage.removeItem(STORAGE_KEYS.OPENROUTER_API_KEY);
+}
+
+function parseDataUrl(dataUrl: string): { mimeType: string; base64: string } | null {
+  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) return null;
+  return { mimeType: match[1], base64: match[2] };
+}
+
+function decodeBase64Text(base64: string): string {
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder('utf-8').decode(bytes);
+  } catch {
+    return '';
+  }
+}
+
+interface GeminiResponsePayload {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{ text?: string }>;
+    };
+  }>;
+  error?:
+    | {
+        message?: string;
+        code?: number;
+        status?: string;
+      }
+    | string;
+}
+
+interface OpenRouterResponsePayload {
+  choices?: Array<{
+    message?: {
+      content?: string;
+    };
+  }>;
+  error?: {
+    message?: string;
+  };
+}
+
+function extractGeminiText(data: GeminiResponsePayload): string {
+  const parts = data.candidates?.[0]?.content?.parts ?? [];
+  return parts
+    .map((p) => (typeof p.text === 'string' ? p.text : ''))
+    .join('')
+    .trim();
+}
+
+function extractGeminiErrorMessage(
+  data: GeminiResponsePayload,
+  rawText: string,
+  status: number
+): string {
+  if (typeof data?.error === 'string' && data.error.trim()) {
+    return data.error.trim();
+  }
+  if (data?.error && typeof data.error === 'object' && data.error.message) {
+    return data.error.message;
+  }
+  if (rawText.trim()) {
+    return rawText.trim();
+  }
+  return `Gemini returned HTTP ${status}.`;
+}
+
+/**
+ * Executes Gemini REST POST requests through native Kotlin `AndroidBridge.httpPost`
+ * when running inside the Android APK, falling back to browser `fetch()` on the web.
+ */
+async function postGeminiJson(
+  url: string,
+  payload: unknown
+): Promise<{ ok: boolean; status: number; data: GeminiResponsePayload; errorMessage?: string }> {
+  const jsonBody = JSON.stringify(payload);
+
+  if (typeof window !== 'undefined' && typeof window.AndroidBridge?.httpPost === 'function') {
+    const rawText = window.AndroidBridge.httpPost(url, jsonBody);
+    let data: GeminiResponsePayload = {};
+    try {
+      data = JSON.parse(rawText) as GeminiResponsePayload;
+    } catch {
+      return {
+        ok: false,
+        status: 500,
+        data: {},
+        errorMessage: rawText.trim() || 'Invalid response returned from Android HTTP bridge.',
+      };
+    }
+
+    if (data?.error) {
+      const code =
+        typeof data.error === 'object' && typeof data.error.code === 'number'
+          ? data.error.code
+          : 500;
+      return {
+        ok: false,
+        status: code,
+        data,
+        errorMessage: extractGeminiErrorMessage(data, rawText, code),
+      };
+    }
+
+    return { ok: true, status: 200, data };
+  }
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: jsonBody,
+  });
+
+  const rawText = await response.text().catch(() => '');
+  let data: GeminiResponsePayload = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText) as GeminiResponsePayload;
+    } catch {
+      data = {};
+    }
+  }
+
+  if (!response.ok) {
+    return {
+      ok: false,
+      status: response.status,
+      data,
+      errorMessage: extractGeminiErrorMessage(data, rawText, response.status),
+    };
+  }
+
+  return { ok: true, status: response.status, data };
+}
+
+export interface ApiKeyValidationResult {
+  ok: boolean;
+  message: string;
+  savedInPreview?: boolean;
+}
+
+/**
+ * Validates the user's API key directly against Google Gemini (via native AndroidBridge
+ * when available, else browser fetch) or OpenRouter (100% direct browser fetch).
+ */
+export async function validateApiKey(
+  provider: AIProvider,
+  apiKey: string,
+  geminiModel: GeminiModelId = DEFAULT_GEMINI_MODEL
+): Promise<ApiKeyValidationResult> {
+  const trimmedKey = apiKey.trim();
+  if (!trimmedKey) {
+    return { ok: false, message: 'Please paste a valid API key first.' };
+  }
+
+  try {
+    if (provider === 'gemini') {
+      const url = `${GEMINI_API_BASE}/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(trimmedKey)}`;
+      const res = await postGeminiJson(url, {
+        contents: [{ parts: [{ text: 'Reply OK' }] }],
+      });
+
+      if (!res.ok) {
+        const apiError = res.errorMessage ?? `Gemini returned HTTP ${res.status}.`;
+        if (isProxyGenerationDisabled(apiError) && trimmedKey.startsWith('AIza')) {
+          return {
+            ok: true,
+            savedInPreview: true,
+            message: PREVIEW_PROXY_INFO_NOTE,
+          };
+        }
+        return {
+          ok: false,
+          message: apiError,
+        };
+      }
+
+      return { ok: true, message: `Verified with ${geminiModel}.` };
+    }
+
+    const response = await fetch(OPENROUTER_API_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${trimmedKey}`,
+        'Content-Type': 'application/json',
+        'X-Title': BRANDING.APP_NAME,
+      },
+      body: JSON.stringify({
+        model: OPENROUTER_DEFAULT_MODEL,
+        messages: [{ role: 'user', content: 'Reply OK' }],
+        max_tokens: 16,
+      }),
+    });
+
+    const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
+
+    if (!response.ok) {
+      const apiError = data?.error?.message;
+      return {
+        ok: false,
+        message: apiError || `OpenRouter returned HTTP ${response.status}.`,
+      };
+    }
+
+    return { ok: true, message: 'Verified with OpenRouter (Free).' };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Network error while validating API key.';
+    if (provider === 'gemini' && isProxyGenerationDisabled(message) && trimmedKey.startsWith('AIza')) {
+      return {
+        ok: true,
+        savedInPreview: true,
+        message: PREVIEW_PROXY_INFO_NOTE,
+      };
+    }
+    return { ok: false, message };
+  }
+}
+
+export interface SendMessageParams {
+  settings: StoredSettings;
+  history: ChatMessage[];
+  prompt: string;
+  imageDataUrl?: string;
+  attachment?: ChatAttachment;
+}
+
+const DEFAULT_ATTACHMENT_PROMPT =
+  'Please read this uploaded image or document carefully and solve or explain any question or notes step by step.';
+
+/**
+ * Sends text or multimodal vision/document queries directly from the browser/WebView via
+ * native fetch() using strictly the user's own localStorage API key.
+ */
+export async function sendAssistantMessage({
+  settings,
+  history,
+  prompt,
+  imageDataUrl,
+  attachment,
+}: SendMessageParams): Promise<string> {
+  const activeAttachment: ChatAttachment | undefined =
+    attachment ??
+    (imageDataUrl
+      ? { kind: 'image', name: 'image', mimeType: 'image/jpeg', dataUrl: imageDataUrl }
+      : undefined);
+
+  const activeProvider: AIProvider =
+    settings.provider === 'openrouter' && settings.openRouterKey
+      ? 'openrouter'
+      : settings.geminiKey
+        ? 'gemini'
+        : settings.openRouterKey
+          ? 'openrouter'
+          : settings.provider;
+
+  if (activeProvider === 'gemini') {
+    const apiKey = settings.geminiKey.trim();
+    if (!apiKey) {
+      throw new Error('No Google Gemini API key saved. Open Settings to configure your key.');
+    }
+
+    const contents: Array<{
+      role: 'user' | 'model';
+      parts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }>;
+    }> = [];
+
+    for (const msg of history.slice(-10)) {
+      const parts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }> = [];
+      const histDataUrl = msg.attachment?.dataUrl ?? msg.imageDataUrl;
+      if (histDataUrl) {
+        const parsed = parseDataUrl(histDataUrl);
+        if (parsed) {
+          parts.push({
+            inline_data: {
+              mime_type: msg.attachment?.mimeType || parsed.mimeType,
+              data: parsed.base64,
+            },
+          });
+        }
+      }
+      if (msg.text) {
+        parts.push({ text: msg.text });
+      }
+      if (parts.length > 0) {
+        contents.push({
+          role: msg.role === 'assistant' ? 'model' : 'user',
+          parts,
+        });
+      }
+    }
+
+    const userParts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }> = [];
+    if (activeAttachment) {
+      const parsed = parseDataUrl(activeAttachment.dataUrl);
+      if (parsed) {
+        userParts.push({
+          inline_data: {
+            mime_type: activeAttachment.mimeType || parsed.mimeType,
+            data: parsed.base64,
+          },
+        });
+      }
+    }
+    userParts.push({
+      text: prompt.trim() || (activeAttachment ? DEFAULT_ATTACHMENT_PROMPT : ''),
+    });
+    contents.push({ role: 'user', parts: userParts });
+
+    const url = `${GEMINI_API_BASE}/${encodeURIComponent(settings.geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await postGeminiJson(url, {
+      system_instruction: {
+        parts: [{ text: BRANDING.SYSTEM_PROMPT }],
+      },
+      contents,
+    });
+
+    if (!res.ok) {
+      const apiError = res.errorMessage ?? `Gemini returned HTTP ${res.status}.`;
+      if (isProxyGenerationDisabled(apiError)) {
+        throw new Error(
+          'AI Studio preview blocks direct Google API calls (PROXY_GENERATION_DISABLED). Switch to OpenRouter in preview, or install the Android APK to run Gemini natively.'
+        );
+      }
+      throw new Error(apiError);
+    }
+
+    const text = extractGeminiText(res.data);
+    if (!text) {
+      throw new Error('Empty response received from Gemini.');
+    }
+    return text;
+  }
+
+  // OpenRouter (Free) via direct native fetch()
+  const openRouterKey = settings.openRouterKey.trim();
+  if (!openRouterKey) {
+    throw new Error('No OpenRouter API key saved. Open Settings to configure your key.');
+  }
+
+  const messages: Array<{
+    role: 'system' | 'user' | 'assistant';
+    content: string | Array<{ type: string; text?: string; image_url?: { url: string } }>;
+  }> = [{ role: 'system', content: BRANDING.SYSTEM_PROMPT }];
+
+  for (const msg of history.slice(-10)) {
+    messages.push({
+      role: msg.role === 'assistant' ? 'assistant' : 'user',
+      content: msg.text,
+    });
+  }
+
+  const effectivePrompt = prompt.trim() || (activeAttachment ? DEFAULT_ATTACHMENT_PROMPT : '');
+
+  if (activeAttachment?.kind === 'image') {
+    messages.push({
+      role: 'user',
+      content: [
+        { type: 'text', text: effectivePrompt },
+        { type: 'image_url', image_url: { url: activeAttachment.dataUrl } },
+      ],
+    });
+  } else if (activeAttachment?.kind === 'document') {
+    const parsed = parseDataUrl(activeAttachment.dataUrl);
+    const mime = (activeAttachment.mimeType || parsed?.mimeType || '').toLowerCase();
+    if (mime.includes('pdf') || activeAttachment.name.toLowerCase().endsWith('.pdf')) {
+      throw new Error(
+        'PDF documents are read natively by Google Gemini. Switch Primary AI Provider to Google Gemini in Settings to analyze PDF notes.'
+      );
+    }
+    const textContent = parsed ? decodeBase64Text(parsed.base64) : '';
+    messages.push({
+      role: 'user',
+      content: `${effectivePrompt}\n\n[Attached document: ${activeAttachment.name}]\n${textContent.slice(0, 24000)}`,
+    });
+  } else {
+    messages.push({ role: 'user', content: effectivePrompt });
+  }
+
+  const response = await fetch(OPENROUTER_API_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${openRouterKey}`,
+      'Content-Type': 'application/json',
+      'X-Title': BRANDING.APP_NAME,
+    },
+    body: JSON.stringify({
+      model: OPENROUTER_DEFAULT_MODEL,
+      messages,
+    }),
+  });
+
+  const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
+  if (!response.ok) {
+    throw new Error(data?.error?.message || `OpenRouter returned HTTP ${response.status}.`);
+  }
+
+  const text = (data.choices?.[0]?.message?.content ?? '').trim();
+  if (!text) {
+    throw new Error('Empty response received from OpenRouter.');
+  }
+  return text;
+}

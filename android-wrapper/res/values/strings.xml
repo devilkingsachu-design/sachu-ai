@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sachu AI</string>
+    <string name="assistant_label">Sachu AI</string>
+    <string name="wallpaper_label">Sachu AI</string>
+    <string name="notification_listener_label">Sachu AI Notification Listener</string>
+    <string name="wallpaper_description">Interactive 3D holographic core live wallpaper for Sachu AI</string>
+    <string name="accessibility_service_description">Allows Sachu AI to execute user-approved cross-app navigation, scrolling, text input, and UI pilot actions with confirmation before destructive steps.</string>
+</resources>
