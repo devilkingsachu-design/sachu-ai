@@ -1,0 +1,93 @@
+name: Build Sachu AI APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build Web App
+        run: |
+          npm install
+          npm run build
+
+      - name: Setup Java 17 & Android SDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Prepare Android Project, Logo & Web Assets
+        run: |
+          mkdir -p android-project/app/src/main/assets/www
+          mkdir -p android-project/app/src/main/java/com/sachu/assistant
+          mkdir -p android-project/app/src/main/res/xml
+          mkdir -p android-project/app/src/main/res/values
+          mkdir -p android-project/app/src/main/res/mipmap-xxxhdpi
+          cp -r dist/* android-project/app/src/main/assets/www/
+          if [ -f "public/logo.png" ]; then
+            cp public/logo.png android-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+            cp public/logo.png android-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+          elif [ -f "logo.png" ]; then
+            cp logo.png android-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+            cp logo.png android-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+          fi
+          cp android-wrapper/AndroidManifest.xml android-project/app/src/main/AndroidManifest.xml
+          cp android-wrapper/*.kt android-project/app/src/main/java/com/sachu/assistant/
+          cp -r android-wrapper/res/* android-project/app/src/main/res/ || true
+          cp android-wrapper/build.gradle.kts android-project/app/build.gradle.kts || true
+          cat << 'EOF' > android-project/settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "SachuAI"
+          include(":app")
+          EOF
+          cat << 'EOF' > android-project/build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.2.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.22" apply false
+          }
+          EOF
+          cat << 'EOF' > android-project/gradle.properties
+          android.useAndroidX=true
+          android.enableJetifier=true
+          EOF
+
+      - name: Compile Debug APK with Gradle
+        run: |
+          cd android-project
+          gradle wrapper --gradle-version 8.5
+          ./gradlew assembleDebug
+
+      - name: Upload SachuAI APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SachuAI-APK
+          path: android-project/app/build/outputs/apk/debug/app-debug.apk
