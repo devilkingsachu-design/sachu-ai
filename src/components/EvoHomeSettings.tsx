@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { BRANDING, GEMINI_MODELS } from '../config/branding';
 import { validateApiKey } from '../services/aiClient';
-import type { AIProvider, GeminiModelId, StoredSettings } from '../types/assistant';
+import type { AIProvider, GeminiModelId, StoredSettings, UserHonorific } from '../types/assistant';
 import { PermissionHub } from './PermissionHub';
 
 interface EvoHomeSettingsProps {
@@ -352,6 +352,41 @@ export function EvoHomeSettings({
                     RUN BRIEFING
                   </button>
                 </div>
+              </div>
+            </section>
+
+            {/* c4) USER PROFILE HONORIFIC */}
+            <section className="rounded-2xl border border-white/10 bg-[#0E1218] p-5">
+              <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
+                USER PROFILE HONORIFIC
+              </h2>
+              <p className="mt-1 text-xs text-slate-400">
+                Choose how {BRANDING.ASSISTANT_FULL_NAME} addresses you in greetings and replies.
+              </p>
+              <div className="mt-3.5 grid grid-cols-2 gap-3">
+                {(['sir', "ma'am"] as UserHonorific[]).map((option) => {
+                  const selected = settings.honorific === option;
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => {
+                        onUpdateSettings({ honorific: option });
+                        onNotice(
+                          `Sachu AI will now address you as "${option === 'sir' ? 'Sir' : "Ma'am"}".`
+                        );
+                      }}
+                      className={`h-11 cursor-pointer rounded-xl border px-3 text-xs font-medium transition-colors ${
+                        selected
+                          ? 'border-cyan-200/80 bg-cyan-400/20 text-cyan-100'
+                          : 'border-white/15 bg-black/50 text-slate-300 hover:border-white/30'
+                      }`}
+                    >
+                      {option === 'sir' ? 'Sir' : "Ma'am"}
+                    </button>
+                  );
+                })}
               </div>
             </section>
 

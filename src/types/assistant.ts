@@ -2,6 +2,8 @@ export type AIProvider = 'gemini' | 'openrouter';
 
 export type GeminiModelId = 'gemini-3.5-flash-lite' | 'gemini-3.5-flash';
 
+export type UserHonorific = 'sir' | "ma'am";
+
 export type AssistantStatus =
   | 'READY'
   | 'LISTENING'
@@ -34,6 +36,7 @@ export interface StoredSettings {
   floatingOrbEnabled: boolean;
   wakeWordEnabled: boolean;
   wallpaperFitnessHudEnabled: boolean;
+  honorific: UserHonorific;
 }
 
 export interface PermissionStatus {

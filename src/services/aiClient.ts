@@ -3,6 +3,8 @@ import {
   DEFAULT_GEMINI_MODEL,
   OPENROUTER_DEFAULT_MODEL,
   STORAGE_KEYS,
+  buildSystemPrompt,
+  getStoredHonorific,
 } from '../config/branding';
 import type {
   AIProvider,
@@ -10,6 +12,7 @@ import type {
   ChatMessage,
   GeminiModelId,
   StoredSettings,
+  UserHonorific,
 } from '../types/assistant';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
@@ -62,6 +65,8 @@ export function loadStoredSettings(): StoredSettings {
       ? nativeFitnessHud
       : storedFitnessHud !== 'false';
 
+  const honorific: UserHonorific = getStoredHonorific();
+
   return {
     geminiKey,
     openRouterKey,
@@ -70,6 +75,7 @@ export function loadStoredSettings(): StoredSettings {
     floatingOrbEnabled,
     wakeWordEnabled,
     wallpaperFitnessHudEnabled,
+    honorific,
   };
 }
 
@@ -109,6 +115,9 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
       next.wallpaperFitnessHudEnabled ? 'true' : 'false'
     );
     window.AndroidBridge?.setWallpaperFitnessHud?.(next.wallpaperFitnessHudEnabled);
+  }
+  if (next.honorific !== undefined) {
+    localStorage.setItem(STORAGE_KEYS.USER_HONORIFIC, next.honorific);
   }
 }
 
@@ -430,10 +439,11 @@ export async function sendAssistantMessage({
     });
     contents.push({ role: 'user', parts: userParts });
 
+    const systemPrompt = buildSystemPrompt(settings.honorific);
     const url = `${GEMINI_API_BASE}/${encodeURIComponent(settings.geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const res = await postGeminiJson(url, {
       system_instruction: {
-        parts: [{ text: BRANDING.SYSTEM_PROMPT }],
+        parts: [{ text: systemPrompt }],
       },
       contents,
     });
@@ -464,7 +474,7 @@ export async function sendAssistantMessage({
   const messages: Array<{
     role: 'system' | 'user' | 'assistant';
     content: string | Array<{ type: string; text?: string; image_url?: { url: string } }>;
-  }> = [{ role: 'system', content: BRANDING.SYSTEM_PROMPT }];
+  }> = [{ role: 'system', content: buildSystemPrompt(settings.honorific) }];
 
   for (const msg of history.slice(-10)) {
     messages.push({

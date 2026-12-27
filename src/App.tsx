@@ -20,7 +20,7 @@ import {
   Settings,
   X,
 } from 'lucide-react';
-import { BRANDING } from './config/branding';
+import { BRANDING, getGreetingMessage } from './config/branding';
 import { mountEnergyCoreScene, type CoreSceneController } from './core/scene';
 import {
   clearStoredKeys,
@@ -43,6 +43,7 @@ import type {
   ChatMessage,
   PendingConfirmation,
   StoredSettings,
+  UserHonorific,
 } from './types/assistant';
 import { OrbAvatar } from './components/OrbAvatar';
 import { InitializeCoreModal } from './components/InitializeCoreModal';
@@ -75,11 +76,11 @@ function resolveDocumentMimeType(file: File): string {
 
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 
-function createGreetingMessage(): ChatMessage {
+function createGreetingMessage(honorific?: UserHonorific): ChatMessage {
   return {
     id: `greet-${Date.now()}`,
     role: 'assistant',
-    text: BRANDING.GREETING_MESSAGE,
+    text: getGreetingMessage(honorific),
     timestamp: formatTimestamp(),
   };
 }
@@ -235,17 +236,32 @@ export default function App() {
   const handleUpdateSettings = useCallback((patch: Partial<StoredSettings>) => {
     saveStoredSettings(patch);
     setSettings((prev) => ({ ...prev, ...patch }));
+    if (patch.honorific !== undefined) {
+      const nextHonorific = patch.honorific;
+      setMessages((prev) =>
+        prev.map((msg) =>
+          msg.id.startsWith('greet-')
+            ? { ...msg, text: getGreetingMessage(nextHonorific) }
+            : msg
+        )
+      );
+    }
   }, []);
 
   const handleActivateCore = useCallback(
-    (provider: AIProvider, apiKey: string, infoNote?: string) => {
+    (provider: AIProvider, apiKey: string, honorific: UserHonorific, infoNote?: string) => {
       const trimmedKey = apiKey.trim();
       const patch: Partial<StoredSettings> =
         provider === 'gemini'
-          ? { provider, geminiKey: trimmedKey }
-          : { provider, openRouterKey: trimmedKey };
+          ? { provider, geminiKey: trimmedKey, honorific }
+          : { provider, openRouterKey: trimmedKey, honorific };
       saveStoredSettings(patch);
       setSettings((prev) => ({ ...prev, ...patch }));
+      setMessages((prev) =>
+        prev.map((msg) =>
+          msg.id.startsWith('greet-') ? { ...msg, text: getGreetingMessage(honorific) } : msg
+        )
+      );
       setStatus('READY');
       if (infoNote) {
         setPreviewInfoNote(infoNote);
@@ -383,8 +399,8 @@ export default function App() {
             id: `a-${Date.now() + 1}`,
             role: 'assistant',
             text: normalizedCmd.includes('pannu')
-              ? 'Live call cut panniten, sir. Epothum ready-ah irukken.'
-              : 'Live voice call ended. Standing by, sir.',
+              ? `Live call cut panniten, ${settingsRef.current.honorific}. Epothum ready-ah irukken.`
+              : `Live voice call ended. Standing by, ${settingsRef.current.honorific}.`,
             timestamp: formatTimestamp(),
           },
         ]);
@@ -565,7 +581,7 @@ export default function App() {
       if (trailing) {
         void handleSendRef.current(trailing, null);
       } else {
-        showNotice('Yes, sir? Listening…');
+        showNotice(`Yes, ${settingsRef.current.honorific}? Listening…`);
         void voiceEngineRef.current?.startListening({
           onInterim: (text) => setInterimTranscript(text),
           onFinal: (text) => {
@@ -710,7 +726,7 @@ export default function App() {
     setMuted(nextMuted);
     engine?.setMuted(nextMuted);
 
-    setMessages([createGreetingMessage()]);
+    setMessages([createGreetingMessage(settingsRef.current.honorific)]);
     setAttachedFile(null);
     setAttachMenuOpen(false);
     setInputText('');
@@ -1271,6 +1287,7 @@ export default function App() {
       {!hasAnyKey && !showSettings && (
         <InitializeCoreModal
           initialProvider={settings.provider}
+          initialHonorific={settings.honorific}
           geminiModel={settings.geminiModel}
           onActivate={handleActivateCore}
         />

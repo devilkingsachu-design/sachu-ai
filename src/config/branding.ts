@@ -24,6 +24,7 @@ export const BRANDING = {
 export const STORAGE_KEYS = {
   GEMINI_API_KEY: 'user_gemini_api_key',
   OPENROUTER_API_KEY: 'user_openrouter_api_key',
+  USER_HONORIFIC: 'user_honorific',
   PRIMARY_PROVIDER: 'sachu_primary_provider',
   GEMINI_MODEL: 'sachu_gemini_model',
   FLOATING_ORB_ENABLED: 'sachu_floating_orb_enabled',
@@ -31,6 +32,22 @@ export const STORAGE_KEYS = {
   WALLPAPER_FITNESS_HUD: 'sachu_wallpaper_fitness_hud',
   MANUAL_STEPS: 'sachu_manual_steps',
 } as const;
+
+export function getStoredHonorific(): 'sir' | "ma'am" {
+  try {
+    return localStorage.getItem(STORAGE_KEYS.USER_HONORIFIC) === "ma'am" ? "ma'am" : 'sir';
+  } catch {
+    return 'sir';
+  }
+}
+
+export function getGreetingMessage(honorific: 'sir' | "ma'am" = getStoredHonorific()): string {
+  return `Sachu Evo core online. How may I serve you, ${honorific}?`;
+}
+
+export function buildSystemPrompt(honorific: 'sir' | "ma'am" = getStoredHonorific()): string {
+  return `${BRANDING.SYSTEM_PROMPT} Always address the user respectfully as "${honorific}" in your responses (matching a refined JARVIS/Sachu AI assistant style).`;
+}
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 

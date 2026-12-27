@@ -1,14 +1,20 @@
 import { useState } from 'react';
 import { Eye, EyeOff, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
-import { BRANDING } from '../config/branding';
+import { BRANDING, STORAGE_KEYS } from '../config/branding';
 import { validateApiKey } from '../services/aiClient';
-import type { AIProvider, GeminiModelId } from '../types/assistant';
+import type { AIProvider, GeminiModelId, UserHonorific } from '../types/assistant';
 import { OrbAvatar } from './OrbAvatar';
 
 interface InitializeCoreModalProps {
   initialProvider: AIProvider;
+  initialHonorific: UserHonorific;
   geminiModel: GeminiModelId;
-  onActivate: (provider: AIProvider, apiKey: string, infoNote?: string) => void;
+  onActivate: (
+    provider: AIProvider,
+    apiKey: string,
+    honorific: UserHonorific,
+    infoNote?: string
+  ) => void;
 }
 
 /**
@@ -17,10 +23,12 @@ interface InitializeCoreModalProps {
  */
 export function InitializeCoreModal({
   initialProvider,
+  initialHonorific,
   geminiModel,
   onActivate,
 }: InitializeCoreModalProps) {
   const [provider, setProvider] = useState<AIProvider>(initialProvider);
+  const [honorific, setHonorific] = useState<UserHonorific>(initialHonorific);
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [validating, setValidating] = useState(false);
@@ -44,7 +52,8 @@ export function InitializeCoreModal({
       return;
     }
 
-    onActivate(provider, trimmed, result.savedInPreview ? result.message : undefined);
+    localStorage.setItem(STORAGE_KEYS.USER_HONORIFIC, honorific);
+    onActivate(provider, trimmed, honorific, result.savedInPreview ? result.message : undefined);
   };
 
   return (
@@ -56,7 +65,7 @@ export function InitializeCoreModal({
     >
       <div className="w-full max-w-md rounded-2xl border border-cyan-200/20 bg-[#0A0E15]/96 p-6 shadow-[0_24px_80px_rgba(0,0,0,0.9)] sm:p-7">
         <div className="mb-5 flex items-center gap-3.5">
-          <OrbAvatar size={40} />
+          <OrbAvatar size={46} />
           <div>
             <h2
               id="init-core-title"
@@ -71,6 +80,44 @@ export function InitializeCoreModal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-5">
+          <div>
+            <span className="mb-2 block text-[11px] font-medium tracking-[0.14em] text-slate-400">
+              HOW SHOULD SACHU AI ADDRESS YOU?
+            </span>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                aria-pressed={honorific === 'sir'}
+                onClick={() => {
+                  setHonorific('sir');
+                  localStorage.setItem(STORAGE_KEYS.USER_HONORIFIC, 'sir');
+                }}
+                className={`h-11 cursor-pointer rounded-xl border px-3 text-xs font-medium transition-colors ${
+                  honorific === 'sir'
+                    ? 'border-cyan-200/80 bg-cyan-400/20 text-cyan-100'
+                    : 'border-white/15 bg-[#111722] text-slate-300 hover:border-white/30'
+                }`}
+              >
+                Male (Sir)
+              </button>
+              <button
+                type="button"
+                aria-pressed={honorific === "ma'am"}
+                onClick={() => {
+                  setHonorific("ma'am");
+                  localStorage.setItem(STORAGE_KEYS.USER_HONORIFIC, "ma'am");
+                }}
+                className={`h-11 cursor-pointer rounded-xl border px-3 text-xs font-medium transition-colors ${
+                  honorific === "ma'am"
+                    ? 'border-cyan-200/80 bg-cyan-400/20 text-cyan-100'
+                    : 'border-white/15 bg-[#111722] text-slate-300 hover:border-white/30'
+                }`}
+              >
+                Female (Ma&apos;am)
+              </button>
+            </div>
+          </div>
+
           <div>
             <span className="mb-2 block text-[11px] font-medium tracking-[0.14em] text-slate-400">
               SELECT AI PROVIDER

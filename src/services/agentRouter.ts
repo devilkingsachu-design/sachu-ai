@@ -1,3 +1,4 @@
+import { getStoredHonorific } from '../config/branding';
 import type {
   CalendarEventItem,
   DeviceStatus,
@@ -62,7 +63,8 @@ export async function buildDailyBriefing(): Promise<string> {
   const bridge = window.AndroidBridge;
   const hour = new Date().getHours();
   const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
-  const parts: string[] = [`${greeting}, sir. Here is your daily briefing.`];
+  const honorific = getStoredHonorific();
+  const parts: string[] = [`${greeting}, ${honorific}. Here is your daily briefing.`];
 
   // Battery & location context
   if (bridge?.getDeviceStatusJson) {
@@ -230,7 +232,7 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
         return {
           handled: true,
           reply: isTanglishBattery
-            ? `Battery ${st.batteryPct}% irukku, sir.${st.charging ? ' Charge aagitu irukku.' : ''}`
+            ? `Battery ${st.batteryPct}% irukku, ${getStoredHonorific()}.${st.charging ? ' Charge aagitu irukku.' : ''}`
             : `Battery is at ${st.batteryPct}%${st.charging ? ' and charging' : ''}.`,
         };
       }
@@ -238,7 +240,11 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
     const webBattery = await getBrowserBatterySummary();
     return {
       handled: true,
-      reply: webBattery || (isTanglishBattery ? 'Battery status ippo kidaikala, sir.' : 'Battery telemetry is unavailable on this browser.'),
+      reply:
+        webBattery ||
+        (isTanglishBattery
+          ? `Battery status ippo kidaikala, ${getStoredHonorific()}.`
+          : 'Battery telemetry is unavailable on this browser.'),
     };
   }
 
@@ -339,7 +345,7 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
       return {
         handled: true,
         reply: lower.includes('pannu')
-          ? 'Notifications read panna Android APK la Notification Listener on pannunga, sir.'
+          ? `Notifications read panna Android APK la Notification Listener on pannunga, ${getStoredHonorific()}.`
           : 'Notification & mail reading runs natively inside the Android APK.',
       };
     }
@@ -401,7 +407,7 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
       return {
         handled: true,
         reply: lower.includes('pannu')
-          ? 'SMS inbox read panna Android APK use pannunga, sir.'
+          ? `SMS inbox read panna Android APK use pannunga, ${getStoredHonorific()}.`
           : 'Reading your SMS inbox runs natively inside the Android APK.',
       };
     }
@@ -561,13 +567,13 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
       return {
         handled: true,
         reply: lower.includes('pannu') || lower.includes('podu')
-          ? `Flashlight ${enable ? 'on' : 'off'} panna Android APK la run pannunga, sir.`
+          ? `Flashlight ${enable ? 'on' : 'off'} panna Android APK la run pannunga, ${getStoredHonorific()}.`
           : 'Flashlight control runs inside the Android APK.',
       };
     }
     const res = parseActionStatus(bridge.setSystemSetting('flashlight', enable ? 'on' : 'off'), 'Flashlight toggle failed.');
     if (res.ok && (lower.includes('pannu') || lower.includes('podu'))) {
-      return { handled: true, reply: `Flashlight ${enable ? 'on' : 'off'} panniten, sir.` };
+      return { handled: true, reply: `Flashlight ${enable ? 'on' : 'off'} panniten, ${getStoredHonorific()}.` };
     }
     return { handled: true, reply: res.message };
   }
