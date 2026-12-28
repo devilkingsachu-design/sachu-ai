@@ -29,9 +29,6 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Prepare Android Project, Logo & Web Assets
         run: |
           mkdir -p android-project/app/src/main/assets/www
@@ -79,12 +76,27 @@ jobs:
           android.useAndroidX=true
           android.enableJetifier=true
           EOF
+          cat << 'EOF' > android-project/local.properties
+          sdk.dir=/usr/local/lib/android/sdk
+          EOF
 
       - name: Compile Debug APK with Gradle
         run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          elif [ -x "/usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          fi
           cd android-project
-          gradle wrapper --gradle-version 8.5
-          ./gradlew assembleDebug
+          if command -v gradle >/dev/null 2>&1; then
+            gradle wrapper --gradle-version 8.5
+          else
+            curl -fsSL https://services.gradle.org/distributions/gradle-8.5-bin.zip -o /tmp/gradle-8.5-bin.zip
+            unzip -q -o /tmp/gradle-8.5-bin.zip -d /tmp/gradle-8.5-dist
+            /tmp/gradle-8.5-dist/gradle-8.5/bin/gradle wrapper --gradle-version 8.5
+          fi
+          chmod +x gradlew && ./gradlew assembleDebug --stacktrace
 
       - name: Upload SachuAI APK
         uses: actions/upload-artifact@v4
