@@ -1,20 +1,20 @@
 /**
- * Circular holographic core avatar badge representing SACHU AI on chat cards and modals.
+ * Circular brushed-silver ring & glowing core logo badge representing SACHU AI on chat cards and modals.
  */
 export function OrbAvatar({ size = 28 }: { size?: number }) {
   return (
     <div
-      className="flex shrink-0 items-center justify-center overflow-hidden rounded-full border border-cyan-200/35 bg-black shadow-[0_0_12px_rgba(165,243,252,0.2)]"
+      className="flex shrink-0 items-center justify-center overflow-hidden rounded-full border border-white/25 bg-black shadow-[0_0_14px_rgba(255,255,255,0.18)]"
       style={{ width: size, height: size }}
       aria-hidden="true"
     >
       <img
         src="./logo.png"
-        alt=""
+        alt="SACHU AI"
         width={size}
         height={size}
         draggable={false}
-        className="h-full w-full scale-110 object-cover"
+        className="h-full w-full rounded-full object-cover"
       />
     </div>
   );

@@ -36,7 +36,6 @@ export interface StoredSettings {
   floatingOrbEnabled: boolean;
   wakeWordEnabled: boolean;
   wallpaperFitnessHudEnabled: boolean;
-  monochromeMode: boolean;
   honorific: UserHonorific;
 }
 
@@ -102,9 +101,81 @@ export interface FitnessTelemetry {
   calories: number;
 }
 
+export type ActionStepType =
+  | 'open_app'
+  | 'tap_search_and_type'
+  | 'click_nth_result'
+  | 'seek_video_seconds'
+  | 'click_text'
+  | 'type_text'
+  | 'scroll'
+  | 'wait_ms'
+  | 'prepare_delete_recent_file';
+
+export interface ActionStep {
+  type: ActionStepType;
+  appName?: string;
+  packageName?: string;
+  query?: string;
+  submit?: boolean;
+  index?: number;
+  seconds?: number;
+  text?: string;
+  direction?: 'down' | 'up';
+  ms?: number;
+  category?: 'video' | 'any';
+  folder?: string;
+}
+
+export interface ActionPlan {
+  isActionPlan: boolean;
+  spokenSummary: string;
+  steps: ActionStep[];
+}
+
+export interface PrepareDeleteResult {
+  ok: boolean;
+  found?: boolean;
+  needsPermission?: boolean;
+  allFilesEnabled?: boolean;
+  accessibilityEnabled?: boolean;
+  missingPermissions?: string[];
+  path?: string;
+  fileName?: string;
+  size?: string;
+  sizeBytes?: number;
+  category?: string;
+  message?: string;
+  speak?: string;
+}
+
+export interface ActionPlanStatusEvent {
+  phase?: 'step_done' | 'step_failed' | 'plan_complete' | 'cancelled';
+  step?: number;
+  total?: number;
+  type?: string;
+  ok?: boolean;
+  offlineStopped?: boolean;
+  message?: string;
+  speak?: string;
+  found?: boolean;
+  needsPermission?: boolean;
+  missingPermissions?: string[];
+  fileName?: string;
+  size?: string;
+  path?: string;
+}
+
 export interface PendingConfirmation {
   id: string;
-  kind: 'send_sms' | 'reply_notification' | 'delete_files' | 'call_contact' | 'uninstall_app';
+  kind:
+    | 'send_sms'
+    | 'reply_notification'
+    | 'delete_files'
+    | 'delete_pending_file'
+    | 'open_permission_settings'
+    | 'call_contact'
+    | 'uninstall_app';
   title: string;
   description: string;
   confirmLabel: string;
@@ -133,9 +204,20 @@ export interface AndroidBridgeAPI {
   requestIgnoreBatteryOptimizations?: () => void;
   requestAllRuntimePermissions?: () => void;
 
-  // Accessibility UI pilot
+  // Accessibility UI pilot & autonomous multi-step agent
   performSystemAction?: (action: string) => boolean;
   runPilotAction?: (json: string) => string;
+  executeActionPlan?: (stepsJson: string) => string;
+  prepareDeleteRecentFile?: (category: string) => string;
+  confirmDeletePendingFile?: () => string;
+  cancelDeletePendingFile?: () => string;
+
+  // Offline-capable telemetry, connectivity & native speech recognition
+  isNetworkAvailable?: () => boolean;
+  getDeviceStorage?: () => string;
+  readLatestMessages?: () => string;
+  startNativeListening?: () => boolean;
+  stopNativeListening?: () => void;
 
   // Communication, contacts & calendar
   getRecentNotifications?: () => string;
@@ -153,7 +235,6 @@ export interface AndroidBridgeAPI {
   getInstalledApps?: () => string;
   launchApp?: (packageName: string) => boolean;
   uninstallApp?: (packageName: string) => boolean;
-  openDefaultLauncherSettings?: () => void;
 
   // System, hardware, clipboard & navigation
   setSystemSetting?: (type: string, value: string) => string;
@@ -180,6 +261,10 @@ declare global {
     updateLockscreenTelemetry?: (data: Partial<LockscreenTelemetry>) => void;
     setLockscreenActive?: (active: boolean) => void;
     applyLockscreenGyro?: (rx: number, ry: number) => void;
-    setLauncherHomeMode?: (enabled: boolean) => void;
+    onActionPlanStatus?: (payload: ActionPlanStatusEvent) => void;
+    onNativeSpeechInterim?: (text: string) => void;
+    onNativeSpeechFinal?: (text: string) => void;
+    onNativeSpeechError?: (message: string) => void;
+    onNativeSpeechEnd?: () => void;
   }
 }

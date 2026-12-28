@@ -30,7 +30,6 @@ export const STORAGE_KEYS = {
   FLOATING_ORB_ENABLED: 'sachu_floating_orb_enabled',
   WAKE_WORD_ENABLED: 'sachu_wake_word_enabled',
   WALLPAPER_FITNESS_HUD: 'sachu_wallpaper_fitness_hud',
-  MONOCHROME_MODE: 'sachu_monochrome_mode',
   MANUAL_STEPS: 'sachu_manual_steps',
 } as const;
 

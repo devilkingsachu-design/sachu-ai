@@ -19,18 +19,25 @@ import android.hardware.camera2.CameraManager
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.provider.Settings
 import android.provider.Telephony
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.telecom.TelecomManager
@@ -38,6 +45,7 @@ import android.telephony.SmsManager
 import android.util.Base64
 import android.util.Log
 import android.webkit.JavascriptInterface
+import android.webkit.WebView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
@@ -46,6 +54,7 @@ import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStreamReader
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -55,7 +64,217 @@ import java.util.Locale
 /**
  * Full-access native JavaScript bridge exposed to the SACHU AI web app as `window.AndroidBridge`.
  */
-class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener {
+class AndroidBridge(
+    private val context: Context,
+    webView: WebView? = null
+) : TextToSpeech.OnInitListener {
+
+    companion object {
+        @Volatile
+        var pendingDeleteFile: String? = null
+
+        @Volatile
+        var pendingDeleteName: String? = null
+
+        @Volatile
+        var pendingDeleteSize: String? = null
+
+        fun checkNetworkAvailable(context: Context): Boolean {
+            return try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val network = cm.activeNetwork ?: return false
+                    val caps = cm.getNetworkCapabilities(network) ?: return false
+                    val hasTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    hasTransport && hasInternet && isValidated
+                } else {
+                    @Suppress("DEPRECATION")
+                    cm.activeNetworkInfo?.isConnected == true
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun isAllFilesPermissionGranted(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED &&
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+
+        fun formatFileSize(bytes: Long): String {
+            return when {
+                bytes < 1024L -> "$bytes B"
+                bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+                bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+                else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+            }
+        }
+
+        private fun matchesCategory(file: File, category: String): Boolean {
+            val ext = file.extension.lowercase(Locale.ROOT)
+            return when (category.trim().lowercase(Locale.ROOT)) {
+                "video", "videos", "movie", "movies" ->
+                    ext in setOf("mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v")
+                "audio", "music", "song", "songs" ->
+                    ext in setOf("mp3", "wav", "m4a", "flac", "aac", "ogg")
+                "document", "documents", "doc", "pdf" ->
+                    ext in setOf("pdf", "doc", "docx", "txt", "ppt", "pptx", "xls", "xlsx")
+                "image", "images", "photo", "photos" ->
+                    ext in setOf("jpg", "jpeg", "png", "webp", "gif")
+                "apk" -> ext == "apk"
+                else -> true
+            }
+        }
+
+        fun prepareDeleteRecentFileStatic(
+            context: Context,
+            category: String,
+            folder: String = "Download"
+        ): String {
+            val allFilesOk = isAllFilesPermissionGranted(context)
+            val accessibilityOk = SachuAccessibilityService.instance != null
+            val missing = mutableListOf<String>()
+            if (!allFilesOk) missing.add("All Files Storage Manager")
+            if (!accessibilityOk) missing.add("Accessibility Service")
+
+            if (!allFilesOk) {
+                val missingArr = JSONArray().apply { missing.forEach { put(it) } }
+                val missingLabel = missing.joinToString(" and ")
+                val msg = "Missing required permission: $missingLabel. Open settings to grant All Files Storage Manager permission so I can scan your Downloads folder."
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("found", false)
+                    put("needsPermission", true)
+                    put("accessibilityEnabled", accessibilityOk)
+                    put("allFilesEnabled", false)
+                    put("missingPermissions", missingArr)
+                    put("message", msg)
+                    put("speak", msg)
+                }.toString()
+            }
+
+            val rootCanonical = try {
+                Environment.getExternalStorageDirectory().canonicalPath
+            } catch (e: Exception) {
+                val msg = "Unable to resolve device storage root."
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("found", false)
+                    put("message", msg)
+                    put("speak", msg)
+                }.toString()
+            }
+
+            val targetDir = when (folder.trim().lowercase(Locale.ROOT)) {
+                "download", "downloads", "" ->
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                "movies", "movie" ->
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+                "dcim" ->
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
+                "documents", "document" ->
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+                else ->
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            }
+
+            if (!targetDir.exists() || !targetDir.isDirectory) {
+                val msg = "Downloads folder could not be accessed."
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("found", false)
+                    put("message", msg)
+                    put("speak", msg)
+                }.toString()
+            }
+
+            var newestFile: File? = null
+            var newestModified = -1L
+
+            fun scan(dir: File, depth: Int) {
+                if (depth > 2) return
+                val children = dir.listFiles() ?: return
+                for (entry in children) {
+                    if (entry.name.startsWith(".")) continue
+                    if (entry.isDirectory) {
+                        scan(entry, depth + 1)
+                        continue
+                    }
+                    if (!entry.isFile || !matchesCategory(entry, category)) continue
+                    val canonical = try { entry.canonicalPath } catch (_: Exception) { continue }
+                    if (!canonical.startsWith(rootCanonical + File.separator)) continue
+                    val mod = entry.lastModified()
+                    if (mod > newestModified) {
+                        newestModified = mod
+                        newestFile = entry
+                    }
+                }
+            }
+
+            scan(targetDir, 0)
+
+            val found = newestFile
+            if (found == null) {
+                pendingDeleteFile = null
+                pendingDeleteName = null
+                pendingDeleteSize = null
+                val catLabel = if (category.equals("any", true)) "file" else category.lowercase(Locale.ROOT)
+                val msg = "No recently downloaded $catLabel was found in ${targetDir.name}."
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("found", false)
+                    put("accessibilityEnabled", accessibilityOk)
+                    put("allFilesEnabled", true)
+                    put("missingPermissions", JSONArray().apply { if (!accessibilityOk) put("Accessibility Service") })
+                    put("message", msg)
+                    put("speak", msg)
+                }.toString()
+            }
+
+            val canonical = found.canonicalPath
+            val sizeBytes = found.length()
+            val formattedSize = formatFileSize(sizeBytes)
+            pendingDeleteFile = canonical
+            pendingDeleteName = found.name
+            pendingDeleteSize = formattedSize
+
+            val speakMsg = "I found ${found.name} ($formattedSize). Deleting files requires All Files Storage permission and your verbal confirmation. Say 'Permission granted' to delete it."
+            val missingArr = JSONArray().apply { if (!accessibilityOk) put("Accessibility Service") }
+
+            return JSONObject().apply {
+                put("ok", true)
+                put("found", true)
+                put("path", canonical)
+                put("fileName", found.name)
+                put("size", formattedSize)
+                put("sizeBytes", sizeBytes)
+                put("category", category)
+                put("allFilesEnabled", true)
+                put("accessibilityEnabled", accessibilityOk)
+                put("missingPermissions", missingArr)
+                put("message", speakMsg)
+                put("speak", speakMsg)
+            }.toString()
+        }
+    }
+
+    private val webViewRef: WeakReference<WebView>? = webView?.let { WeakReference(it) }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs by lazy { context.getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE) }
@@ -71,6 +290,15 @@ class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener 
     private var ttsSpeaking = false
     @Volatile
     private var pendingSpeech: String? = null
+
+    @Volatile
+    private var speechRecognizer: SpeechRecognizer? = null
+    @Volatile
+    private var nativeListeningActive = false
+    @Volatile
+    private var nativeListeningDeliveredFinal = false
+    @Volatile
+    private var nativeListeningTriedOnlineFallback = false
 
     init {
         mainHandler.post {
@@ -195,6 +423,7 @@ class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener 
     }
 
     fun release() {
+        stopNativeListening()
         pendingSpeech = null
         ttsSpeaking = false
         mainHandler.post {
@@ -207,6 +436,294 @@ class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener 
             tts = null
             ttsReady = false
         }
+    }
+
+    // --- 0b. Native Offline-Capable Android SpeechRecognizer ---
+
+    @JavascriptInterface
+    fun startNativeListening(): Boolean {
+        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            emitSpeechCallback("onNativeSpeechError", "Microphone permission denied. Grant RECORD_AUDIO permission to use voice.")
+            emitSpeechCallback("onNativeSpeechEnd", null)
+            return false
+        }
+        mainHandler.post {
+            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+                emitSpeechCallback("onNativeSpeechError", "Speech recognition is not available on this device.")
+                emitSpeechCallback("onNativeSpeechEnd", null)
+                return@post
+            }
+            stopNativeListeningInternal()
+            nativeListeningDeliveredFinal = false
+            nativeListeningTriedOnlineFallback = false
+            launchNativeRecognizer(preferOffline = true)
+        }
+        return true
+    }
+
+    @JavascriptInterface
+    fun stopNativeListening() {
+        mainHandler.post {
+            stopNativeListeningInternal()
+        }
+    }
+
+    private fun stopNativeListeningInternal() {
+        nativeListeningActive = false
+        try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+            // Ignore cleanup race
+        }
+        speechRecognizer = null
+    }
+
+    private fun launchNativeRecognizer(preferOffline: Boolean) {
+        try {
+            val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+            speechRecognizer = recognizer
+            nativeListeningActive = true
+
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val text = matches?.firstOrNull()?.trim().orEmpty()
+                    if (text.isNotEmpty()) {
+                        emitSpeechCallback("onNativeSpeechInterim", text)
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val text = matches?.firstOrNull()?.trim().orEmpty()
+                    nativeListeningActive = false
+                    if (text.isNotEmpty()) {
+                        nativeListeningDeliveredFinal = true
+                        emitSpeechCallback("onNativeSpeechFinal", text)
+                    } else if (!nativeListeningDeliveredFinal) {
+                        emitSpeechCallback("onNativeSpeechEnd", null)
+                    }
+                    stopNativeListeningInternal()
+                }
+
+                override fun onError(error: Int) {
+                    val canFallbackOnline = preferOffline &&
+                        !nativeListeningTriedOnlineFallback &&
+                        checkNetworkAvailable(context) &&
+                        (error == SpeechRecognizer.ERROR_NETWORK ||
+                            error == SpeechRecognizer.ERROR_SERVER ||
+                            error == SpeechRecognizer.ERROR_CLIENT ||
+                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                            error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                            error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED)
+
+                    if (canFallbackOnline) {
+                        nativeListeningTriedOnlineFallback = true
+                        stopNativeListeningInternal()
+                        launchNativeRecognizer(preferOffline = false)
+                        return
+                    }
+
+                    nativeListeningActive = false
+                    stopNativeListeningInternal()
+
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                        if (!nativeListeningDeliveredFinal) {
+                            emitSpeechCallback("onNativeSpeechEnd", null)
+                        }
+                        return
+                    }
+
+                    val msg = when (error) {
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                            "Microphone permission denied."
+                        SpeechRecognizer.ERROR_AUDIO ->
+                            "Audio recording error."
+                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                            "Offline voice model is unavailable. Download an offline English speech pack in Android Settings."
+                        else -> "Voice input error (code $error)."
+                    }
+                    emitSpeechCallback("onNativeSpeechError", msg)
+                    emitSpeechCallback("onNativeSpeechEnd", null)
+                }
+            })
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                if (preferOffline) {
+                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                }
+            }
+            recognizer.startListening(intent)
+        } catch (e: Exception) {
+            nativeListeningActive = false
+            stopNativeListeningInternal()
+            Log.e("SachuSpeech", "startListening failed: ${e.message}")
+            if (preferOffline && !nativeListeningTriedOnlineFallback && checkNetworkAvailable(context)) {
+                nativeListeningTriedOnlineFallback = true
+                launchNativeRecognizer(preferOffline = false)
+            } else {
+                emitSpeechCallback("onNativeSpeechError", "Unable to start offline speech recognizer.")
+                emitSpeechCallback("onNativeSpeechEnd", null)
+            }
+        }
+    }
+
+    private fun emitSpeechCallback(handlerName: String, text: String?) {
+        val wv = webViewRef?.get() ?: return
+        val arg = if (text != null) JSONObject.quote(text) else ""
+        mainHandler.post {
+            try {
+                wv.evaluateJavascript("window.$handlerName && window.$handlerName($arg);", null)
+            } catch (e: Exception) {
+                Log.w("SachuSpeech", "evaluateJavascript $handlerName failed: ${e.message}")
+            }
+        }
+    }
+
+    // --- 0c. Offline Connectivity, Storage & Latest Messages Telemetry ---
+
+    @JavascriptInterface
+    fun isNetworkAvailable(): Boolean {
+        return checkNetworkAvailable(context)
+    }
+
+    @JavascriptInterface
+    fun getDeviceStorage(): String {
+        return try {
+            val stat = StatFs(Environment.getDataDirectory().path)
+            val totalBytes = stat.totalBytes.coerceAtLeast(1L)
+            val freeBytes = stat.availableBytes.coerceAtLeast(0L)
+            val usedBytes = (totalBytes - freeBytes).coerceAtLeast(0L)
+            val gbDiv = 1024.0 * 1024.0 * 1024.0
+            val freeGb = Math.round((freeBytes / gbDiv) * 10.0) / 10.0
+            val usedGb = Math.round((usedBytes / gbDiv) * 10.0) / 10.0
+            val totalGb = Math.round((totalBytes / gbDiv) * 10.0) / 10.0
+            val pctFree = Math.round((freeBytes.toDouble() / totalBytes.toDouble()) * 100.0).toInt()
+            JSONObject().apply {
+                put("ok", true)
+                put("freeGb", freeGb)
+                put("usedGb", usedGb)
+                put("totalGb", totalGb)
+                put("percentFree", pctFree)
+                put("message", "You have $freeGb GB free out of $totalGb GB total storage ($usedGb GB used).")
+            }.toString()
+        } catch (e: Exception) {
+            statusJson(false, e.message ?: "Unable to read device storage.")
+        }
+    }
+
+    @JavascriptInterface
+    fun readLatestMessages(): String {
+        val items = mutableListOf<JSONObject>()
+        val seen = mutableSetOf<String>()
+
+        // 1. Unread notifications captured by SachuNotificationListenerService (WhatsApp, Telegram, Gmail, SMS)
+        try {
+            val notifRaw = SachuNotificationListenerService.instance?.getLatestMessagesJson(6)
+            if (!notifRaw.isNullOrBlank()) {
+                val arr = JSONArray(notifRaw)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val sender = obj.optString("sender").trim()
+                    val text = obj.optString("text").trim()
+                    val sig = "${sender.lowercase(Locale.ROOT)}:${text.take(40).lowercase(Locale.ROOT)}"
+                    if (seen.add(sig) && (sender.isNotEmpty() || text.isNotEmpty())) {
+                        items.add(obj)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("SachuBridge", "readLatestMessages notif read failed: ${e.message}")
+        }
+
+        // 2. Recent SMS inbox via Telephony.Sms.CONTENT_URI (if READ_SMS granted)
+        if (hasPermission(Manifest.permission.READ_SMS)) {
+            try {
+                val cursor = context.contentResolver.query(
+                    Telephony.Sms.CONTENT_URI,
+                    arrayOf(
+                        Telephony.Sms._ID,
+                        Telephony.Sms.ADDRESS,
+                        Telephony.Sms.BODY,
+                        Telephony.Sms.DATE,
+                        Telephony.Sms.TYPE
+                    ),
+                    "${Telephony.Sms.TYPE} = ?",
+                    arrayOf(Telephony.Sms.MESSAGE_TYPE_INBOX.toString()),
+                    "${Telephony.Sms.DATE} DESC"
+                )
+                cursor?.use {
+                    var count = 0
+                    while (it.moveToNext() && count < 5) {
+                        val sender = it.getString(1)?.trim().orEmpty().ifEmpty { "Unknown" }
+                        val body = it.getString(2)?.trim().orEmpty()
+                        val ts = it.getLong(3)
+                        val sig = "${sender.lowercase(Locale.ROOT)}:${body.take(40).lowercase(Locale.ROOT)}"
+                        if (body.isNotEmpty() && seen.add(sig)) {
+                            items.add(
+                                JSONObject().apply {
+                                    put("source", "sms")
+                                    put("app", "SMS")
+                                    put("sender", sender)
+                                    put("text", body)
+                                    put("timestamp", ts)
+                                }
+                            )
+                        }
+                        count++
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("SachuBridge", "readLatestMessages SMS read failed: ${e.message}")
+            }
+        }
+
+        items.sortByDescending { it.optLong("timestamp", 0L) }
+        val topItems = items.take(5)
+        val outArr = JSONArray().apply { topItems.forEach { put(it) } }
+
+        val summary = if (topItems.isEmpty()) {
+            val missing = mutableListOf<String>()
+            val enabledListeners = Settings.Secure.getString(
+                context.contentResolver,
+                "enabled_notification_listeners"
+            ).orEmpty()
+            if (!enabledListeners.contains(context.packageName)) missing.add("Notification Access")
+            if (!hasPermission(Manifest.permission.READ_SMS)) missing.add("READ_SMS")
+            if (missing.isNotEmpty()) {
+                "No recent messages found. Grant ${missing.joinToString(" and ")} permission so I can read WhatsApp, Telegram, Gmail, and SMS."
+            } else {
+                "You have no new unread messages."
+            }
+        } else {
+            val spoken = topItems.take(3).joinToString(". ") { obj ->
+                val app = obj.optString("app", "Message")
+                val sender = obj.optString("sender", "Someone")
+                val text = obj.optString("text", "").take(110)
+                "$app from $sender says $text"
+            }
+            "You have ${topItems.size} recent message${if (topItems.size == 1) "" else "s"}. $spoken."
+        }
+
+        return JSONObject().apply {
+            put("ok", true)
+            put("count", topItems.size)
+            put("messages", outArr)
+            put("summary", summary)
+        }.toString()
     }
 
     // --- 1. Native Gemini HTTP Bridge (strictly pinned to HTTPS generativelanguage.googleapis.com) ---
@@ -315,14 +832,19 @@ class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener 
         }
 
         val serviceIntent = Intent(context, FloatingOrbService::class.java)
-        if (enable) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(serviceIntent)
+        try {
+            if (enable) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(serviceIntent)
+                } else {
+                    context.startService(serviceIntent)
+                }
             } else {
-                context.startService(serviceIntent)
+                context.stopService(serviceIntent)
             }
-        } else {
-            context.stopService(serviceIntent)
+        } catch (e: Exception) {
+            Log.e("SachuBridge", "toggleFloatingOrb failed: ${e.message}")
+            Toast.makeText(context, "Unable to toggle Floating Orb: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -396,6 +918,18 @@ class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener 
     }
 
     @JavascriptInterface
+    fun openManageAllFilesSettings() {
+        openAllFilesAccessSettings()
+    }
+
+    @JavascriptInterface
+    fun openOverlaySettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            openPackageSettings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+        }
+    }
+
+    @JavascriptInterface
     fun openWriteSettings() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             openPackageSettings(Settings.ACTION_MANAGE_WRITE_SETTINGS)
@@ -413,8 +947,17 @@ class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener 
     }
 
     @JavascriptInterface
+    fun openBatteryOptimizationSettings() {
+        requestIgnoreBatteryOptimizations()
+    }
+
+    @JavascriptInterface
     fun requestAllRuntimePermissions() {
-        (context as? MainActivity)?.requestAllRuntimePermissions()
+        try {
+            (context as? MainActivity)?.requestAllRuntimePermissions()
+        } catch (e: Exception) {
+            Log.e("SachuBridge", "requestAllRuntimePermissions failed: ${e.message}")
+        }
     }
 
     // --- 3. Accessibility UI Pilot ---
@@ -432,6 +975,163 @@ class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener 
                 put("error", "Enable Sachu AI in Accessibility settings first.")
             }.toString()
         return service.runPilotSteps(json)
+    }
+
+    /**
+     * Executes a structured multi-step voice action plan sequentially via SachuAccessibilityService.
+     * Single-step file deletion plans execute immediately even if Accessibility is disabled.
+     */
+    @JavascriptInterface
+    fun executeActionPlan(stepsJson: String): String {
+        return try {
+            val trimmed = stepsJson.trim()
+            val steps = if (trimmed.startsWith("[")) {
+                JSONArray(trimmed)
+            } else {
+                val obj = JSONObject(trimmed)
+                obj.optJSONArray("steps") ?: JSONArray().put(obj)
+            }
+
+            if (steps.length() == 0) {
+                return statusJson(false, "Action plan has no steps.")
+            }
+
+            // Fast-path: if the plan is solely prepare_delete_recent_file, run immediately so JS speaks exact file info
+            if (steps.length() == 1) {
+                val only = steps.optJSONObject(0)
+                val onlyType = (only?.optString("type")?.ifEmpty { only.optString("action") }).orEmpty().lowercase(Locale.ROOT)
+                if (onlyType == "prepare_delete_recent_file") {
+                    val category = only?.optString("category", "any").orEmpty().ifEmpty { "any" }
+                    val folder = only?.optString("folder", "Download").orEmpty().ifEmpty { "Download" }
+                    return prepareDeleteRecentFileStatic(context, category, folder)
+                }
+            }
+
+            val service = SachuAccessibilityService.instance
+                ?: return JSONObject().apply {
+                    put("ok", false)
+                    put("needsPermission", true)
+                    put("missingPermissions", JSONArray().put("Accessibility Service"))
+                    put("message", "Accessibility Service is not enabled. Enable Sachu AI in Accessibility settings so I can execute multi-step actions.")
+                }.toString()
+
+            val (started, count) = service.executeActionPlanAsync(steps.toString()) { statusObj ->
+                emitActionPlanStatus(statusObj)
+            }
+
+            if (!started) {
+                return statusJson(false, "Could not parse the action plan.")
+            }
+
+            JSONObject().apply {
+                put("ok", true)
+                put("started", true)
+                put("stepCount", count)
+                put("message", "Executing $count step${if (count == 1) "" else "s"} sequentially.")
+            }.toString()
+        } catch (e: Exception) {
+            statusJson(false, e.message ?: "Failed to execute action plan.")
+        }
+    }
+
+    /**
+     * Verbal Permission & Confirmation Gate: checks All Files Access & Accessibility,
+     * finds the newest matching file in Downloads, stores its path as pendingDeleteFile,
+     * and returns its name & size WITHOUT deleting it yet.
+     */
+    @JavascriptInterface
+    fun prepareDeleteRecentFile(category: String): String {
+        return prepareDeleteRecentFileStatic(context, category, "Download")
+    }
+
+    /**
+     * Deletes the pending file stored by prepareDeleteRecentFile() after explicit verbal confirmation.
+     */
+    @JavascriptInterface
+    fun confirmDeletePendingFile(): String {
+        if (!isAllFilesPermissionGranted(context)) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("needsPermission", true)
+                put("missingPermissions", JSONArray().put("All Files Storage Manager"))
+                put("message", "All Files Storage Manager permission is required before deleting files.")
+            }.toString()
+        }
+
+        val rawPath = pendingDeleteFile
+        val knownName = pendingDeleteName
+        val knownSize = pendingDeleteSize
+        if (rawPath.isNullOrBlank()) {
+            return statusJson(false, "No pending file is waiting for deletion.")
+        }
+
+        return try {
+            val rootCanonical = Environment.getExternalStorageDirectory().canonicalPath
+            val target = File(rawPath)
+            val canonical = target.canonicalPath
+            if (!canonical.startsWith(rootCanonical + File.separator) || !target.exists() || !target.isFile) {
+                pendingDeleteFile = null
+                pendingDeleteName = null
+                pendingDeleteSize = null
+                return statusJson(false, "The pending file could not be found or was already moved.")
+            }
+
+            val fileName = knownName ?: target.name
+            val sizeText = knownSize ?: formatFileSize(target.length())
+            val deleted = target.delete()
+            pendingDeleteFile = null
+            pendingDeleteName = null
+            pendingDeleteSize = null
+
+            if (deleted) {
+                val msg = "Deleted $fileName ($sizeText) from Downloads."
+                JSONObject().apply {
+                    put("ok", true)
+                    put("deleted", true)
+                    put("fileName", fileName)
+                    put("size", sizeText)
+                    put("message", msg)
+                }.toString()
+            } else {
+                statusJson(false, "Android refused to delete $fileName. Check storage permissions.")
+            }
+        } catch (e: Exception) {
+            statusJson(false, e.message ?: "Failed to delete pending file.")
+        }
+    }
+
+    @JavascriptInterface
+    fun cancelDeletePendingFile(): String {
+        val name = pendingDeleteName
+        pendingDeleteFile = null
+        pendingDeleteName = null
+        pendingDeleteSize = null
+        return statusJson(true, if (!name.isNullOrBlank()) "Cancelled deleting $name." else "Pending deletion cancelled.")
+    }
+
+    private fun emitActionPlanStatus(statusObj: JSONObject) {
+        val phase = statusObj.optString("phase")
+        val speakText = statusObj.optString("speak")
+        val msg = statusObj.optString("message")
+
+        if (speakText.isNotBlank()) {
+            speak(speakText)
+        } else if (phase == "step_failed" && msg.isNotBlank()) {
+            speak(msg)
+        }
+
+        val wv = webViewRef?.get() ?: return
+        val payloadLiteral = JSONObject.quote(statusObj.toString())
+        mainHandler.post {
+            try {
+                wv.evaluateJavascript(
+                    "window.onActionPlanStatus && window.onActionPlanStatus(JSON.parse($payloadLiteral));",
+                    null
+                )
+            } catch (e: Exception) {
+                Log.w("SachuBridge", "emitActionPlanStatus JS eval failed: ${e.message}")
+            }
+        }
     }
 
     // --- 4. Notifications, Mail, SMS, Contacts, Calls & Calendar ---
@@ -814,11 +1514,6 @@ class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener 
     }
 
     @JavascriptInterface
-    fun openDefaultLauncherSettings() {
-        launchSettingsIntent(Settings.ACTION_HOME_SETTINGS, Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
-    }
-
-    @JavascriptInterface
     fun uninstallApp(packageName: String): Boolean {
         val pkg = packageName.trim()
         if (pkg.isEmpty() || pkg == context.packageName) return false
@@ -1041,10 +1736,15 @@ class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener 
         try {
             val intent = Intent(primaryAction).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
             context.startActivity(intent)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("SachuBridge", "Primary intent $primaryAction failed: ${e.message}")
             if (fallbackAction != null) {
-                val fallback = Intent(fallbackAction).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                context.startActivity(fallback)
+                try {
+                    val fallback = Intent(fallbackAction).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                    context.startActivity(fallback)
+                } catch (fe: Exception) {
+                    Log.e("SachuBridge", "Fallback intent $fallbackAction failed: ${fe.message}")
+                }
             }
         }
     }
@@ -1055,7 +1755,8 @@ class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener 
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("SachuBridge", "Package settings intent $primaryAction failed: ${e.message}")
             if (fallbackAction != null) {
                 launchSettingsIntent(fallbackAction)
             }

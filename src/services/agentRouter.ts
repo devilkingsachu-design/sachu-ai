@@ -13,8 +13,30 @@ export interface AgentRouteResult {
   handled: boolean;
   reply?: string;
   pendingConfirmation?: PendingConfirmation;
+  /** True when waiting for verbal "Permission granted" / "Confirm delete" confirmation. */
+  awaitingVerbalDelete?: boolean;
+  /** True when a pending verbal deletion was resolved (confirmed or cancelled). */
+  clearedVerbalDelete?: boolean;
   /** Optional extra context to feed into the LLM if the user asked an open-ended question referencing device data. */
   deviceContext?: string;
+}
+
+export interface RouteCommandOptions {
+  hasPendingVoiceDelete?: boolean;
+}
+
+export const OFFLINE_FALLBACK_MESSAGE =
+  'You are currently offline. I can still tell the time, check storage, read your messages, open apps, or manage files.';
+
+export function isDeviceOnline(): boolean {
+  if (typeof window !== 'undefined' && typeof window.AndroidBridge?.isNetworkAvailable === 'function') {
+    try {
+      return Boolean(window.AndroidBridge.isNetworkAvailable());
+    } catch {
+      // fall through to navigator.onLine
+    }
+  }
+  return typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
 }
 
 function safeParseJson<T>(raw: string | undefined, fallback: T): T {
@@ -168,6 +190,21 @@ export function executeConfirmedAction(confirmation: PendingConfirmation): strin
       }
       return res.message || 'Unable to delete selected files.';
     }
+    case 'delete_pending_file': {
+      const res = parseActionStatus(
+        bridge.confirmDeletePendingFile?.(),
+        'Could not delete the pending file.'
+      );
+      return res.message;
+    }
+    case 'open_permission_settings': {
+      if (confirmation.payload.target === 'accessibility') {
+        bridge.openAccessibilitySettings?.();
+        return 'Opened Android Accessibility settings.';
+      }
+      bridge.openAllFilesAccessSettings?.();
+      return 'Opened All Files Storage Manager settings.';
+    }
     case 'call_contact': {
       const res = parseActionStatus(
         bridge.callContact?.(confirmation.payload.target),
@@ -189,12 +226,176 @@ export function executeConfirmedAction(confirmation: PendingConfirmation): strin
 /**
  * Routes natural-language autonomous device commands before and alongside Gemini/OpenRouter.
  */
-export async function routeAutonomousCommand(rawInput: string): Promise<AgentRouteResult> {
+export async function routeAutonomousCommand(
+  rawInput: string,
+  options: RouteCommandOptions = {}
+): Promise<AgentRouteResult> {
   const input = rawInput.trim();
   const lower = input.toLowerCase();
   const bridge = window.AndroidBridge;
 
   if (!input) return { handled: false };
+
+  // 0. Verbal Permission & Confirmation Gate for pending recent file deletion
+  const normalizedConfirm = lower.replace(/[.,!?]/g, '').trim();
+  const isVerbalConfirmDelete =
+    normalizedConfirm === 'permission granted' ||
+    normalizedConfirm === 'confirm delete' ||
+    normalizedConfirm === 'confirm deletion' ||
+    normalizedConfirm === 'approve delete' ||
+    normalizedConfirm === 'permission koduthen' ||
+    (options.hasPendingVoiceDelete &&
+      (normalizedConfirm === 'yes' ||
+        normalizedConfirm === 'yes delete it' ||
+        normalizedConfirm === 'delete it' ||
+        normalizedConfirm === 'go ahead' ||
+        normalizedConfirm === 'delete pannu'));
+
+  if (isVerbalConfirmDelete) {
+    if (!bridge?.confirmDeletePendingFile) {
+      return {
+        handled: true,
+        clearedVerbalDelete: true,
+        reply: 'File deletion executes natively inside the Android APK wrapper.',
+      };
+    }
+    const res = parseActionStatus(
+      bridge.confirmDeletePendingFile(),
+      'No pending file was available to delete.'
+    );
+    return {
+      handled: true,
+      clearedVerbalDelete: true,
+      reply: res.message,
+    };
+  }
+
+  const isVerbalCancelDelete =
+    options.hasPendingVoiceDelete &&
+    (normalizedConfirm === 'cancel' ||
+      normalizedConfirm === 'cancel delete' ||
+      normalizedConfirm === 'dont delete' ||
+      normalizedConfirm === "don't delete" ||
+      normalizedConfirm === 'do not delete' ||
+      normalizedConfirm === 'stop delete' ||
+      normalizedConfirm === 'no' ||
+      normalizedConfirm === 'venda');
+
+  if (isVerbalCancelDelete) {
+    const msg = bridge?.cancelDeletePendingFile
+      ? parseActionStatus(bridge.cancelDeletePendingFile(), 'Pending deletion cancelled.').message
+      : 'Pending deletion cancelled.';
+    return {
+      handled: true,
+      clearedVerbalDelete: true,
+      reply: msg,
+    };
+  }
+
+  // 0b. Quick voice shortcuts to open missing permission settings
+  if (
+    lower.includes('open storage settings') ||
+    lower.includes('open all files settings') ||
+    lower.includes('grant storage permission') ||
+    lower.includes('open file permission')
+  ) {
+    if (bridge?.openAllFilesAccessSettings) {
+      bridge.openAllFilesAccessSettings();
+      return { handled: true, reply: 'Opening All Files Storage Manager settings.' };
+    }
+    return { handled: true, reply: 'All Files Storage Manager settings open inside the Android APK.' };
+  }
+
+  if (
+    lower.includes('open accessibility settings') ||
+    lower.includes('grant accessibility')
+  ) {
+    if (bridge?.openAccessibilitySettings) {
+      bridge.openAccessibilitySettings();
+      return { handled: true, reply: 'Opening Android Accessibility settings.' };
+    }
+    return { handled: true, reply: 'Accessibility settings open inside the Android APK.' };
+  }
+
+  // 0c. Offline-first Time & Date (zero internet needed)
+  const asksTime =
+    /\b(what is the time|what's the time|time now|current time|what time is it|tell me the time|time enna)\b/.test(
+      lower
+    ) || normalizedConfirm === 'time';
+  const asksDate =
+    /\b(today's date|todays date|what is the date|what is today's date|what date is it|current date|date today|today date|date enna)\b/.test(
+      lower
+    ) || normalizedConfirm === 'date';
+
+  if (asksTime || asksDate) {
+    const now = new Date();
+    const timeStr = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    const dateStr = now.toLocaleDateString([], {
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric',
+    });
+    if (asksTime && asksDate) {
+      return { handled: true, reply: `It is ${timeStr} on ${dateStr}.` };
+    }
+    if (asksTime) {
+      return { handled: true, reply: `The current time is ${timeStr}.` };
+    }
+    return { handled: true, reply: `Today is ${dateStr}.` };
+  }
+
+  // 0d. Offline-first Device Storage check (StatFs via AndroidBridge.getDeviceStorage)
+  if (
+    lower.includes('device storage') ||
+    lower.includes('storage left') ||
+    lower.includes('free space') ||
+    lower.includes('how much storage') ||
+    lower.includes('check my storage') ||
+    lower.includes('storage status') ||
+    lower.includes('how much space') ||
+    lower.includes('available storage') ||
+    lower.includes('storage evlo')
+  ) {
+    if (bridge?.getDeviceStorage) {
+      const st = safeParseJson<{
+        ok?: boolean;
+        freeGb?: number;
+        usedGb?: number;
+        totalGb?: number;
+        message?: string;
+      }>(bridge.getDeviceStorage(), {});
+      if (st.ok && typeof st.freeGb === 'number' && typeof st.totalGb === 'number') {
+        const usedText = typeof st.usedGb === 'number' ? `, with ${st.usedGb} GB used` : '';
+        return {
+          handled: true,
+          reply: `You have ${st.freeGb} GB free out of ${st.totalGb} GB total storage${usedText}.`,
+        };
+      }
+      if (st.message) {
+        return { handled: true, reply: st.message };
+      }
+    }
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      try {
+        const est = await navigator.storage.estimate();
+        if (est.quota && est.usage !== undefined) {
+          const freeGb = ((est.quota - est.usage) / (1024 ** 3)).toFixed(1);
+          const totalGb = (est.quota / (1024 ** 3)).toFixed(1);
+          return {
+            handled: true,
+            reply: `Browser storage estimate: ${freeGb} GB free out of ${totalGb} GB available. Install the Android APK for exact phone storage.`,
+          };
+        }
+      } catch {
+        // fall through
+      }
+    }
+    return {
+      handled: true,
+      reply: 'Checking exact device storage runs natively inside the Android APK.',
+    };
+  }
 
   // 1. Daily / Morning Briefing (English + Tamil/Tanglish)
   if (
@@ -209,7 +410,7 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
     return { handled: true, reply };
   }
 
-  // 1b. Battery level query (English + Tamil/Tanglish)
+  // 1b. Battery level & device status query (English + Tamil/Tanglish)
   const isTanglishBattery =
     lower.includes('evlo') ||
     lower.includes('irukku') ||
@@ -221,6 +422,9 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
     lower.includes('battery level') ||
     lower.includes('battery percentage') ||
     lower.includes('battery status') ||
+    lower.includes('charge level') ||
+    lower.includes('how much battery') ||
+    lower.includes('device status') ||
     (lower.includes('battery') && isTanglishBattery)
   ) {
     if (bridge?.getDeviceStatusJson) {
@@ -229,11 +433,19 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
         charging: false,
       });
       if (st.batteryPct >= 0) {
+        const storagePart =
+          lower.includes('device status') && typeof st.freeStorageGb === 'number'
+            ? ` Free storage is ${st.freeStorageGb} GB.`
+            : '';
+        const netPart =
+          lower.includes('device status') && st.networkType
+            ? ` Network is ${st.networkType}.`
+            : '';
         return {
           handled: true,
           reply: isTanglishBattery
             ? `Battery ${st.batteryPct}% irukku, ${getStoredHonorific()}.${st.charging ? ' Charge aagitu irukku.' : ''}`
-            : `Battery is at ${st.batteryPct}%${st.charging ? ' and charging' : ''}.`,
+            : `Battery is at ${st.batteryPct}%${st.charging ? ' and charging' : ''}.${storagePart}${netPart}`,
         };
       }
     }
@@ -322,8 +534,15 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
     };
   }
 
-  // 5. Read notifications / WhatsApp / Gmail / Telegram (English + Tamil/Tanglish)
+  // 5. Read latest messages / notifications / WhatsApp / Gmail / Telegram (English + Tamil/Tanglish)
   if (
+    lower.includes('read my message') ||
+    lower.includes('read my messages') ||
+    lower.includes('read message') ||
+    lower.includes('any messages') ||
+    lower.includes('any new message') ||
+    lower.includes('latest messages') ||
+    lower.includes('check messages') ||
     lower.includes('read notifications') ||
     lower.includes('check notifications') ||
     lower.includes('notification read pannu') ||
@@ -341,15 +560,6 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
     lower.includes('telegram check pannu') ||
     lower.includes('unread messages')
   ) {
-    if (!bridge?.getRecentNotifications) {
-      return {
-        handled: true,
-        reply: lower.includes('pannu')
-          ? `Notifications read panna Android APK la Notification Listener on pannunga, ${getStoredHonorific()}.`
-          : 'Notification & mail reading runs natively inside the Android APK.',
-      };
-    }
-    const all = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
     const filter = lower.includes('whatsapp')
       ? 'whatsapp'
       : lower.includes('gmail') || lower.includes('email')
@@ -357,6 +567,28 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
         : lower.includes('telegram')
           ? 'telegram'
           : '';
+
+    // Prefer unified native readLatestMessages() (NotificationListener + SMS inbox) when no single-app filter
+    if (!filter && bridge?.readLatestMessages) {
+      const parsed = safeParseJson<{
+        ok?: boolean;
+        count?: number;
+        summary?: string;
+      }>(bridge.readLatestMessages(), {});
+      if (parsed.summary) {
+        return { handled: true, reply: parsed.summary };
+      }
+    }
+
+    if (!bridge?.getRecentNotifications) {
+      return {
+        handled: true,
+        reply: lower.includes('pannu')
+          ? `Notifications read panna Android APK la Notification Listener on pannunga, ${getStoredHonorific()}.`
+          : 'Notification & message reading runs natively inside the Android APK.',
+      };
+    }
+    const all = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
     const filtered = filter
       ? all.filter((n) => n.app.toLowerCase().includes(filter) || n.packageName.toLowerCase().includes(filter))
       : all;
@@ -518,7 +750,12 @@ export async function routeAutonomousCommand(rawInput: string): Promise<AgentRou
     };
   }
 
-  const openMatch = input.match(/^(?:open|launch)\s+(.+)$/i);
+  const isMultiStepOpen =
+    input.includes(',') ||
+    /\b(and|then|search|find|play|skip|forward|rewind|seek|scroll|click|tap|type|delete|remove)\b/i.test(
+      input
+    );
+  const openMatch = !isMultiStepOpen ? input.match(/^(?:open|launch)\s+(.+)$/i) : null;
   if (openMatch && !lower.includes('notifications') && !lower.includes('wifi') && !lower.includes('bluetooth')) {
     const query = openMatch[1].trim().toLowerCase();
     if (bridge?.getInstalledApps && bridge.launchApp) {

@@ -164,6 +164,37 @@ class SachuNotificationListenerService : NotificationListenerService() {
         return array.toString()
     }
 
+    fun getLatestMessagesJson(limit: Int = 6): String {
+        val messagingPackages = setOf(
+            "com.whatsapp",
+            "com.whatsapp.w4b",
+            "com.google.android.gm",
+            "org.telegram.messenger",
+            "com.google.android.apps.messaging",
+            "com.samsung.android.messaging",
+            "com.android.mms"
+        )
+        val prioritized = recentItems.filter {
+            messagingPackages.contains(it.packageName) || it.category == "msg" || it.category == "email"
+        }
+        val sourceList = if (prioritized.isNotEmpty()) prioritized else recentItems
+        val array = JSONArray()
+        for (item in sourceList.take(limit.coerceIn(1, 20))) {
+            array.put(
+                JSONObject().apply {
+                    put("source", "notification")
+                    put("app", item.appLabel)
+                    put("sender", item.title.ifBlank { item.appLabel })
+                    put("text", item.text)
+                    put("timestamp", item.timestamp)
+                    put("canReply", item.canReply)
+                    put("key", item.key)
+                }
+            )
+        }
+        return array.toString()
+    }
+
     fun replyToNotification(key: String, replyText: String): Boolean {
         val action = replyActions[key] ?: return false
         val trimmed = replyText.trim()

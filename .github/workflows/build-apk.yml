@@ -36,6 +36,10 @@ jobs:
           mkdir -p android-project/app/src/main/java/com/sachu/assistant
           mkdir -p android-project/app/src/main/res/xml
           mkdir -p android-project/app/src/main/res/values
+          mkdir -p android-project/app/src/main/res/mipmap-mdpi
+          mkdir -p android-project/app/src/main/res/mipmap-hdpi
+          mkdir -p android-project/app/src/main/res/mipmap-xhdpi
+          mkdir -p android-project/app/src/main/res/mipmap-xxhdpi
           mkdir -p android-project/app/src/main/res/mipmap-xxxhdpi
           rm -rf android-project/app/src/main/assets/*
           cp -r dist/* android-project/app/src/main/assets/
@@ -43,16 +47,30 @@ jobs:
           echo "Verified Android web assets:"
           ls -la android-project/app/src/main/assets/
           if [ -f "public/logo.png" ]; then
-            cp public/logo.png android-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-            cp public/logo.png android-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+            for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
+              cp public/logo.png "android-project/app/src/main/res/$dir/ic_launcher.png"
+              cp public/logo.png "android-project/app/src/main/res/$dir/ic_launcher_round.png"
+            done
           elif [ -f "logo.png" ]; then
-            cp logo.png android-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-            cp logo.png android-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+            for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
+              cp logo.png "android-project/app/src/main/res/$dir/ic_launcher.png"
+              cp logo.png "android-project/app/src/main/res/$dir/ic_launcher_round.png"
+            done
           fi
           cp android-wrapper/AndroidManifest.xml android-project/app/src/main/AndroidManifest.xml
           cp android-wrapper/*.kt android-project/app/src/main/java/com/sachu/assistant/
           cp -r android-wrapper/res/* android-project/app/src/main/res/ || true
           cp android-wrapper/build.gradle.kts android-project/app/build.gradle.kts || true
+          if [ -f "android-wrapper/proguard-rules.pro" ]; then
+            cp android-wrapper/proguard-rules.pro android-project/app/proguard-rules.pro
+          else
+            cat << 'EOF' > android-project/app/proguard-rules.pro
+          -keepattributes JavascriptInterface
+          -keepclassmembers class * {
+              @android.webkit.JavascriptInterface <methods>;
+          }
+          EOF
+          fi
           cat << 'EOF' > android-project/settings.gradle.kts
           pluginManagement {
               repositories {

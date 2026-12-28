@@ -65,8 +65,6 @@ export function loadStoredSettings(): StoredSettings {
       ? nativeFitnessHud
       : storedFitnessHud !== 'false';
 
-  const monochromeMode = localStorage.getItem(STORAGE_KEYS.MONOCHROME_MODE) === 'true';
-
   const honorific: UserHonorific = getStoredHonorific();
 
   return {
@@ -77,7 +75,6 @@ export function loadStoredSettings(): StoredSettings {
     floatingOrbEnabled,
     wakeWordEnabled,
     wallpaperFitnessHudEnabled,
-    monochromeMode,
     honorific,
   };
 }
@@ -118,12 +115,6 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
       next.wallpaperFitnessHudEnabled ? 'true' : 'false'
     );
     window.AndroidBridge?.setWallpaperFitnessHud?.(next.wallpaperFitnessHudEnabled);
-  }
-  if (next.monochromeMode !== undefined) {
-    localStorage.setItem(
-      STORAGE_KEYS.MONOCHROME_MODE,
-      next.monochromeMode ? 'true' : 'false'
-    );
   }
   if (next.honorific !== undefined) {
     localStorage.setItem(STORAGE_KEYS.USER_HONORIFIC, next.honorific);
@@ -540,6 +531,101 @@ export async function sendAssistantMessage({
   const text = (data.choices?.[0]?.message?.content ?? '').trim();
   if (!text) {
     throw new Error('Empty response received from OpenRouter.');
+  }
+  return text;
+}
+
+export interface JsonPlannerParams {
+  settings: StoredSettings;
+  systemPrompt: string;
+  userPrompt: string;
+  responseSchema: Record<string, unknown>;
+}
+
+/**
+ * Requests structured JSON output from the user's configured Gemini model
+ * (via native AndroidBridge.httpPost in APK or browser fetch on web), with
+ * OpenRouter JSON fallback if only OpenRouter is configured.
+ */
+export async function callJsonPlanner({
+  settings,
+  systemPrompt,
+  userPrompt,
+  responseSchema,
+}: JsonPlannerParams): Promise<string> {
+  const activeProvider: AIProvider =
+    settings.provider === 'openrouter' && settings.openRouterKey
+      ? 'openrouter'
+      : settings.geminiKey
+        ? 'gemini'
+        : settings.openRouterKey
+          ? 'openrouter'
+          : settings.provider;
+
+  if (activeProvider === 'gemini') {
+    const apiKey = settings.geminiKey.trim();
+    if (!apiKey) {
+      throw new Error('No Google Gemini API key saved.');
+    }
+    const url = `${GEMINI_API_BASE}/${encodeURIComponent(settings.geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await postGeminiJson(url, {
+      system_instruction: {
+        parts: [{ text: systemPrompt }],
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: userPrompt }],
+        },
+      ],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema,
+        temperature: 0.1,
+      },
+    });
+
+    if (!res.ok) {
+      throw new Error(res.errorMessage ?? `Gemini planner returned HTTP ${res.status}.`);
+    }
+
+    const text = extractGeminiText(res.data);
+    if (!text) {
+      throw new Error('Empty JSON plan received from Gemini.');
+    }
+    return text;
+  }
+
+  const openRouterKey = settings.openRouterKey.trim();
+  if (!openRouterKey) {
+    throw new Error('No API key configured for action planning.');
+  }
+
+  const response = await fetch(OPENROUTER_API_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${openRouterKey}`,
+      'Content-Type': 'application/json',
+      'X-Title': BRANDING.APP_NAME,
+    },
+    body: JSON.stringify({
+      model: OPENROUTER_DEFAULT_MODEL,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      response_format: { type: 'json_object' },
+      temperature: 0.1,
+    }),
+  });
+
+  const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
+  if (!response.ok) {
+    throw new Error(data?.error?.message || `OpenRouter planner returned HTTP ${response.status}.`);
+  }
+  const text = (data.choices?.[0]?.message?.content ?? '').trim();
+  if (!text) {
+    throw new Error('Empty JSON plan received from OpenRouter.');
   }
   return text;
 }

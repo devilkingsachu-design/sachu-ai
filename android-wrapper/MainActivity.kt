@@ -120,8 +120,10 @@ class MainActivity : Activity() {
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
 
-            androidBridge = AndroidBridge(this@MainActivity)
+            androidBridge = AndroidBridge(this@MainActivity, this)
             addJavascriptInterface(androidBridge, "AndroidBridge")
+            addJavascriptInterface(androidBridge, "Android")
+            addJavascriptInterface(androidBridge, "SachuBridge")
 
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
@@ -272,29 +274,11 @@ class MainActivity : Activity() {
         loadAppEntryPoint()
     }
 
-    private fun isHomeIntent(target: Intent?): Boolean {
-        return target?.hasCategory(Intent.CATEGORY_HOME) == true
-    }
-
-    override fun onNewIntent(intent: Intent?) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        if (this::webView.isInitialized && isHomeIntent(intent)) {
-            webView.post {
-                webView.evaluateJavascript(
-                    "window.setLauncherHomeMode && window.setLauncherHomeMode(true);",
-                    null
-                )
-            }
-        }
-    }
-
     private fun loadAppEntryPoint() {
         errorLog.clear()
         errorOverlay.visibility = View.GONE
-        val targetUrl = if (isHomeIntent(intent)) "$START_URL?home=1" else START_URL
         if (assetExists("index.html") || assetExists("www/index.html")) {
-            webView.loadUrl(targetUrl)
+            webView.loadUrl(START_URL)
         } else {
             val topLevelAssets = try {
                 assets.list("")?.joinToString(", ") ?: "(none)"

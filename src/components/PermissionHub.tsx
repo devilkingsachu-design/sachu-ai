@@ -55,9 +55,18 @@ export function PermissionHub({ onNotice, onEnableOverlay }: PermissionHubProps)
     };
   }, [refreshStatus]);
 
-  const invoke = (fn: (() => void) | undefined, fallbackMsg: string) => {
-    if (fn) {
-      fn();
+  const invoke = (
+    methodExists: boolean,
+    callBridge: () => void,
+    fallbackMsg: string
+  ) => {
+    if (methodExists) {
+      try {
+        callBridge();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : fallbackMsg;
+        onNotice(msg);
+      }
       window.setTimeout(refreshStatus, 1000);
     } else {
       onNotice(fallbackMsg);
@@ -71,7 +80,8 @@ export function PermissionHub({ onNotice, onEnableOverlay }: PermissionHubProps)
       description: 'Cross-app navigation, scrolling, tapping, and text input automation.',
       action: () =>
         invoke(
-          window.AndroidBridge?.openAccessibilitySettings,
+          typeof window.AndroidBridge?.openAccessibilitySettings === 'function',
+          () => window.AndroidBridge?.openAccessibilitySettings?.(),
           'Install the Android APK to enable Accessibility Screen Pilot.'
         ),
     },
@@ -81,7 +91,8 @@ export function PermissionHub({ onNotice, onEnableOverlay }: PermissionHubProps)
       description: 'Read and reply to WhatsApp, Gmail, Telegram, and SMS notifications.',
       action: () =>
         invoke(
-          window.AndroidBridge?.openNotificationAccessSettings,
+          typeof window.AndroidBridge?.openNotificationAccessSettings === 'function',
+          () => window.AndroidBridge?.openNotificationAccessSettings?.(),
           'Install the Android APK to grant Notification & Mail Listener access.'
         ),
     },
@@ -91,7 +102,8 @@ export function PermissionHub({ onNotice, onEnableOverlay }: PermissionHubProps)
       description: 'Scan junk, duplicates, old APKs, and large files across storage.',
       action: () =>
         invoke(
-          window.AndroidBridge?.openAllFilesAccessSettings,
+          typeof window.AndroidBridge?.openAllFilesAccessSettings === 'function',
+          () => window.AndroidBridge?.openAllFilesAccessSettings?.(),
           'Install the Android APK to grant All Files access.'
         ),
     },
@@ -101,7 +113,8 @@ export function PermissionHub({ onNotice, onEnableOverlay }: PermissionHubProps)
       description: 'Adjust screen brightness and hardware setting controls directly.',
       action: () =>
         invoke(
-          window.AndroidBridge?.openWriteSettings,
+          typeof window.AndroidBridge?.openWriteSettings === 'function',
+          () => window.AndroidBridge?.openWriteSettings?.(),
           'Install the Android APK to grant Modify System Settings.'
         ),
     },
@@ -120,7 +133,8 @@ export function PermissionHub({ onNotice, onEnableOverlay }: PermissionHubProps)
       description: 'Keep Sachu AI alive in the background without aggressive sleep.',
       action: () =>
         invoke(
-          window.AndroidBridge?.requestIgnoreBatteryOptimizations,
+          typeof window.AndroidBridge?.requestIgnoreBatteryOptimizations === 'function',
+          () => window.AndroidBridge?.requestIgnoreBatteryOptimizations?.(),
           'Install the Android APK to disable battery optimization for Sachu AI.'
         ),
     },
@@ -130,7 +144,8 @@ export function PermissionHub({ onNotice, onEnableOverlay }: PermissionHubProps)
       description: 'Mic, Camera, Contacts, SMS, Phone/Call Log, Calendar, Location, Bluetooth.',
       action: () =>
         invoke(
-          window.AndroidBridge?.requestAllRuntimePermissions,
+          typeof window.AndroidBridge?.requestAllRuntimePermissions === 'function',
+          () => window.AndroidBridge?.requestAllRuntimePermissions?.(),
           'Install the Android APK to request the full runtime permission bundle.'
         ),
     },

@@ -58,6 +58,7 @@ export class SachuVoiceEngine {
   private bins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(128));
 
   private isListening = false;
+  private usingNativeRecognition = false;
   private isSpeaking = false;
   private muted = false;
   private speakStartMs = 0;
@@ -101,6 +102,10 @@ export class SachuVoiceEngine {
         sum += this.bins[i] / 255;
       }
       out.listenLevel = Math.min(1, (sum / len) * 3.0);
+    } else if (this.isListening) {
+      // Gentle subtle pulse while native Android SpeechRecognizer handles mic hardware directly
+      const t = performance.now() * 0.004;
+      out.listenLevel = 0.22 + 0.1 * Math.sin(t);
     } else {
       out.listenLevel = 0;
     }
@@ -123,6 +128,66 @@ export class SachuVoiceEngine {
     if (this.muted) return false;
     this.stopSpeaking();
     this.stopListening();
+
+    // Prefer native Android SpeechRecognizer (with EXTRA_PREFER_OFFLINE) inside the APK
+    if (typeof window !== 'undefined' && typeof window.AndroidBridge?.startNativeListening === 'function') {
+      this.isListening = true;
+      this.usingNativeRecognition = true;
+      let deliveredFinal = false;
+
+      window.onNativeSpeechInterim = (text) => {
+        if (text && text.trim()) {
+          callbacks.onInterim(text.trim());
+        }
+      };
+
+      window.onNativeSpeechFinal = (text) => {
+        deliveredFinal = true;
+        this.clearNativeSpeechCallbacks();
+        this.isListening = false;
+        this.usingNativeRecognition = false;
+        this.cleanupAudioInput();
+        if (text && text.trim()) {
+          callbacks.onFinal(text.trim());
+        } else {
+          callbacks.onEnd();
+        }
+      };
+
+      window.onNativeSpeechError = (message) => {
+        this.isListening = false;
+        this.usingNativeRecognition = false;
+        this.clearNativeSpeechCallbacks();
+        this.cleanupAudioInput();
+        callbacks.onError(message || 'Voice input error.');
+      };
+
+      window.onNativeSpeechEnd = () => {
+        const hadFinal = deliveredFinal;
+        this.isListening = false;
+        this.usingNativeRecognition = false;
+        this.clearNativeSpeechCallbacks();
+        this.cleanupAudioInput();
+        if (!hadFinal) {
+          callbacks.onEnd();
+        }
+      };
+
+      try {
+        const started = window.AndroidBridge.startNativeListening();
+        if (started) return true;
+        this.clearNativeSpeechCallbacks();
+        this.isListening = false;
+        this.usingNativeRecognition = false;
+        return false;
+      } catch {
+        this.clearNativeSpeechCallbacks();
+        this.isListening = false;
+        this.usingNativeRecognition = false;
+        callbacks.onError('Unable to start native voice recognition.');
+        return false;
+      }
+    }
 
     const w = window as WindowWithSpeech;
     const SpeechRec = w.SpeechRecognition || w.webkitSpeechRecognition;
@@ -215,8 +280,25 @@ export class SachuVoiceEngine {
     }
   }
 
+  private clearNativeSpeechCallbacks(): void {
+    if (typeof window === 'undefined') return;
+    delete window.onNativeSpeechInterim;
+    delete window.onNativeSpeechFinal;
+    delete window.onNativeSpeechError;
+    delete window.onNativeSpeechEnd;
+  }
+
   stopListening(): void {
     this.isListening = false;
+    if (this.usingNativeRecognition) {
+      this.usingNativeRecognition = false;
+      this.clearNativeSpeechCallbacks();
+      try {
+        window.AndroidBridge?.stopNativeListening?.();
+      } catch {
+        // ignore stop race
+      }
+    }
     if (this.recognition) {
       const rec = this.recognition;
       this.recognition = null;

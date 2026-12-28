@@ -71,16 +71,17 @@ export function FloatingOrbPreview({ onTap }: FloatingOrbPreviewProps) {
       onPointerCancel={handlePointerUp}
       title={`Floating ${BRANDING.ASSISTANT_SHORT_NAME} Orb (Drag or Tap)`}
       aria-label={`Floating ${BRANDING.ASSISTANT_SHORT_NAME} orb preview`}
-      className="fixed z-40 flex h-14 w-14 cursor-grab touch-none items-center justify-center rounded-full border border-cyan-300/60 bg-gradient-to-br from-cyan-400/90 via-sky-500/80 to-fuchsia-500/85 shadow-[0_0_24px_rgba(34,211,238,0.65),0_0_44px_rgba(217,70,239,0.45)] transition-transform duration-150 active:scale-95 active:cursor-grabbing"
+      className="fixed z-40 flex h-14 w-14 cursor-grab touch-none items-center justify-center overflow-hidden rounded-full border border-white/35 bg-black shadow-[0_0_24px_rgba(255,255,255,0.28),0_0_40px_rgba(165,243,252,0.2)] transition-transform duration-150 active:scale-95 active:cursor-grabbing"
       style={{
         left: `${pos.x}px`,
         top: `${pos.y}px`,
       }}
     >
-      <span className="h-6 w-6 rounded-full bg-white/90 shadow-[0_0_14px_rgba(255,255,255,0.95)]" />
-      <span
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-1 rounded-full border border-fuchsia-200/50"
+      <img
+        src="./logo.png"
+        alt=""
+        draggable={false}
+        className="pointer-events-none h-full w-full rounded-full object-cover"
       />
     </button>
   );

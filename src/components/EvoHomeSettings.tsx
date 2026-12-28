@@ -179,62 +179,6 @@ export function EvoHomeSettings({
               </button>
             </section>
 
-            {/* a2) MONOCHROME HOLOGRAPHIC HOME LAUNCHER */}
-            <section className="rounded-2xl border border-white/20 bg-[#0A0C10] p-5">
-              <div className="flex items-center justify-between gap-4">
-                <div className="min-w-0">
-                  <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
-                    BLACK &amp; WHITE / MONOCHROME MODE
-                  </h2>
-                  <p className="mt-1 text-xs text-slate-400">
-                    Pure black, white &amp; silver holographic home screen with grayscale app drawer
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={settings.monochromeMode}
-                  aria-label="Toggle Black and White Monochrome Mode"
-                  onClick={() => {
-                    const next = !settings.monochromeMode;
-                    onUpdateSettings({ monochromeMode: next });
-                    onNotice(
-                      next
-                        ? 'Monochrome Home Mode enabled.'
-                        : 'Monochrome Mode disabled.'
-                    );
-                  }}
-                  className={`flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-1 ring-1 ring-inset transition-colors ${
-                    settings.monochromeMode
-                      ? 'bg-white/25 ring-white/75'
-                      : 'bg-black/60 ring-white/15'
-                  }`}
-                >
-                  <span
-                    className={`pointer-events-none block h-5 w-5 rounded-full transition-transform duration-200 ${
-                      settings.monochromeMode
-                        ? 'translate-x-5 bg-white shadow-[0_0_10px_rgba(255,255,255,0.75)]'
-                        : 'translate-x-0 bg-slate-400'
-                    }`}
-                  />
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => {
-                  if (window.AndroidBridge?.openDefaultLauncherSettings) {
-                    window.AndroidBridge.openDefaultLauncherSettings();
-                  } else {
-                    onNotice('Install the Android APK and select Sachu AI as your Default Home app.');
-                  }
-                }}
-                className="mt-4 h-12 w-full cursor-pointer rounded-xl border border-white/25 bg-white/[0.06] text-xs font-semibold tracking-[0.16em] text-white transition-colors hover:border-white/50 hover:bg-white/[0.12]"
-              >
-                SET AS DEFAULT MONOCHROME HOME
-              </button>
-            </section>
-
             {/* b) FLOATING HOLOGRAPHIC ORB */}
             <section className="flex items-center justify-between gap-4 rounded-2xl border border-white/10 bg-[#0E1218] p-5">
               <div>

@@ -31,10 +31,19 @@ import {
 import { SachuVoiceEngine } from './services/voiceEngine';
 import { SachuWakeWordListener } from './services/wakeWord';
 import {
+  OFFLINE_FALLBACK_MESSAGE,
   buildDailyBriefing,
   executeConfirmedAction,
+  isDeviceOnline,
   routeAutonomousCommand,
 } from './services/agentRouter';
+import {
+  buildDeleteConfirmationFromResult,
+  executeActionPlanWithBridge,
+  looksLikeActionCommand,
+  parseOfflineActionPlan,
+  planCommandWithAI,
+} from './services/actionPlanner';
 import { ScreenWakeLockManager } from './audio/wakeLock';
 import type {
   AIProvider,
@@ -52,8 +61,6 @@ import { EvoHomeSettings } from './components/EvoHomeSettings';
 import { FloatingOrbPreview } from './components/FloatingOrbPreview';
 import { TelemetryBar } from './components/TelemetryBar';
 import { LockscreenTelemetryHud } from './components/LockscreenTelemetryHud';
-import { MonochromeHomeHud } from './components/MonochromeHomeHud';
-import { MonochromeAppDrawer } from './components/MonochromeAppDrawer';
 
 function formatTimestamp(date = new Date()): string {
   return date.toLocaleTimeString([], {
@@ -93,9 +100,6 @@ export default function App() {
   const isWallpaperMode =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('wallpaper') === '1';
-  const launchedAsHome =
-    typeof window !== 'undefined' &&
-    new URLSearchParams(window.location.search).get('home') === '1';
 
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const sceneControllerRef = useRef<CoreSceneController | null>(null);
@@ -127,8 +131,6 @@ export default function App() {
   const [previewInfoNote, setPreviewInfoNote] = useState<string | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [sending, setSending] = useState(false);
-  const [homeMode, setHomeMode] = useState(launchedAsHome);
-  const [appDrawerOpen, setAppDrawerOpen] = useState(false);
   const [lockscreenActive, setLockscreenActive] = useState(true);
   const [lockscreenTelemetry, setLockscreenTelemetry] = useState<LockscreenTelemetry>(() => ({
     steps: 0,
@@ -139,6 +141,7 @@ export default function App() {
 
   const toastTimerRef = useRef<number | null>(null);
   const liveCallTimerRef = useRef<number | null>(null);
+  const pendingVoiceDeleteRef = useRef(false);
   const settingsRef = useRef(settings);
   const messagesRef = useRef(messages);
   const mutedRef = useRef(muted);
@@ -230,26 +233,9 @@ export default function App() {
     };
   }, []);
 
-  // Keep full-screen hologram centered in wallpaper/home mode, upper-center in chat mode
+  // Keep full-screen hologram centered in lock-screen wallpaper mode, upper-center in chat mode
   useEffect(() => {
-    sceneControllerRef.current?.setExpanded(isWallpaperMode || homeMode);
-  }, [isWallpaperMode, homeMode]);
-
-  // Listen for native Android Home intent switching app cleanly back into Monochrome Home Mode
-  useEffect(() => {
-    if (isWallpaperMode) return;
-    window.setLauncherHomeMode = (enabled) => {
-      const next = Boolean(enabled);
-      setHomeMode(next);
-      if (next) {
-        setShowSettings(false);
-        setAppDrawerOpen(false);
-        setExpanded(false);
-      }
-    };
-    return () => {
-      delete window.setLauncherHomeMode;
-    };
+    sceneControllerRef.current?.setExpanded(isWallpaperMode);
   }, [isWallpaperMode]);
 
   // Register live telemetry, lock-screen active state, and gyro hooks in ?wallpaper=1 mode
@@ -312,6 +298,75 @@ export default function App() {
     };
   }, [isWallpaperMode]);
 
+  // Listen for live step-by-step execution updates from native SachuAccessibilityService
+  useEffect(() => {
+    if (isWallpaperMode) return;
+    window.onActionPlanStatus = (payload) => {
+      const msg = (payload.speak || payload.message || '').trim();
+      if (payload.type === 'prepare_delete_recent_file') {
+        const outcome = buildDeleteConfirmationFromResult({
+          ok: Boolean(payload.ok),
+          found: payload.found,
+          needsPermission: payload.needsPermission,
+          missingPermissions: payload.missingPermissions,
+          fileName: payload.fileName,
+          size: payload.size,
+          path: payload.path,
+          message: payload.message,
+          speak: payload.speak,
+        });
+        pendingVoiceDeleteRef.current = Boolean(outcome.awaitingVerbalDelete);
+        if (outcome.pendingConfirmation) {
+          setPendingConfirmation(outcome.pendingConfirmation);
+        }
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `plan-${Date.now()}`,
+            role: 'assistant',
+            text: outcome.spokenReply,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+        if (msg) showNotice(msg);
+        return;
+      }
+
+      if (payload.phase === 'step_done' && msg) {
+        const prefix =
+          payload.step && payload.total ? `Step ${payload.step}/${payload.total}: ` : '';
+        showNotice(`${prefix}${msg}`);
+      } else if (payload.phase === 'step_failed' && msg) {
+        showNotice(msg);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `plan-err-${Date.now()}`,
+            role: 'assistant',
+            text: msg,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+      } else if (payload.phase === 'plan_complete' && msg) {
+        showNotice(msg);
+        if (payload.ok || payload.offlineStopped) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `plan-ok-${Date.now()}`,
+              role: 'assistant',
+              text: msg,
+              timestamp: formatTimestamp(),
+            },
+          ]);
+        }
+      }
+    };
+    return () => {
+      delete window.onActionPlanStatus;
+    };
+  }, [isWallpaperMode, showNotice]);
+
   // Accelerate 360-degree hologram rotation smoothly during THINKING & SPEAKING
   useEffect(() => {
     sceneControllerRef.current?.setStatus(status);
@@ -337,9 +392,6 @@ export default function App() {
   const handleUpdateSettings = useCallback((patch: Partial<StoredSettings>) => {
     saveStoredSettings(patch);
     setSettings((prev) => ({ ...prev, ...patch }));
-    if (patch.monochromeMode !== undefined) {
-      setHomeMode(patch.monochromeMode);
-    }
     if (patch.honorific !== undefined) {
       const nextHonorific = patch.honorific;
       setMessages((prev) =>
@@ -409,7 +461,7 @@ export default function App() {
       onFinal: (text) => {
         handledFinal = true;
         setInterimTranscript('');
-        void handleSendRef.current(text, null);
+        void handleSendRef.current(text, null, true);
       },
       onEnd: () => {
         setInterimTranscript('');
@@ -464,7 +516,11 @@ export default function App() {
   }, [startLiveCallListening]);
 
   const handleSend = useCallback(
-    async (overridePrompt?: string, overrideAttachment?: ChatAttachment | null) => {
+    async (
+      overridePrompt?: string,
+      overrideAttachment?: ChatAttachment | null,
+      isVoiceInput = false
+    ) => {
       const currentSettings = settingsRef.current;
       if (!currentSettings.geminiKey && !currentSettings.openRouterKey) {
         setStatus('API KEY REQUIRED');
@@ -565,10 +621,22 @@ export default function App() {
       };
 
       try {
-        // 1. Check autonomous local/device command router first (when no file is attached)
+        // 1. Check fast offline-capable local intents & verbal confirmation gate ("Permission granted")
         let deviceContext: string | undefined;
+        const online = isDeviceOnline();
         if (!fileAttachment && rawText) {
-          const routed = await routeAutonomousCommand(rawText);
+          const routed = await routeAutonomousCommand(rawText, {
+            hasPendingVoiceDelete: pendingVoiceDeleteRef.current,
+          });
+          if (routed.clearedVerbalDelete) {
+            pendingVoiceDeleteRef.current = false;
+            setPendingConfirmation((prev) =>
+              prev?.kind === 'delete_pending_file' ? null : prev
+            );
+          }
+          if (routed.awaitingVerbalDelete) {
+            pendingVoiceDeleteRef.current = true;
+          }
           if (routed.pendingConfirmation) {
             setPendingConfirmation(routed.pendingConfirmation);
           }
@@ -577,9 +645,63 @@ export default function App() {
             return;
           }
           deviceContext = routed.deviceContext;
+
+          // 2. Offline mode: execute local multi-step commands deterministically (never call Gemini offline)
+          if (!online) {
+            const offlinePlan = parseOfflineActionPlan(rawText);
+            if (offlinePlan) {
+              const outcome = executeActionPlanWithBridge(offlinePlan);
+              if (outcome.awaitingVerbalDelete !== undefined) {
+                pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
+              }
+              if (outcome.pendingConfirmation) {
+                setPendingConfirmation(outcome.pendingConfirmation);
+              }
+              speakAndAppend(outcome.spokenReply);
+              return;
+            }
+            speakAndAppend(OFFLINE_FALLBACK_MESSAGE);
+            return;
+          }
+
+          // 3. Online mode: send spoken requests (and actionable typed commands) through Gemini Multi-Step Action Planner
+          if (isVoiceInput || looksLikeActionCommand(rawText)) {
+            try {
+              const plan = await planCommandWithAI(rawText, currentSettings);
+              if (plan.isActionPlan && plan.steps.length > 0) {
+                const outcome = executeActionPlanWithBridge(plan);
+                if (outcome.awaitingVerbalDelete !== undefined) {
+                  pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
+                }
+                if (outcome.pendingConfirmation) {
+                  setPendingConfirmation(outcome.pendingConfirmation);
+                }
+                speakAndAppend(outcome.spokenReply);
+                return;
+              }
+            } catch {
+              const fallbackPlan = parseOfflineActionPlan(rawText);
+              if (fallbackPlan) {
+                const outcome = executeActionPlanWithBridge(fallbackPlan);
+                if (outcome.awaitingVerbalDelete !== undefined) {
+                  pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
+                }
+                if (outcome.pendingConfirmation) {
+                  setPendingConfirmation(outcome.pendingConfirmation);
+                }
+                speakAndAppend(outcome.spokenReply);
+                return;
+              }
+            }
+          }
         }
 
-        // 2. Otherwise dispatch to user's Gemini or OpenRouter model (with optional device context)
+        if (!online) {
+          speakAndAppend(OFFLINE_FALLBACK_MESSAGE);
+          return;
+        }
+
+        // 4. Otherwise dispatch to user's Gemini or OpenRouter model (with optional device context)
         const enrichedPrompt = deviceContext
           ? `${rawText}\n\n[Live device context]\n${deviceContext}`
           : rawText;
@@ -616,6 +738,9 @@ export default function App() {
     if (!pendingConfirmation) return;
     const current = pendingConfirmation;
     setPendingConfirmation(null);
+    if (current.kind === 'delete_pending_file') {
+      pendingVoiceDeleteRef.current = false;
+    }
     const outcome = executeConfirmedAction(current);
     setMessages((prev) => [
       ...prev,
@@ -683,14 +808,14 @@ export default function App() {
     }
     const ok = ww.start((trailing) => {
       if (trailing) {
-        void handleSendRef.current(trailing, null);
+        void handleSendRef.current(trailing, null, true);
       } else {
         showNotice(`Yes, ${settingsRef.current.honorific}? Listening…`);
         void voiceEngineRef.current?.startListening({
           onInterim: (text) => setInterimTranscript(text),
           onFinal: (text) => {
             setInterimTranscript('');
-            void handleSendRef.current(text, null);
+            void handleSendRef.current(text, null, true);
           },
           onEnd: () => {
             setInterimTranscript('');
@@ -793,7 +918,7 @@ export default function App() {
       },
       onFinal: (text) => {
         setInterimTranscript('');
-        void handleSend(text, attachedFile);
+        void handleSend(text, attachedFile, true);
       },
       onEnd: () => {
         setInterimTranscript('');
@@ -892,9 +1017,6 @@ export default function App() {
     reader.readAsDataURL(file);
   };
 
-  const isMonochromeActive = !isWallpaperMode && (settings.monochromeMode || homeMode);
-  const showHomeScreen = !isWallpaperMode && homeMode;
-
   return (
     <div
       className={`relative h-screen w-screen overflow-hidden text-white ${
@@ -902,7 +1024,6 @@ export default function App() {
       }`}
       style={{
         fontFamily: "'Outfit', system-ui, -apple-system, sans-serif",
-        ...(isMonochromeActive ? { filter: 'grayscale(100%) contrast(1.08)' } : {}),
       }}
     >
       {/* Unified full-screen starfield + 3D Harmonic Particle Core canvas */}
@@ -920,50 +1041,20 @@ export default function App() {
         <LockscreenTelemetryHud telemetry={lockscreenTelemetry} />
       )}
 
-      {showHomeScreen && !showSettings && (
-        <MonochromeHomeHud
-          onOpenDrawer={() => setAppDrawerOpen(true)}
-          onOpenAssistant={() => {
-            setAppDrawerOpen(false);
-            setHomeMode(false);
-          }}
-          onOpenSettings={() => {
-            setAppDrawerOpen(false);
-            setShowSettings(true);
-          }}
-        />
-      )}
-
-      {showHomeScreen && appDrawerOpen && (
-        <MonochromeAppDrawer
-          onClose={() => setAppDrawerOpen(false)}
-          onNotice={showNotice}
-        />
-      )}
-
-      {!isWallpaperMode && !showHomeScreen && (
+      {!isWallpaperMode && (
         <>
       {/* Top Header */}
       <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between px-5 pt-5 sm:px-7 sm:pt-6">
         <div className="flex items-center gap-3 min-w-0">
-          <span className="relative flex h-2.5 w-2.5 shrink-0 items-center justify-center">
+          <div className="relative flex shrink-0 items-center justify-center">
             {liveCallActive && (
               <span
                 aria-hidden="true"
-                className="absolute inline-flex h-5 w-5 animate-ping rounded-full bg-cyan-300/60"
+                className="absolute inline-flex h-9 w-9 animate-ping rounded-full bg-cyan-300/45"
               />
             )}
-            <span
-              aria-hidden="true"
-              className={`relative h-2 w-2 rounded-full ${
-                status === 'API KEY REQUIRED'
-                  ? 'bg-amber-300 shadow-[0_0_10px_rgba(252,211,77,0.85)]'
-                  : liveCallActive
-                    ? 'bg-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.95)]'
-                    : 'bg-white shadow-[0_0_10px_rgba(255,255,255,0.95),0_0_20px_rgba(165,243,252,0.75)]'
-              }`}
-            />
-          </span>
+            <OrbAvatar size={28} />
+          </div>
           <div className="min-w-0">
             <h1 className="truncate text-sm font-medium tracking-[0.28em] text-white sm:text-base">
               {BRANDING.APP_NAME_SPACED}
@@ -1191,7 +1282,13 @@ export default function App() {
                 <div className="mt-3.5 flex items-center justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => setPendingConfirmation(null)}
+                    onClick={() => {
+                      if (pendingConfirmation.kind === 'delete_pending_file') {
+                        pendingVoiceDeleteRef.current = false;
+                        window.AndroidBridge?.cancelDeletePendingFile?.();
+                      }
+                      setPendingConfirmation(null);
+                    }}
                     className="h-9 cursor-pointer rounded-xl border border-white/15 bg-black/50 px-3.5 text-[11px] font-medium tracking-[0.12em] text-slate-300 hover:border-white/30 hover:text-white"
                   >
                     CANCEL
@@ -1406,18 +1503,8 @@ export default function App() {
         </>
       )}
 
-      {/* Toast Notification (works across Assistant, Home Screen & App Drawer) */}
-      {!isWallpaperMode && toast && showHomeScreen && (
-        <div
-          role="status"
-          className="pointer-events-none fixed top-24 left-1/2 z-50 max-w-[90vw] -translate-x-1/2 rounded-full border border-white/25 bg-black/92 px-4 py-2 text-center text-xs text-white shadow-[0_8px_30px_rgba(0,0,0,0.85)]"
-        >
-          {toast}
-        </div>
-      )}
-
-      {/* Interactive draggable cyan/magenta glowing mini orb preview (browser mode) */}
-      {!isWallpaperMode && !showHomeScreen && settings.floatingOrbEnabled && !window.AndroidBridge && (
+      {/* Interactive draggable glowing mini orb preview (browser mode) */}
+      {!isWallpaperMode && settings.floatingOrbEnabled && !window.AndroidBridge && (
         <FloatingOrbPreview
           onTap={() => {
             setShowSettings(false);
@@ -1438,8 +1525,8 @@ export default function App() {
         />
       )}
 
-      {/* First-Launch INITIALIZE CORE Onboarding Modal (hidden on bare Home Screen & Wallpaper) */}
-      {!isWallpaperMode && !showHomeScreen && !hasAnyKey && !showSettings && (
+      {/* First-Launch INITIALIZE CORE Onboarding Modal (hidden in Wallpaper mode) */}
+      {!isWallpaperMode && !hasAnyKey && !showSettings && (
         <InitializeCoreModal
           initialProvider={settings.provider}
           initialHonorific={settings.honorific}
