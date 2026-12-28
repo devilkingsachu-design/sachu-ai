@@ -873,7 +873,6 @@ class AndroidBridge(
                 hasPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
 
-        val overlayGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
         val writeSettingsGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.System.canWrite(context)
         val batteryExempt = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
             (powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true)
@@ -886,7 +885,6 @@ class AndroidBridge(
             put("notifications", enabledListeners.contains(context.packageName))
             put("allFiles", allFilesGranted)
             put("writeSettings", writeSettingsGranted)
-            put("overlay", overlayGranted)
             put("batteryOptimization", batteryExempt)
             put("dndPolicy", dndAccess)
             put("runtime", runtimeGranted)
@@ -904,25 +902,10 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
-    fun getLastCapturedScreen(): String {
-        if (!isMasterPowerOn(context)) return ""
-        return try {
-            val file = File(context.cacheDir, SachuAccessibilityService.SCAN_CACHE_FILENAME)
-            if (!file.exists() || !file.isFile || file.length() <= 0L) return ""
-            val bytes = file.readBytes()
-            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-            "data:image/jpeg;base64,$b64"
-        } catch (e: Exception) {
-            Log.e("SachuBridge", "getLastCapturedScreen failed: ${e.message}")
-            ""
-        }
-    }
-
-    @JavascriptInterface
     fun setMasterPower(enabled: Boolean): Boolean {
         prefs.edit().putBoolean(KEY_MASTER_POWER_ON, enabled).commit()
         if (!enabled) {
-            // Total 100% hard kill-switch: halt Accessibility plans, mic, TTS, wake-word service, alarms, and overlay orb
+            // Total 100% hard kill-switch: halt Accessibility plans, mic, TTS, wake-word service, and alarms
             try {
                 SachuAccessibilityService.instance?.cancelActivePlan()
             } catch (_: Exception) {
@@ -933,11 +916,6 @@ class AndroidBridge(
             }
             stopSpeaking()
             WakeWordService.hardShutdown(context)
-            try {
-                context.stopService(Intent(context, FloatingOrbService::class.java))
-            } catch (_: Exception) {
-                // ignore
-            }
             return false
         }
 
@@ -946,51 +924,7 @@ class AndroidBridge(
             WakeWordService.isPausedForActiveMic = false
             WakeWordService.startService(context)
         }
-        val canDraw = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
-        if (prefs.getBoolean("floating_orb_enabled", false) && canDraw) {
-            try {
-                val orbIntent = Intent(context, FloatingOrbService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(orbIntent)
-                } else {
-                    context.startService(orbIntent)
-                }
-            } catch (_: Exception) {
-                // ignore
-            }
-        }
         return true
-    }
-
-    @JavascriptInterface
-    fun toggleFloatingOrb(enable: Boolean) {
-        if (enable && !isMasterPowerOn(context)) return
-        prefs.edit().putBoolean("floating_orb_enabled", enable).apply()
-        if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
-            Toast.makeText(
-                context,
-                "Grant 'Display over other apps' permission for the Floating Orb.",
-                Toast.LENGTH_LONG
-            ).show()
-            openPackageSettings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
-            return
-        }
-
-        val serviceIntent = Intent(context, FloatingOrbService::class.java)
-        try {
-            if (enable) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(serviceIntent)
-                } else {
-                    context.startService(serviceIntent)
-                }
-            } else {
-                context.stopService(serviceIntent)
-            }
-        } catch (e: Exception) {
-            Log.e("SachuBridge", "toggleFloatingOrb failed: ${e.message}")
-            Toast.makeText(context, "Unable to toggle Floating Orb: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
     }
 
     @JavascriptInterface
@@ -1077,13 +1011,6 @@ class AndroidBridge(
     @JavascriptInterface
     fun openManageAllFilesSettings() {
         openAllFilesAccessSettings()
-    }
-
-    @JavascriptInterface
-    fun openOverlaySettings() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            openPackageSettings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
-        }
     }
 
     @JavascriptInterface

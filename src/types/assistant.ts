@@ -34,7 +34,6 @@ export interface StoredSettings {
   openRouterKey: string;
   provider: AIProvider;
   geminiModel: GeminiModelId;
-  floatingOrbEnabled: boolean;
   wakeWordEnabled: boolean;
   wallpaperFitnessHudEnabled: boolean;
   honorific: UserHonorific;
@@ -45,7 +44,6 @@ export interface PermissionStatus {
   notifications: boolean;
   allFiles: boolean;
   writeSettings: boolean;
-  overlay: boolean;
   batteryOptimization: boolean;
   dndPolicy?: boolean;
   runtime: boolean;
@@ -192,7 +190,6 @@ export interface AndroidBridgeAPI {
   // All-Access Permission Hub & lifecycle
   getPermissionStatusJson?: () => string;
   setDefaultAssistant: () => void;
-  toggleFloatingOrb: (enable: boolean) => void;
   setLiveWallpaper: () => void;
   setWallpaperFitnessHud?: (enable: boolean) => void;
   getWallpaperFitnessHud?: () => boolean;
@@ -218,7 +215,6 @@ export interface AndroidBridgeAPI {
   isDeviceLocked?: () => boolean;
   isMasterPowerOn?: () => boolean;
   setMasterPower?: (enabled: boolean) => boolean;
-  getLastCapturedScreen?: () => string;
   getDeviceStorage?: () => string;
   readLatestMessages?: () => string;
   startNativeListening?: () => boolean;
@@ -275,6 +271,5 @@ declare global {
     onDeviceUnlocked?: () => void;
     onDeviceLockBlocked?: (message: string) => void;
     onMasterPowerChanged?: (enabled: boolean) => void;
-    onOpenScreenScanner?: () => void;
   }
 }

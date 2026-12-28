@@ -54,15 +54,6 @@ export function EvoHomeSettings({
     }
   };
 
-  const handleToggleFloatingOrb = () => {
-    const next = !settings.floatingOrbEnabled;
-    onUpdateSettings({ floatingOrbEnabled: next });
-    window.AndroidBridge?.toggleFloatingOrb(next);
-    if (!window.AndroidBridge) {
-      onNotice(next ? 'Interactive browser orb preview enabled.' : 'Floating orb preview disabled.');
-    }
-  };
-
   const handleSetLiveWallpaper = () => {
     if (window.AndroidBridge?.setLiveWallpaper) {
       onNotice('Select "Lock screen" (not Home screen) when Android asks where to apply the wallpaper.');
@@ -179,39 +170,7 @@ export function EvoHomeSettings({
               </button>
             </section>
 
-            {/* b) FLOATING HOLOGRAPHIC ORB */}
-            <section className="flex items-center justify-between gap-4 rounded-2xl border border-white/10 bg-[#0E1218] p-5">
-              <div>
-                <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
-                  FLOATING HOLOGRAPHIC ORB
-                </h2>
-                <p className="mt-1 text-xs text-slate-400">
-                  Pulsing Cyan/Magenta Canvas Over All Apps
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.floatingOrbEnabled}
-                aria-label="Toggle floating holographic orb"
-                onClick={handleToggleFloatingOrb}
-                className={`flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-1 ring-1 ring-inset transition-colors ${
-                  settings.floatingOrbEnabled
-                    ? 'bg-cyan-500/35 ring-cyan-300/70'
-                    : 'bg-black/60 ring-white/15'
-                }`}
-              >
-                <span
-                  className={`pointer-events-none block h-5 w-5 rounded-full transition-transform duration-200 ${
-                    settings.floatingOrbEnabled
-                      ? 'translate-x-5 bg-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.8)]'
-                      : 'translate-x-0 bg-slate-400'
-                  }`}
-                />
-              </button>
-            </section>
-
-            {/* c) Quantum Core Live Wallpaper */}
+            {/* b) Quantum Core Live Wallpaper */}
             <section className="rounded-2xl border border-cyan-400/45 bg-[#0E1218] p-5 shadow-[0_0_32px_rgba(34,211,238,0.08)]">
               <div className="flex items-start justify-between gap-3">
                 <div>
@@ -281,17 +240,8 @@ export function EvoHomeSettings({
               </button>
             </section>
 
-            {/* c2) ALL-ACCESS PERMISSION HUB */}
-            <PermissionHub
-              onNotice={onNotice}
-              onEnableOverlay={() => {
-                onUpdateSettings({ floatingOrbEnabled: true });
-                window.AndroidBridge?.toggleFloatingOrb(true);
-                if (!window.AndroidBridge) {
-                  onNotice('Interactive browser orb preview enabled. Install the APK for system overlay.');
-                }
-              }}
-            />
+            {/* c) ALL-ACCESS PERMISSION HUB */}
+            <PermissionHub onNotice={onNotice} />
 
             {/* c3) ALWAYS-ON WAKE WORD & DAILY BRIEFING */}
             <section className="rounded-2xl border border-white/10 bg-[#0E1218] p-5 space-y-4">

@@ -2,9 +2,7 @@ package com.sachu.assistant
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
-import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
@@ -12,16 +10,11 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
-import android.provider.Settings
 import android.util.Log
-import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.io.FileOutputStream
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -35,137 +28,10 @@ class SachuAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "SachuAccessibility"
-        const val EXTRA_OPEN_SCREEN_SCANNER = "EXTRA_OPEN_SCREEN_SCANNER"
-        const val SCAN_CACHE_FILENAME = "last_scan.jpg"
 
         @Volatile
         var instance: SachuAccessibilityService? = null
             private set
-
-        /**
-         * Captures the active screen via Android 11+ AccessibilityService.takeScreenshot(),
-         * saves a compressed JPEG to cacheDir/last_scan.jpg, and launches MainActivity directly
-         * into the Sachu Vision Scanner modal.
-         */
-        fun captureScreenForScan(context: Context, onComplete: (Boolean) -> Unit) {
-            val mainHandler = Handler(Looper.getMainLooper())
-            if (!AndroidBridge.isMasterPowerOn(context)) {
-                mainHandler.post { onComplete(false) }
-                return
-            }
-
-            val service = instance
-            if (service == null) {
-                mainHandler.post {
-                    Toast.makeText(
-                        context,
-                        "Enable Accessibility Screen Pilot to use Screen Scanner",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    try {
-                        val settingsIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        context.startActivity(settingsIntent)
-                    } catch (_: Exception) {
-                        // ignore
-                    }
-                    onComplete(false)
-                }
-                return
-            }
-
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                mainHandler.post {
-                    Toast.makeText(
-                        context,
-                        "Screen Scanner requires Android 11 or newer.",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    onComplete(false)
-                }
-                return
-            }
-
-            try {
-                service.takeScreenshot(
-                    Display.DEFAULT_DISPLAY,
-                    service.mainExecutor,
-                    object : TakeScreenshotCallback {
-                        override fun onSuccess(screenshot: ScreenshotResult) {
-                            var saved = false
-                            try {
-                                val hwBitmap = screenshot.hardwareBuffer.use { buffer ->
-                                    Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-                                }
-                                if (hwBitmap != null) {
-                                    val softBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                                    hwBitmap.recycle()
-                                    if (softBitmap != null) {
-                                        val outFile = File(context.cacheDir, SCAN_CACHE_FILENAME)
-                                        FileOutputStream(outFile).use { fos ->
-                                            softBitmap.compress(Bitmap.CompressFormat.JPEG, 85, fos)
-                                            fos.flush()
-                                        }
-                                        softBitmap.recycle()
-                                        saved = outFile.exists() && outFile.length() > 0L
-                                    }
-                                }
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Failed saving screenshot: ${e.message}")
-                            }
-
-                            mainHandler.post {
-                                if (saved && AndroidBridge.isMasterPowerOn(context)) {
-                                    try {
-                                        val launchIntent = Intent(context, MainActivity::class.java).apply {
-                                            addFlags(
-                                                Intent.FLAG_ACTIVITY_NEW_TASK or
-                                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                                                    Intent.FLAG_ACTIVITY_CLEAR_TOP
-                                            )
-                                            putExtra(EXTRA_OPEN_SCREEN_SCANNER, true)
-                                        }
-                                        context.startActivity(launchIntent)
-                                    } catch (e: Exception) {
-                                        Log.e(TAG, "Failed launching MainActivity for scanner: ${e.message}")
-                                    }
-                                } else if (!saved) {
-                                    Toast.makeText(
-                                        context,
-                                        "Unable to process captured screenshot.",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                                onComplete(saved)
-                            }
-                        }
-
-                        override fun onFailure(errorCode: Int) {
-                            Log.w(TAG, "takeScreenshot failed with code=$errorCode")
-                            mainHandler.post {
-                                Toast.makeText(
-                                    context,
-                                    "Screen capture failed (code $errorCode).",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                                onComplete(false)
-                            }
-                        }
-                    }
-                )
-            } catch (e: Exception) {
-                Log.e(TAG, "takeScreenshot threw: ${e.message}")
-                mainHandler.post {
-                    Toast.makeText(
-                        context,
-                        "Screen capture unavailable right now.",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    onComplete(false)
-                }
-            }
-        }
 
         private val SENSITIVE_KEYWORDS = listOf(
             "send", "pay", "buy", "purchase", "checkout", "place order",

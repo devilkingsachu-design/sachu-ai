@@ -4,7 +4,6 @@ import type { PermissionStatus } from '../types/assistant';
 
 interface PermissionHubProps {
   onNotice: (message: string) => void;
-  onEnableOverlay: () => void;
 }
 
 interface PermissionEntry {
@@ -19,7 +18,6 @@ const DEFAULT_STATUS: PermissionStatus = {
   notifications: false,
   allFiles: false,
   writeSettings: false,
-  overlay: false,
   batteryOptimization: false,
   runtime: false,
 };
@@ -37,7 +35,7 @@ function readLiveStatus(): PermissionStatus {
 /**
  * Expanded All-Access Permission Hub checklist inside SACHU EVO HOME -> SETTINGS.
  */
-export function PermissionHub({ onNotice, onEnableOverlay }: PermissionHubProps) {
+export function PermissionHub({ onNotice }: PermissionHubProps) {
   const [status, setStatus] = useState<PermissionStatus>(() => readLiveStatus());
   const hasBridge = Boolean(window.AndroidBridge);
 
@@ -117,15 +115,6 @@ export function PermissionHub({ onNotice, onEnableOverlay }: PermissionHubProps)
           () => window.AndroidBridge?.openWriteSettings?.(),
           'Install the Android APK to grant Modify System Settings.'
         ),
-    },
-    {
-      key: 'overlay',
-      title: 'Display Over Other Apps',
-      description: 'Render the floating holographic orb over every app.',
-      action: () => {
-        onEnableOverlay();
-        window.setTimeout(refreshStatus, 1000);
-      },
     },
     {
       key: 'batteryOptimization',

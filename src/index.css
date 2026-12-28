@@ -23,28 +23,3 @@
     border: none;
   }
 }
-
-@keyframes sachu-scan-beam {
-  0% {
-    top: 0%;
-    opacity: 0.15;
-  }
-  12% {
-    opacity: 0.95;
-  }
-  50% {
-    top: 98%;
-    opacity: 0.95;
-  }
-  88% {
-    opacity: 0.95;
-  }
-  100% {
-    top: 0%;
-    opacity: 0.15;
-  }
-}
-
-.sachu-scan-beam {
-  animation: sachu-scan-beam 2.6s ease-in-out infinite;
-}

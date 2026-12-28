@@ -4,19 +4,18 @@ This folder contains all ready-to-use native Kotlin & Android files needed to wr
 
 ## Contents
 
-- `AndroidManifest.xml` — Full autonomous agent permissions, `android.intent.action.ASSIST` Default Assistant intent filter, `SachuAccessibilityService`, `SachuNotificationListenerService`, `FloatingOrbService`, `QuantumWallpaperService`, and `BootReceiver`.
+- `AndroidManifest.xml` — Full autonomous agent permissions, `android.intent.action.ASSIST` Default Assistant intent filter, `SachuAccessibilityService`, `SachuNotificationListenerService`, `WakeWordService`, `QuantumWallpaperService`, and `BootReceiver`.
 - `res/values/strings.xml` — App name, Default Assistant label, Notification Listener label, accessibility pilot description, and Live Wallpaper label configured as **Sachu AI**.
 - `MainActivity.kt` — Hardware-accelerated `WebView` host with `domStorageEnabled = true`, full runtime permissions bundle request, image file picker support, and `AndroidBridge` injection.
 - `AndroidBridge.kt` — JavaScript bridge (`window.AndroidBridge`) exposing:
   - Gemini HTTPS native bridge (`httpPost`)
-  - All-Access Permission Hub (`getPermissionStatusJson`, `openAccessibilitySettings`, `openNotificationAccessSettings`, `openAllFilesAccessSettings`, `openWriteSettings`, `requestIgnoreBatteryOptimizations`, `requestAllRuntimePermissions`, `toggleFloatingOrb`, `setDefaultAssistant`, `setLiveWallpaper`)
+  - All-Access Permission Hub (`getPermissionStatusJson`, `openAccessibilitySettings`, `openNotificationAccessSettings`, `openAllFilesAccessSettings`, `openWriteSettings`, `requestIgnoreBatteryOptimizations`, `requestAllRuntimePermissions`, `setDefaultAssistant`, `setLiveWallpaper`)
   - Communication (`getRecentNotifications`, `replyToNotification`, `getRecentSms`, `sendSms`, `getContactsJson`, `callContact`, `controlCall`, `getUpcomingEventsJson`)
   - Storage & App Manager (`scanUnwantedFiles`, `deleteFiles`, `getInstalledApps`, `launchApp`, `uninstallApp`)
   - Hardware, Clipboard, Maps & Pilot (`setSystemSetting`, `getDeviceStatusJson`, `navigateTo`, `getClipboardText`, `runPilotAction`, `performSystemAction`)
 - `SachuAccessibilityService.kt` + `res/xml/accessibility_service_config.xml` — Cross-app UI pilot service supporting global navigation, scrolling, text input, tapping, and confirmation-gated sensitive actions.
 - `SachuNotificationListenerService.kt` — Reads recent WhatsApp, Gmail, Telegram, and SMS notifications and sends inline `RemoteInput` replies.
-- `BootReceiver.kt` — Restores the floating assistant orb on device boot when enabled.
-- `FloatingOrbService.kt` — Foreground overlay service drawing a draggable, pulsing cyan/magenta holographic orb over all apps.
+- `BootReceiver.kt` — Restores the background wake-word service on device boot when enabled.
 - `QuantumWallpaperService.kt` + `res/xml/quantum_wallpaper.xml` — Interactive OLED black harmonic particle core Live Wallpaper with tap-to-launch assistant support.
 - `build.gradle.kts` — Android application Gradle configuration (`minSdk = 26`, `targetSdk = 34`).
 

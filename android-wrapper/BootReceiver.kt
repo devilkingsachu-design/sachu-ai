@@ -3,12 +3,10 @@ package com.sachu.assistant
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
-import android.provider.Settings
 
 /**
- * Restores Sachu AI's Floating Holographic Orb / background service after device reboot
- * when the user has previously enabled it in Settings.
+ * Restores Sachu AI's background wake-word service after device reboot
+ * when Master Power is ON and the user has enabled it in Settings.
  */
 class BootReceiver : BroadcastReceiver() {
 
@@ -19,17 +17,6 @@ class BootReceiver : BroadcastReceiver() {
         if (!prefs.getBoolean("master_power_on", true)) {
             WakeWordService.cancelScheduledRestart(context)
             return
-        }
-        val orbEnabled = prefs.getBoolean("floating_orb_enabled", false)
-        val canDraw = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
-
-        if (orbEnabled && canDraw) {
-            val serviceIntent = Intent(context, FloatingOrbService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(serviceIntent)
-            } else {
-                context.startService(serviceIntent)
-            }
         }
 
         val wakeEnabled = prefs.getBoolean("wake_word_enabled", false)

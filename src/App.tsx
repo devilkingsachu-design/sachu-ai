@@ -59,10 +59,8 @@ import type {
 import { OrbAvatar } from './components/OrbAvatar';
 import { InitializeCoreModal } from './components/InitializeCoreModal';
 import { EvoHomeSettings } from './components/EvoHomeSettings';
-import { FloatingOrbPreview } from './components/FloatingOrbPreview';
 import { TelemetryBar } from './components/TelemetryBar';
 import { LockscreenTelemetryHud } from './components/LockscreenTelemetryHud';
-import { VisionScannerModal } from './components/VisionScannerModal';
 
 function formatTimestamp(date = new Date()): string {
   return date.toLocaleTimeString([], {
@@ -134,8 +132,6 @@ export default function App() {
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [sending, setSending] = useState(false);
   const [deviceLocked, setDeviceLocked] = useState(false);
-  const [scannerOpen, setScannerOpen] = useState(false);
-  const [scannerImageDataUrl, setScannerImageDataUrl] = useState('');
   const [masterPowerOn, setMasterPowerOn] = useState<boolean>(() => {
     try {
       if (typeof window !== 'undefined' && typeof window.AndroidBridge?.isMasterPowerOn === 'function') {
@@ -188,7 +184,6 @@ export default function App() {
       void wakeLockRef.current?.disable();
       setInterimTranscript('');
       setAttachMenuOpen(false);
-      setScannerOpen(false);
       setStatus('SYSTEM OFFLINE');
       statusRef.current = 'SYSTEM OFFLINE';
     }
@@ -500,27 +495,11 @@ export default function App() {
       }
     };
 
-    window.onOpenScreenScanner = () => {
-      if (!masterPowerRef.current) return;
-      if (window.AndroidBridge?.isDeviceLocked?.() === true) {
-        deviceLockedRef.current = true;
-        setDeviceLocked(true);
-        showNotice('LOCKED: Please unlock your device first.');
-        return;
-      }
-      const img = window.AndroidBridge?.getLastCapturedScreen?.() ?? '';
-      setScannerImageDataUrl(img);
-      setShowSettings(false);
-      setAttachMenuOpen(false);
-      setScannerOpen(true);
-    };
-
     return () => {
       delete window.onWakeTriggered;
       delete window.onDeviceUnlocked;
       delete window.onDeviceLockBlocked;
       delete window.onMasterPowerChanged;
-      delete window.onOpenScreenScanner;
     };
   }, [isWallpaperMode, showNotice]);
 
@@ -1788,16 +1767,6 @@ export default function App() {
         </>
       )}
 
-      {/* Interactive draggable glowing mini orb preview (browser mode) */}
-      {!isWallpaperMode && masterPowerOn && settings.floatingOrbEnabled && !window.AndroidBridge && (
-        <FloatingOrbPreview
-          onTap={() => {
-            setShowSettings(false);
-            setExpanded(false);
-          }}
-        />
-      )}
-
       {/* Full-screen SACHU EVO HOME Settings Screen */}
       {!isWallpaperMode && masterPowerOn && showSettings && (
         <EvoHomeSettings
@@ -1807,49 +1776,6 @@ export default function App() {
           onBack={() => setShowSettings(false)}
           onNotice={showNotice}
           onRunDailyBriefing={() => void handleRunDailyBriefing()}
-        />
-      )}
-
-      {/* Full-screen Sachu Vision Scanner Modal */}
-      {!isWallpaperMode && masterPowerOn && scannerOpen && (
-        <VisionScannerModal
-          imageDataUrl={scannerImageDataUrl}
-          settings={settings}
-          voiceEngine={voiceEngineRef.current}
-          onClose={() => setScannerOpen(false)}
-          onReplaceImage={(url) => setScannerImageDataUrl(url)}
-          onScanComplete={(resultText, croppedDataUrl, q) => {
-            const now = Date.now();
-            const ts = formatTimestamp();
-            const userPrompt = (q || '').trim() || 'Scan this screen region';
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: `scan-user-${now}`,
-                role: 'user',
-                text: userPrompt,
-                timestamp: ts,
-                imageDataUrl: croppedDataUrl,
-              },
-              {
-                id: `scan-ai-${now + 1}`,
-                role: 'assistant',
-                text: resultText,
-                timestamp: ts,
-              },
-            ]);
-            if (!mutedRef.current && voiceEngineRef.current) {
-              setStatus('SPEAKING');
-              voiceEngineRef.current.speak(resultText, {
-                onStart: () => setStatus('SPEAKING'),
-                onEnd: () => {
-                  if (masterPowerRef.current) {
-                    setStatus('READY');
-                  }
-                },
-              });
-            }
-          }}
         />
       )}
 

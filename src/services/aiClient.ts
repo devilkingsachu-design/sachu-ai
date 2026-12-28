@@ -52,9 +52,6 @@ export function loadStoredSettings(): StoredSettings {
     localStorage.setItem(STORAGE_KEYS.GEMINI_MODEL, geminiModel);
   }
 
-  const floatingOrbEnabled =
-    localStorage.getItem(STORAGE_KEYS.FLOATING_ORB_ENABLED) === 'true';
-
   const wakeWordEnabled =
     localStorage.getItem(STORAGE_KEYS.WAKE_WORD_ENABLED) === 'true';
 
@@ -72,7 +69,6 @@ export function loadStoredSettings(): StoredSettings {
     openRouterKey,
     provider,
     geminiModel,
-    floatingOrbEnabled,
     wakeWordEnabled,
     wallpaperFitnessHudEnabled,
     honorific,
@@ -95,12 +91,6 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
   }
   if (next.geminiModel !== undefined) {
     localStorage.setItem(STORAGE_KEYS.GEMINI_MODEL, next.geminiModel);
-  }
-  if (next.floatingOrbEnabled !== undefined) {
-    localStorage.setItem(
-      STORAGE_KEYS.FLOATING_ORB_ENABLED,
-      next.floatingOrbEnabled ? 'true' : 'false'
-    );
   }
   if (next.wakeWordEnabled !== undefined) {
     localStorage.setItem(
@@ -626,120 +616,6 @@ export async function callJsonPlanner({
   const text = (data.choices?.[0]?.message?.content ?? '').trim();
   if (!text) {
     throw new Error('Empty JSON plan received from OpenRouter.');
-  }
-  return text;
-}
-
-export interface VisionScanParams {
-  settings: StoredSettings;
-  imageDataUrl: string;
-  prompt?: string;
-}
-
-const VISION_SCANNER_SYSTEM_PROMPT = `You are SACHU AI Vision Scanner.
-Analyze the cropped screenshot region precisely and concisely.
-- Identify objects, products, text, UI elements, math problems, code, landmarks, or errors clearly.
-- If asked to translate, provide a clean, accurate translation.
-- If asked to solve a problem, show the clear answer and concise step-by-step reasoning.
-- Keep responses clean and easy to read aloud (no excessive markdown symbols or emojis).`;
-
-/**
- * Sends a cropped screenshot (Base64 JPEG data URL) directly to Gemini multimodal vision
- * (`gemini-2.5-flash`) via AndroidBridge.httpPost in APK or browser fetch on web.
- * Falls back to OpenRouter vision if only an OpenRouter key is configured.
- */
-export async function scanImageWithGeminiVision({
-  settings,
-  imageDataUrl,
-  prompt,
-}: VisionScanParams): Promise<string> {
-  const question = (prompt ?? '').trim() || 'Identify and explain clearly what is shown in this image.';
-  const commaIdx = imageDataUrl.indexOf(',');
-  const base64Data = commaIdx >= 0 ? imageDataUrl.slice(commaIdx + 1) : imageDataUrl;
-  const mimeMatch = imageDataUrl.match(/^data:([^;]+);base64,/i);
-  const mimeType = mimeMatch?.[1] ?? 'image/jpeg';
-
-  const activeProvider: AIProvider =
-    settings.geminiKey.trim()
-      ? 'gemini'
-      : settings.openRouterKey.trim()
-        ? 'openrouter'
-        : settings.provider;
-
-  if (activeProvider === 'gemini') {
-    const apiKey = settings.geminiKey.trim();
-    if (!apiKey) {
-      throw new Error('No Google Gemini API key saved. Open Settings to add your key.');
-    }
-    const url = `${GEMINI_API_BASE}/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const res = await postGeminiJson(url, {
-      system_instruction: {
-        parts: [{ text: VISION_SCANNER_SYSTEM_PROMPT }],
-      },
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: question },
-            {
-              inline_data: {
-                mime_type: mimeType,
-                data: base64Data,
-              },
-            },
-          ],
-        },
-      ],
-      generationConfig: {
-        temperature: 0.2,
-      },
-    });
-
-    if (!res.ok) {
-      throw new Error(res.errorMessage ?? `Gemini Vision returned HTTP ${res.status}.`);
-    }
-
-    const text = extractGeminiText(res.data);
-    if (!text) {
-      throw new Error('Empty response received from Gemini Vision.');
-    }
-    return text;
-  }
-
-  const openRouterKey = settings.openRouterKey.trim();
-  if (!openRouterKey) {
-    throw new Error('No API key configured for Vision Scanner.');
-  }
-
-  const response = await fetch(OPENROUTER_API_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${openRouterKey}`,
-      'Content-Type': 'application/json',
-      'X-Title': BRANDING.APP_NAME,
-    },
-    body: JSON.stringify({
-      model: OPENROUTER_DEFAULT_MODEL,
-      messages: [
-        { role: 'system', content: VISION_SCANNER_SYSTEM_PROMPT },
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: question },
-            { type: 'image_url', image_url: { url: imageDataUrl } },
-          ],
-        },
-      ],
-    }),
-  });
-
-  const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
-  if (!response.ok) {
-    throw new Error(data?.error?.message || `OpenRouter Vision returned HTTP ${response.status}.`);
-  }
-  const text = (data.choices?.[0]?.message?.content ?? '').trim();
-  if (!text) {
-    throw new Error('Empty response received from OpenRouter Vision.');
   }
   return text;
 }

@@ -59,7 +59,6 @@ class MainActivity : Activity() {
     private var webPageLoaded = false
     private var pendingWakeTriggered = false
     private var pendingWakeIsLocked = false
-    private var pendingOpenScreenScanner = false
     private var unlockReceiverRegistered = false
 
     private val userPresentReceiver = object : BroadcastReceiver() {
@@ -113,7 +112,6 @@ class MainActivity : Activity() {
         requestCorePermissions()
         registerUnlockReceiver()
         captureWakeIntent(intent)
-        captureScannerIntent(intent)
 
         val rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor(BG_COLOR))
@@ -192,12 +190,7 @@ class MainActivity : Activity() {
                     )
                     if (!powerOn) {
                         pendingWakeTriggered = false
-                        pendingOpenScreenScanner = false
                         return
-                    }
-                    if (pendingOpenScreenScanner) {
-                        deliverOpenScreenScannerToWeb()
-                        pendingOpenScreenScanner = false
                     }
                     if (pendingWakeTriggered) {
                         deliverWakeStateToWeb(pendingWakeIsLocked)
@@ -353,11 +346,6 @@ class MainActivity : Activity() {
         if (!AndroidBridge.isMasterPowerOn(this)) return
         configureLockScreenWakeFlags()
         captureWakeIntent(intent)
-        captureScannerIntent(intent)
-        if (pendingOpenScreenScanner && webPageLoaded && this::webView.isInitialized) {
-            deliverOpenScreenScannerToWeb()
-            pendingOpenScreenScanner = false
-        }
         if (pendingWakeTriggered) {
             val isLocked = pendingWakeIsLocked
             if (isLocked && this::androidBridge.isInitialized) {
@@ -397,23 +385,6 @@ class MainActivity : Activity() {
                 isKeyguardCurrentlyLocked()
             ) || isKeyguardCurrentlyLocked()
             Log.i(TAG, "Wake intent received: isLocked=$pendingWakeIsLocked")
-        }
-    }
-
-    private fun captureScannerIntent(src: Intent?) {
-        if (src?.getBooleanExtra(SachuAccessibilityService.EXTRA_OPEN_SCREEN_SCANNER, false) == true) {
-            pendingOpenScreenScanner = true
-            Log.i(TAG, "Screen Scanner intent received.")
-        }
-    }
-
-    private fun deliverOpenScreenScannerToWeb() {
-        runOnUiThread {
-            if (!this::webView.isInitialized) return@runOnUiThread
-            webView.evaluateJavascript(
-                "window.onOpenScreenScanner && window.onOpenScreenScanner();",
-                null
-            )
         }
     }
 
