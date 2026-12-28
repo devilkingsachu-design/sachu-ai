@@ -41,6 +41,7 @@ import type {
   AssistantStatus,
   ChatAttachment,
   ChatMessage,
+  LockscreenTelemetry,
   PendingConfirmation,
   StoredSettings,
   UserHonorific,
@@ -50,6 +51,9 @@ import { InitializeCoreModal } from './components/InitializeCoreModal';
 import { EvoHomeSettings } from './components/EvoHomeSettings';
 import { FloatingOrbPreview } from './components/FloatingOrbPreview';
 import { TelemetryBar } from './components/TelemetryBar';
+import { LockscreenTelemetryHud } from './components/LockscreenTelemetryHud';
+import { MonochromeHomeHud } from './components/MonochromeHomeHud';
+import { MonochromeAppDrawer } from './components/MonochromeAppDrawer';
 
 function formatTimestamp(date = new Date()): string {
   return date.toLocaleTimeString([], {
@@ -86,6 +90,13 @@ function createGreetingMessage(honorific?: UserHonorific): ChatMessage {
 }
 
 export default function App() {
+  const isWallpaperMode =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('wallpaper') === '1';
+  const launchedAsHome =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('home') === '1';
+
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const sceneControllerRef = useRef<CoreSceneController | null>(null);
   const voiceEngineRef = useRef<SachuVoiceEngine | null>(null);
@@ -116,6 +127,15 @@ export default function App() {
   const [previewInfoNote, setPreviewInfoNote] = useState<string | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [sending, setSending] = useState(false);
+  const [homeMode, setHomeMode] = useState(launchedAsHome);
+  const [appDrawerOpen, setAppDrawerOpen] = useState(false);
+  const [lockscreenActive, setLockscreenActive] = useState(true);
+  const [lockscreenTelemetry, setLockscreenTelemetry] = useState<LockscreenTelemetry>(() => ({
+    steps: 0,
+    calories: 0,
+    distanceKm: 0,
+    battery: -1,
+  }));
 
   const toastTimerRef = useRef<number | null>(null);
   const liveCallTimerRef = useRef<number | null>(null);
@@ -186,9 +206,13 @@ export default function App() {
 
     const host = canvasHostRef.current;
     const controller = host
-      ? mountEnergyCoreScene(host, (out) => {
-          voiceEngine.sampleTelemetry(out);
-        })
+      ? mountEnergyCoreScene(
+          host,
+          (out) => {
+            voiceEngine.sampleTelemetry(out);
+          },
+          { wallpaperMode: isWallpaperMode }
+        )
       : null;
     sceneControllerRef.current = controller;
 
@@ -206,10 +230,87 @@ export default function App() {
     };
   }, []);
 
-  // Keep full-screen hologram & transparent chat layout intact; expand icon now toggles Telemetry Bar
+  // Keep full-screen hologram centered in wallpaper/home mode, upper-center in chat mode
   useEffect(() => {
-    sceneControllerRef.current?.setExpanded(false);
-  }, []);
+    sceneControllerRef.current?.setExpanded(isWallpaperMode || homeMode);
+  }, [isWallpaperMode, homeMode]);
+
+  // Listen for native Android Home intent switching app cleanly back into Monochrome Home Mode
+  useEffect(() => {
+    if (isWallpaperMode) return;
+    window.setLauncherHomeMode = (enabled) => {
+      const next = Boolean(enabled);
+      setHomeMode(next);
+      if (next) {
+        setShowSettings(false);
+        setAppDrawerOpen(false);
+        setExpanded(false);
+      }
+    };
+    return () => {
+      delete window.setLauncherHomeMode;
+    };
+  }, [isWallpaperMode]);
+
+  // Register live telemetry, lock-screen active state, and gyro hooks in ?wallpaper=1 mode
+  useEffect(() => {
+    if (!isWallpaperMode) return;
+
+    window.updateLockscreenTelemetry = (data) => {
+      setLockscreenTelemetry((prev) => {
+        const nextSteps =
+          typeof data.steps === 'number' && Number.isFinite(data.steps)
+            ? Math.max(0, Math.round(data.steps))
+            : prev.steps;
+        const nextCalories =
+          typeof data.calories === 'number' && Number.isFinite(data.calories)
+            ? Math.max(0, data.calories)
+            : nextSteps * 0.04;
+        const nextDistanceKm =
+          typeof data.distanceKm === 'number' && Number.isFinite(data.distanceKm)
+            ? Math.max(0, data.distanceKm)
+            : nextSteps * 0.00076;
+        const nextBattery =
+          typeof data.battery === 'number' && Number.isFinite(data.battery)
+            ? data.battery
+            : prev.battery;
+        return {
+          steps: nextSteps,
+          calories: nextCalories,
+          distanceKm: nextDistanceKm,
+          battery: nextBattery,
+        };
+      });
+    };
+
+    window.setLockscreenActive = (active) => {
+      const next = Boolean(active);
+      setLockscreenActive(next);
+      sceneControllerRef.current?.setPaused(!next);
+    };
+
+    window.applyLockscreenGyro = (rx, ry) => {
+      sceneControllerRef.current?.applyGyroDelta(rx, ry);
+    };
+
+    // Best-effort initial browser preview telemetry (real values are pushed by Android native service)
+    const navWithBattery = navigator as Navigator & {
+      getBattery?: () => Promise<{ level: number }>;
+    };
+    navWithBattery.getBattery?.().then((bat) => {
+      if (typeof bat?.level === 'number') {
+        setLockscreenTelemetry((prev) =>
+          prev.battery >= 0 ? prev : { ...prev, battery: Math.round(bat.level * 100) }
+        );
+      }
+    }).catch(() => {});
+
+    return () => {
+      delete window.updateLockscreenTelemetry;
+      delete window.setLockscreenActive;
+      delete window.applyLockscreenGyro;
+    };
+  }, [isWallpaperMode]);
 
   // Accelerate 360-degree hologram rotation smoothly during THINKING & SPEAKING
   useEffect(() => {
@@ -236,6 +337,9 @@ export default function App() {
   const handleUpdateSettings = useCallback((patch: Partial<StoredSettings>) => {
     saveStoredSettings(patch);
     setSettings((prev) => ({ ...prev, ...patch }));
+    if (patch.monochromeMode !== undefined) {
+      setHomeMode(patch.monochromeMode);
+    }
     if (patch.honorific !== undefined) {
       const nextHonorific = patch.honorific;
       setMessages((prev) =>
@@ -573,7 +677,7 @@ export default function App() {
   useEffect(() => {
     const ww = wakeWordRef.current;
     if (!ww) return;
-    if (!settings.wakeWordEnabled || !hasAnyKey) {
+    if (isWallpaperMode || !settings.wakeWordEnabled || !hasAnyKey) {
       ww.stop();
       return;
     }
@@ -604,7 +708,7 @@ export default function App() {
       showNotice('Wake word listening is not supported in this browser.');
     }
     return () => ww.stop();
-  }, [settings.wakeWordEnabled, hasAnyKey, showNotice]);
+  }, [isWallpaperMode, settings.wakeWordEnabled, hasAnyKey, showNotice]);
 
   useEffect(() => {
     const busy =
@@ -788,18 +892,57 @@ export default function App() {
     reader.readAsDataURL(file);
   };
 
+  const isMonochromeActive = !isWallpaperMode && (settings.monochromeMode || homeMode);
+  const showHomeScreen = !isWallpaperMode && homeMode;
+
   return (
     <div
-      className="relative h-screen w-screen overflow-hidden bg-black text-white"
-      style={{ fontFamily: "'Outfit', system-ui, -apple-system, sans-serif" }}
+      className={`relative h-screen w-screen overflow-hidden text-white ${
+        isWallpaperMode ? 'bg-[#050508]' : 'bg-black'
+      }`}
+      style={{
+        fontFamily: "'Outfit', system-ui, -apple-system, sans-serif",
+        ...(isMonochromeActive ? { filter: 'grayscale(100%) contrast(1.08)' } : {}),
+      }}
     >
-      {/* Unified full-screen pure OLED #000000 starfield + 3D Harmonic Particle Core canvas */}
+      {/* Unified full-screen starfield + 3D Harmonic Particle Core canvas */}
       <div
         ref={canvasHostRef}
         aria-label={`${BRANDING.APP_NAME} 3D harmonic particle sphere`}
-        className="fixed inset-0 z-0 h-full w-full touch-none overflow-hidden bg-black"
+        className={`fixed inset-0 z-0 h-full w-full touch-none overflow-hidden transition-opacity duration-300 ${
+          isWallpaperMode
+            ? `bg-[#050508] ${lockscreenActive ? 'opacity-100' : 'opacity-0'}`
+            : 'bg-black opacity-100'
+        }`}
       />
 
+      {isWallpaperMode && lockscreenActive && (
+        <LockscreenTelemetryHud telemetry={lockscreenTelemetry} />
+      )}
+
+      {showHomeScreen && !showSettings && (
+        <MonochromeHomeHud
+          onOpenDrawer={() => setAppDrawerOpen(true)}
+          onOpenAssistant={() => {
+            setAppDrawerOpen(false);
+            setHomeMode(false);
+          }}
+          onOpenSettings={() => {
+            setAppDrawerOpen(false);
+            setShowSettings(true);
+          }}
+        />
+      )}
+
+      {showHomeScreen && appDrawerOpen && (
+        <MonochromeAppDrawer
+          onClose={() => setAppDrawerOpen(false)}
+          onNotice={showNotice}
+        />
+      )}
+
+      {!isWallpaperMode && !showHomeScreen && (
+        <>
       {/* Top Header */}
       <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between px-5 pt-5 sm:px-7 sm:pt-6">
         <div className="flex items-center gap-3 min-w-0">
@@ -1260,9 +1403,21 @@ export default function App() {
           </div>
         </>
       )}
+        </>
+      )}
+
+      {/* Toast Notification (works across Assistant, Home Screen & App Drawer) */}
+      {!isWallpaperMode && toast && showHomeScreen && (
+        <div
+          role="status"
+          className="pointer-events-none fixed top-24 left-1/2 z-50 max-w-[90vw] -translate-x-1/2 rounded-full border border-white/25 bg-black/92 px-4 py-2 text-center text-xs text-white shadow-[0_8px_30px_rgba(0,0,0,0.85)]"
+        >
+          {toast}
+        </div>
+      )}
 
       {/* Interactive draggable cyan/magenta glowing mini orb preview (browser mode) */}
-      {settings.floatingOrbEnabled && !window.AndroidBridge && (
+      {!isWallpaperMode && !showHomeScreen && settings.floatingOrbEnabled && !window.AndroidBridge && (
         <FloatingOrbPreview
           onTap={() => {
             setShowSettings(false);
@@ -1272,7 +1427,7 @@ export default function App() {
       )}
 
       {/* Full-screen SACHU EVO HOME Settings Screen */}
-      {showSettings && (
+      {!isWallpaperMode && showSettings && (
         <EvoHomeSettings
           settings={settings}
           onUpdateSettings={handleUpdateSettings}
@@ -1283,8 +1438,8 @@ export default function App() {
         />
       )}
 
-      {/* First-Launch INITIALIZE CORE Onboarding Modal */}
-      {!hasAnyKey && !showSettings && (
+      {/* First-Launch INITIALIZE CORE Onboarding Modal (hidden on bare Home Screen & Wallpaper) */}
+      {!isWallpaperMode && !showHomeScreen && !hasAnyKey && !showSettings && (
         <InitializeCoreModal
           initialProvider={settings.provider}
           initialHonorific={settings.honorific}

@@ -65,9 +65,10 @@ export function EvoHomeSettings({
 
   const handleSetLiveWallpaper = () => {
     if (window.AndroidBridge?.setLiveWallpaper) {
+      onNotice('Select "Lock screen" (not Home screen) when Android asks where to apply the wallpaper.');
       window.AndroidBridge.setLiveWallpaper();
     } else {
-      onNotice('Install the Android APK from /android-wrapper to apply the Quantum Core Live Wallpaper.');
+      onNotice('Install the Android APK and choose "Lock screen" in the wallpaper picker to display the 3D core & live HUD.');
     }
   };
 
@@ -178,6 +179,62 @@ export function EvoHomeSettings({
               </button>
             </section>
 
+            {/* a2) MONOCHROME HOLOGRAPHIC HOME LAUNCHER */}
+            <section className="rounded-2xl border border-white/20 bg-[#0A0C10] p-5">
+              <div className="flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
+                    BLACK &amp; WHITE / MONOCHROME MODE
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Pure black, white &amp; silver holographic home screen with grayscale app drawer
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.monochromeMode}
+                  aria-label="Toggle Black and White Monochrome Mode"
+                  onClick={() => {
+                    const next = !settings.monochromeMode;
+                    onUpdateSettings({ monochromeMode: next });
+                    onNotice(
+                      next
+                        ? 'Monochrome Home Mode enabled.'
+                        : 'Monochrome Mode disabled.'
+                    );
+                  }}
+                  className={`flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-1 ring-1 ring-inset transition-colors ${
+                    settings.monochromeMode
+                      ? 'bg-white/25 ring-white/75'
+                      : 'bg-black/60 ring-white/15'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none block h-5 w-5 rounded-full transition-transform duration-200 ${
+                      settings.monochromeMode
+                        ? 'translate-x-5 bg-white shadow-[0_0_10px_rgba(255,255,255,0.75)]'
+                        : 'translate-x-0 bg-slate-400'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.AndroidBridge?.openDefaultLauncherSettings) {
+                    window.AndroidBridge.openDefaultLauncherSettings();
+                  } else {
+                    onNotice('Install the Android APK and select Sachu AI as your Default Home app.');
+                  }
+                }}
+                className="mt-4 h-12 w-full cursor-pointer rounded-xl border border-white/25 bg-white/[0.06] text-xs font-semibold tracking-[0.16em] text-white transition-colors hover:border-white/50 hover:bg-white/[0.12]"
+              >
+                SET AS DEFAULT MONOCHROME HOME
+              </button>
+            </section>
+
             {/* b) FLOATING HOLOGRAPHIC ORB */}
             <section className="flex items-center justify-between gap-4 rounded-2xl border border-white/10 bg-[#0E1218] p-5">
               <div>
@@ -194,17 +251,17 @@ export function EvoHomeSettings({
                 aria-checked={settings.floatingOrbEnabled}
                 aria-label="Toggle floating holographic orb"
                 onClick={handleToggleFloatingOrb}
-                className={`relative h-8 w-14 shrink-0 cursor-pointer rounded-full border transition-colors ${
+                className={`flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-1 ring-1 ring-inset transition-colors ${
                   settings.floatingOrbEnabled
-                    ? 'border-cyan-300/70 bg-cyan-500/35'
-                    : 'border-white/15 bg-black/60'
+                    ? 'bg-cyan-500/35 ring-cyan-300/70'
+                    : 'bg-black/60 ring-white/15'
                 }`}
               >
                 <span
-                  className={`absolute top-1 h-5.5 w-5.5 rounded-full transition-transform ${
+                  className={`pointer-events-none block h-5 w-5 rounded-full transition-transform duration-200 ${
                     settings.floatingOrbEnabled
-                      ? 'translate-x-7 bg-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.8)]'
-                      : 'translate-x-1 bg-slate-400'
+                      ? 'translate-x-5 bg-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.8)]'
+                      : 'translate-x-0 bg-slate-400'
                   }`}
                 />
               </button>
@@ -222,8 +279,12 @@ export function EvoHomeSettings({
                   </p>
                 </div>
                 <span className="shrink-0 rounded-full border border-teal-400/40 bg-teal-500/15 px-2.5 py-0.5 text-[10px] font-semibold tracking-[0.14em] text-teal-300">
-                  READY
+                  LOCK SCREEN
                 </span>
+              </div>
+
+              <div className="mt-3.5 rounded-xl border border-cyan-400/20 bg-cyan-950/20 px-3.5 py-2.5 text-[11px] leading-relaxed text-cyan-100/90">
+                When Android&apos;s wallpaper picker opens, select <strong className="font-semibold text-white">Lock screen</strong> (not Home screen) so the 3D core and telemetry HUD appear only when locked and stay dark/battery-friendly on your Home screen.
               </div>
 
               <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-black/40 px-3.5 py-3">
@@ -250,17 +311,17 @@ export function EvoHomeSettings({
                         : 'Lockscreen Steps & Calories HUD hidden.'
                     );
                   }}
-                  className={`relative h-7 w-12 shrink-0 cursor-pointer rounded-full border transition-colors ${
+                  className={`flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-1 ring-1 ring-inset transition-colors ${
                     settings.wallpaperFitnessHudEnabled
-                      ? 'border-cyan-300/70 bg-cyan-500/35'
-                      : 'border-white/15 bg-black/60'
+                      ? 'bg-cyan-500/35 ring-cyan-300/70'
+                      : 'bg-black/60 ring-white/15'
                   }`}
                 >
                   <span
-                    className={`absolute top-0.5 h-5.5 w-5.5 rounded-full transition-transform ${
+                    className={`pointer-events-none block h-5 w-5 rounded-full transition-transform duration-200 ${
                       settings.wallpaperFitnessHudEnabled
-                        ? 'translate-x-5.5 bg-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.8)]'
-                        : 'translate-x-0.5 bg-slate-400'
+                        ? 'translate-x-5 bg-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.8)]'
+                        : 'translate-x-0 bg-slate-400'
                     }`}
                   />
                 </button>
@@ -312,17 +373,17 @@ export function EvoHomeSettings({
                     onUpdateSettings({ wakeWordEnabled: next });
                     onNotice(next ? 'Wake word listening enabled ("Hey Sachu").' : 'Wake word listening paused.');
                   }}
-                  className={`relative h-8 w-14 shrink-0 cursor-pointer rounded-full border transition-colors ${
+                  className={`flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-1 ring-1 ring-inset transition-colors ${
                     settings.wakeWordEnabled
-                      ? 'border-cyan-300/70 bg-cyan-500/35'
-                      : 'border-white/15 bg-black/60'
+                      ? 'bg-cyan-500/35 ring-cyan-300/70'
+                      : 'bg-black/60 ring-white/15'
                   }`}
                 >
                   <span
-                    className={`absolute top-1 h-5.5 w-5.5 rounded-full transition-transform ${
+                    className={`pointer-events-none block h-5 w-5 rounded-full transition-transform duration-200 ${
                       settings.wakeWordEnabled
-                        ? 'translate-x-7 bg-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.8)]'
-                        : 'translate-x-1 bg-slate-400'
+                        ? 'translate-x-5 bg-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.8)]'
+                        : 'translate-x-0 bg-slate-400'
                     }`}
                   />
                 </button>

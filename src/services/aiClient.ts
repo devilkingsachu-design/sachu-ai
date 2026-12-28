@@ -65,6 +65,8 @@ export function loadStoredSettings(): StoredSettings {
       ? nativeFitnessHud
       : storedFitnessHud !== 'false';
 
+  const monochromeMode = localStorage.getItem(STORAGE_KEYS.MONOCHROME_MODE) === 'true';
+
   const honorific: UserHonorific = getStoredHonorific();
 
   return {
@@ -75,6 +77,7 @@ export function loadStoredSettings(): StoredSettings {
     floatingOrbEnabled,
     wakeWordEnabled,
     wallpaperFitnessHudEnabled,
+    monochromeMode,
     honorific,
   };
 }
@@ -115,6 +118,12 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
       next.wallpaperFitnessHudEnabled ? 'true' : 'false'
     );
     window.AndroidBridge?.setWallpaperFitnessHud?.(next.wallpaperFitnessHudEnabled);
+  }
+  if (next.monochromeMode !== undefined) {
+    localStorage.setItem(
+      STORAGE_KEYS.MONOCHROME_MODE,
+      next.monochromeMode ? 'true' : 'false'
+    );
   }
   if (next.honorific !== undefined) {
     localStorage.setItem(STORAGE_KEYS.USER_HONORIFIC, next.honorific);

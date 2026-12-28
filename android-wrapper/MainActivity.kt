@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -45,6 +46,7 @@ import java.io.IOException
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
+    private lateinit var androidBridge: AndroidBridge
     private lateinit var errorOverlay: LinearLayout
     private lateinit var errorTextView: TextView
     private val errorLog = StringBuilder()
@@ -78,6 +80,9 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Ensure hardware volume buttons control assistant speech volume immediately
+        volumeControlStream = AudioManager.STREAM_MUSIC
 
         requestCorePermissions()
 
@@ -115,7 +120,8 @@ class MainActivity : Activity() {
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
 
-            addJavascriptInterface(AndroidBridge(this@MainActivity), "AndroidBridge")
+            androidBridge = AndroidBridge(this@MainActivity)
+            addJavascriptInterface(androidBridge, "AndroidBridge")
 
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
@@ -203,7 +209,18 @@ class MainActivity : Activity() {
             webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest) {
                     runOnUiThread {
-                        request.grant(request.resources)
+                        val requested = request.resources ?: emptyArray()
+                        val toGrant = mutableSetOf<String>()
+                        toGrant.addAll(requested)
+                        if (requested.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                            toGrant.add(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                        }
+                        try {
+                            request.grant(toGrant.toTypedArray())
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Permission grant failed: ${e.message}")
+                            request.grant(requested)
+                        }
                     }
                 }
 
@@ -255,11 +272,29 @@ class MainActivity : Activity() {
         loadAppEntryPoint()
     }
 
+    private fun isHomeIntent(target: Intent?): Boolean {
+        return target?.hasCategory(Intent.CATEGORY_HOME) == true
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (this::webView.isInitialized && isHomeIntent(intent)) {
+            webView.post {
+                webView.evaluateJavascript(
+                    "window.setLauncherHomeMode && window.setLauncherHomeMode(true);",
+                    null
+                )
+            }
+        }
+    }
+
     private fun loadAppEntryPoint() {
         errorLog.clear()
         errorOverlay.visibility = View.GONE
+        val targetUrl = if (isHomeIntent(intent)) "$START_URL?home=1" else START_URL
         if (assetExists("index.html") || assetExists("www/index.html")) {
-            webView.loadUrl(START_URL)
+            webView.loadUrl(targetUrl)
         } else {
             val topLevelAssets = try {
                 assets.list("")?.joinToString(", ") ?: "(none)"
@@ -530,6 +565,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (this::androidBridge.isInitialized) {
+            androidBridge.release()
+        }
         if (this::webView.isInitialized) {
             webView.destroy()
         }

@@ -81,13 +81,22 @@ function detectSoftwareGl(): boolean {
 export interface CoreSceneController {
   setExpanded: (expanded: boolean) => void;
   setStatus: (status: AssistantStatus) => void;
+  applyGyroDelta: (rx: number, ry: number) => void;
+  setPaused: (paused: boolean) => void;
   dispose: () => void;
+}
+
+export interface CoreSceneOptions {
+  wallpaperMode?: boolean;
 }
 
 export function mountEnergyCoreScene(
   container: HTMLElement,
-  sampleTelemetry?: (out: VoiceAudioTelemetry) => void
+  sampleTelemetry?: (out: VoiceAudioTelemetry) => void,
+  options?: CoreSceneOptions
 ): CoreSceneController {
+  const wallpaperMode = Boolean(options?.wallpaperMode);
+  const bgHex = wallpaperMode ? 0x050508 : 0x000000;
   const isSoftwareGl = detectSoftwareGl();
   const prefersReducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 
@@ -95,7 +104,7 @@ export function mountEnergyCoreScene(
   const height = Math.max(1, container.clientHeight || window.innerHeight);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x000000);
+  scene.background = new THREE.Color(bgHex);
 
   // Macro telephoto framing for dramatic sculptural close-up compression
   const camera = new THREE.PerspectiveCamera(36, width / height, 0.1, 40);
@@ -110,7 +119,7 @@ export function mountEnergyCoreScene(
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.08;
-  renderer.setClearColor(0x000000, 1);
+  renderer.setClearColor(bgHex, 1);
 
   const pixelRatio = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
   renderer.setPixelRatio(pixelRatio);
@@ -170,11 +179,12 @@ export function mountEnergyCoreScene(
     renderer.compile(scene, camera);
   }
 
-  let expandedMode = false;
+  let expandedMode = wallpaperMode;
+  let paused = false;
   let currentStatus: AssistantStatus = 'READY';
   let dampedSpinSpeed = 0.008;
-  let dampedBaseScale = 0.62;
-  let dampedViewShift = 0.24;
+  let dampedBaseScale = wallpaperMode ? 0.84 : 0.62;
+  let dampedViewShift = wallpaperMode ? 0.0 : 0.24;
   let lastViewShiftApplied = -1;
   let currentW = width;
   let currentH = height;
@@ -401,7 +411,7 @@ export function mountEnergyCoreScene(
     const phase = ((elapsed % LOOP_DURATION) / LOOP_DURATION) * TWO_PI;
     const pr = renderer.getPixelRatio();
 
-    if (!contextLost) {
+    if (!contextLost && !paused) {
       // Continuous full 360-degree Y-axis rotation accelerating smoothly during THINKING & SPEAKING
       const targetSpin =
         currentStatus === 'THINKING'
@@ -441,7 +451,15 @@ export function mountEnergyCoreScene(
         lastViewShiftApplied = shiftPx;
       }
 
-      const targetBaseScale = expandedMode ? 1.0 : currentW < 640 ? 0.56 : 0.62;
+      const targetBaseScale = wallpaperMode
+        ? currentW < 640
+          ? 0.84
+          : 0.96
+        : expandedMode
+          ? 1.0
+          : currentW < 640
+            ? 0.56
+            : 0.62;
       dampedBaseScale = THREE.MathUtils.damp(dampedBaseScale, targetBaseScale, 5.0, dt);
       const scaleBreath = dampedBaseScale * (1.0 + dampedAudio.speakBass * 0.03 + dampedAudio.speakLevel * 0.018);
       coreRoot.scale.setScalar(scaleBreath);
@@ -484,6 +502,16 @@ export function mountEnergyCoreScene(
     },
     setStatus(status: AssistantStatus) {
       currentStatus = status;
+    },
+    applyGyroDelta(rx: number, ry: number) {
+      if (!Number.isFinite(rx) || !Number.isFinite(ry)) return;
+      applyScreenRotation(rx, ry);
+    },
+    setPaused(nextPaused: boolean) {
+      paused = nextPaused;
+      if (!paused) {
+        lastTime = performance.now();
+      }
     },
     dispose() {
       disposed = true;

@@ -11,27 +11,39 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.hardware.camera2.CameraManager
 import android.location.LocationManager
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.provider.Settings
 import android.provider.Telephony
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
+import android.util.Base64
+import android.util.Log
 import android.webkit.JavascriptInterface
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
@@ -43,11 +55,158 @@ import java.util.Locale
 /**
  * Full-access native JavaScript bridge exposed to the SACHU AI web app as `window.AndroidBridge`.
  */
-class AndroidBridge(private val context: Context) {
+class AndroidBridge(private val context: Context) : TextToSpeech.OnInitListener {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs by lazy { context.getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE) }
     private val fitnessPrefs by lazy {
         context.getSharedPreferences("sachu_fitness_prefs", Context.MODE_PRIVATE)
+    }
+
+    @Volatile
+    private var tts: TextToSpeech? = null
+    @Volatile
+    private var ttsReady = false
+    @Volatile
+    private var ttsSpeaking = false
+    @Volatile
+    private var pendingSpeech: String? = null
+
+    init {
+        mainHandler.post {
+            try {
+                tts = TextToSpeech(context.applicationContext, this)
+            } catch (e: Exception) {
+                Log.e("SachuTTS", "Failed to initialize TextToSpeech: ${e.message}")
+            }
+        }
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            ttsReady = true
+            tts?.apply {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                setAudioAttributes(attrs)
+                setPitch(0.85f)
+                setSpeechRate(0.95f)
+                setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        ttsSpeaking = true
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        ttsSpeaking = false
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        ttsSpeaking = false
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        ttsSpeaking = false
+                        Log.e("SachuTTS", "TTS playback error code=$errorCode")
+                    }
+                })
+            }
+            val queued = pendingSpeech
+            pendingSpeech = null
+            if (!queued.isNullOrBlank()) {
+                speakInternal(queued)
+            }
+        } else {
+            ttsReady = false
+            Log.e("SachuTTS", "TextToSpeech init failed with status=$status")
+        }
+    }
+
+    // --- 0. Native Android TextToSpeech (deep authoritative Sachu AI tone) ---
+
+    @JavascriptInterface
+    fun speak(text: String) {
+        val cleaned = text.replace(Regex("[*_`#>\\[\\]]"), "").trim()
+        if (cleaned.isEmpty()) return
+        mainHandler.post {
+            if (!ttsReady || tts == null) {
+                pendingSpeech = cleaned
+                if (tts == null) {
+                    try {
+                        tts = TextToSpeech(context.applicationContext, this)
+                    } catch (e: Exception) {
+                        Log.e("SachuTTS", "Failed to restart TextToSpeech: ${e.message}")
+                    }
+                }
+                return@post
+            }
+            speakInternal(cleaned)
+        }
+    }
+
+    private fun speakInternal(cleaned: String) {
+        val engine = tts ?: return
+        try {
+            val isTamil = Regex("[\\u0B80-\\u0BFF]").containsMatchIn(cleaned)
+            val targetLocale = if (isTamil) {
+                Locale("ta", "IN")
+            } else {
+                val ukResult = engine.isLanguageAvailable(Locale.UK)
+                if (ukResult >= TextToSpeech.LANG_AVAILABLE) Locale.UK else Locale.US
+            }
+            val langResult = engine.setLanguage(targetLocale)
+            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.setLanguage(Locale.getDefault())
+            }
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            engine.setAudioAttributes(attrs)
+            engine.setPitch(0.85f)
+            engine.setSpeechRate(0.95f)
+            ttsSpeaking = true
+            val utteranceId = "sachu_${System.currentTimeMillis()}"
+            engine.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        } catch (e: Exception) {
+            ttsSpeaking = false
+            Log.e("SachuTTS", "speak() failed: ${e.message}")
+        }
+    }
+
+    @JavascriptInterface
+    fun stopSpeaking() {
+        pendingSpeech = null
+        ttsSpeaking = false
+        mainHandler.post {
+            try {
+                tts?.stop()
+            } catch (_: Exception) {
+                // Ignore stop race
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun isSpeaking(): Boolean {
+        return ttsSpeaking || (try { tts?.isSpeaking == true } catch (_: Exception) { false })
+    }
+
+    fun release() {
+        pendingSpeech = null
+        ttsSpeaking = false
+        mainHandler.post {
+            try {
+                tts?.stop()
+                tts?.shutdown()
+            } catch (_: Exception) {
+                // Ignore shutdown errors
+            }
+            tts = null
+            ttsReady = false
+        }
     }
 
     // --- 1. Native Gemini HTTP Bridge (strictly pinned to HTTPS generativelanguage.googleapis.com) ---
@@ -592,30 +751,71 @@ class AndroidBridge(private val context: Context) {
         val pm = context.packageManager
         val launchIntent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
         val resolveInfos = pm.queryIntentActivities(launchIntent, 0)
-        val array = JSONArray()
+        val entries = mutableListOf<JSONObject>()
         val seen = mutableSetOf<String>()
         for (info in resolveInfos) {
             val pkg = info.activityInfo.packageName
             if (!seen.add(pkg)) continue
+            val label = try {
+                info.loadLabel(pm).toString()
+            } catch (_: Exception) {
+                pkg
+            }
             val appInfo = info.activityInfo.applicationInfo
             val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-            array.put(
+            val iconDataUrl = try {
+                drawableToBase64Png(info.loadIcon(pm), 96)
+            } catch (_: Exception) {
+                ""
+            }
+            entries.add(
                 JSONObject().apply {
-                    put("name", info.loadLabel(pm).toString())
+                    put("name", label)
                     put("packageName", pkg)
                     put("isSystem", isSystem)
+                    if (iconDataUrl.isNotEmpty()) put("icon", iconDataUrl)
                 }
             )
+        }
+        entries.sortBy { it.optString("name").lowercase(Locale.getDefault()) }
+        val array = JSONArray()
+        for (item in entries) {
+            array.put(item)
         }
         return array.toString()
     }
 
+    private fun drawableToBase64Png(drawable: Drawable, sizePx: Int): String {
+        val bitmap = if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
+            Bitmap.createScaledBitmap(drawable.bitmap, sizePx, sizePx, true)
+        } else {
+            val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            drawable.setBounds(0, 0, canvas.width, canvas.height)
+            drawable.draw(canvas)
+            bmp
+        }
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.PNG, 90, out)
+        val base64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        return "data:image/png;base64,$base64"
+    }
+
     @JavascriptInterface
     fun launchApp(packageName: String): Boolean {
-        val intent = context.packageManager.getLaunchIntentForPackage(packageName.trim()) ?: return false
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
-        return true
+        return try {
+            val intent = context.packageManager.getLaunchIntentForPackage(packageName.trim()) ?: return false
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun openDefaultLauncherSettings() {
+        launchSettingsIntent(Settings.ACTION_HOME_SETTINGS, Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
     }
 
     @JavascriptInterface

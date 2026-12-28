@@ -1,49 +1,66 @@
 package com.sachu.assistant
 
 import android.Manifest
+import android.app.KeyguardManager
+import android.app.Presentation
+import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.RadialGradient
-import android.graphics.RectF
-import android.graphics.Shader
-import android.graphics.Typeface
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.os.BatteryManager
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
+import android.os.Bundle
 import android.service.wallpaper.WallpaperService
+import android.util.Log
 import android.view.MotionEvent
 import android.view.SurfaceHolder
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.MimeTypeMap
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.core.content.ContextCompat
-import java.text.NumberFormat
+import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.hypot
-import kotlin.math.sin
 
 /**
- * Interactive Quantum Core Live Wallpaper for BOTH Home Screen and Lock Screen.
- * Renders a crisp pinpoint nucleus inside a full 360-degree continuously rotating
- * 3D harmonic particle sphere and 3 counter-rotating tilted orbital rings on pure OLED black,
- * with a live hardware Step Counter & Calories Burned HUD pill below the hologram.
- * Swiping spins the hologram 360 degrees with smooth inertia; a single tap launches Sachu AI.
+ * Lock-Screen-Only Quantum Core Live Wallpaper.
+ * - Renders the exact Three.js 3D holographic core (?wallpaper=1) + live Steps, Calories,
+ *   Distance & Battery telemetry HUD ONLY on the Lock Screen (KeyguardManager.isKeyguardLocked)
+ *   or while previewing inside Android's wallpaper picker.
+ * - Shows a minimal dark #050508 background and pauses heavy rendering & gyro when unlocked
+ *   on the Home Screen to save battery.
+ * - Never launches MainActivity on tap or swipe; forwards drag gestures smoothly to Three.js.
  */
 class QuantumWallpaperService : WallpaperService() {
 
     override fun onCreateEngine(): Engine = QuantumCoreEngine()
 
+    companion object {
+        private const val TAG = "SachuWallpaper"
+        private const val ASSET_HOST = "appassets.androidplatform.net"
+        private const val WALLPAPER_URL = "https://$ASSET_HOST/index.html?wallpaper=1"
+        private const val BG_COLOR = "#050508"
+    }
+
     private inner class QuantumCoreEngine : Engine(), SensorEventListener {
-        private val handler = Handler(Looper.getMainLooper())
         private val fitnessPrefs by lazy {
             getSharedPreferences("sachu_fitness_prefs", Context.MODE_PRIVATE)
         }
@@ -53,88 +70,204 @@ class QuantumWallpaperService : WallpaperService() {
         private val stepSensor by lazy {
             sensorManager?.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
         }
+        private val gyroSensor by lazy {
+            sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        }
+        private val displayManager by lazy {
+            getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        }
+        private val keyguardManager by lazy {
+            getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        }
+
         private val dateFormatter = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        private val numberFormatter = NumberFormat.getIntegerInstance(Locale.US)
 
+        private var virtualDisplay: VirtualDisplay? = null
+        private var presentation: WallpaperPresentation? = null
         private var visible = false
-        private var sensorRegistered = false
+        private var isLockedOrPreview = false
+        private var receiverRegistered = false
+        private var stepSensorRegistered = false
+        private var gyroSensorRegistered = false
+        private var lastGyroTimestampNs = 0L
+
         private var todaySteps = 0L
-        private var activeKcal = 0
-        private var showFitnessHud = true
+        private var activeKcal = 0.0
+        private var distanceKm = 0.0
+        private var batteryPct = -1
 
-        // Unrestricted 360-degree unit quaternion orientation (zero gimbal lock, zero angle clamps)
-        private var qw = 1f
-        private var qx = 0f
-        private var qy = 0f
-        private var qz = 0f
-        private var ringSpin = 0f
-        private var wavePhase = 0f
-
-        // Smooth touch-drag momentum inertia state (angular velocity in screen space)
-        private var velAngleX = 0f
-        private var velAngleY = 0f
-        private var downX = 0f
-        private var downY = 0f
-        private var lastX = 0f
-        private var lastY = 0f
-        private var isDragging = false
-
-        init {
-            // Subtle initial tilt for sculptural 3D depth on launch
-            applyWorldRotation(0.22f, -0.10f)
-        }
-
-        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1.8f
-        }
-        private val hudRect = RectF()
-        private val hudBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.argb(200, 10, 16, 24)
-        }
-        private val hudBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 2f
-            color = Color.argb(85, 165, 243, 252)
-        }
-        private val hudTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Typeface.MONOSPACE
-            textAlign = Paint.Align.CENTER
-            color = Color.argb(245, 224, 247, 255)
-            letterSpacing = 0.08f
-            setShadowLayer(12f, 0f, 0f, Color.argb(145, 56, 210, 255))
-        }
-
-        private val drawRunner = object : Runnable {
-            override fun run() {
-                if (visible) {
-                    stepSimulation()
-                    drawFrame()
-                    handler.postDelayed(this, 16L) // ~60 FPS
+        private val lockStateReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_USER_PRESENT -> {
+                        // Device unlocked onto Home Screen — hide 3D core & pause rendering
+                        updateLockscreenState(forceUnlocked = true)
+                    }
+                    Intent.ACTION_SCREEN_OFF -> {
+                        // Screen turned off — pause heavy animation & gyro until woken
+                        isLockedOrPreview = false
+                        unregisterGyroSensor()
+                        presentation?.setLockscreenMode(false)
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        updateLockscreenState(forceUnlocked = false)
+                    }
+                    Intent.ACTION_BATTERY_CHANGED -> {
+                        extractBatteryFromIntent(intent)
+                        pushTelemetryToWebView()
+                    }
                 }
             }
         }
 
+        override fun onCreate(surfaceHolder: SurfaceHolder) {
+            super.onCreate(surfaceHolder)
+            registerReceivers()
+            refreshBatteryLevel()
+            refreshFitnessFromPrefs()
+        }
+
+        override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            super.onSurfaceChanged(holder, format, width, height)
+            if (width <= 0 || height <= 0) return
+            releaseDisplay()
+            createWallpaperPresentation(holder, width, height)
+            refreshBatteryLevel()
+            refreshFitnessFromPrefs()
+            updateLockscreenState(forceUnlocked = false)
+        }
+
         override fun onVisibilityChanged(visible: Boolean) {
             this.visible = visible
-            handler.removeCallbacks(drawRunner)
             if (visible) {
-                refreshFitnessFromPrefs()
+                registerReceivers()
                 registerStepSensor()
-                handler.post(drawRunner)
+                refreshBatteryLevel()
+                refreshFitnessFromPrefs()
+                updateLockscreenState(forceUnlocked = false)
             } else {
+                unregisterGyroSensor()
                 unregisterStepSensor()
+                presentation?.setLockscreenMode(false)
             }
         }
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
             super.onSurfaceDestroyed(holder)
             visible = false
-            handler.removeCallbacks(drawRunner)
+            unregisterGyroSensor()
             unregisterStepSensor()
+            releaseDisplay()
+        }
+
+        override fun onDestroy() {
+            visible = false
+            unregisterGyroSensor()
+            unregisterStepSensor()
+            unregisterReceivers()
+            releaseDisplay()
+            super.onDestroy()
+        }
+
+        override fun onTouchEvent(event: MotionEvent) {
+            // Strictly forward drag gestures to rotate the 3D hologram; NEVER launch Sachu AI on tap
+            if (isLockedOrPreview && visible) {
+                presentation?.dispatchTouchToWebView(event)
+            }
+            super.onTouchEvent(event)
+        }
+
+        private fun updateLockscreenState(forceUnlocked: Boolean) {
+            val locked = if (forceUnlocked) false else (keyguardManager?.isKeyguardLocked == true)
+            // Show the full 3D core on the Lock Screen and inside Android's Wallpaper Picker preview
+            val shouldRender = visible && (isPreview || locked)
+            isLockedOrPreview = shouldRender
+
+            presentation?.setLockscreenMode(shouldRender)
+            if (shouldRender) {
+                registerGyroSensor()
+                pushTelemetryToWebView()
+            } else {
+                unregisterGyroSensor()
+            }
+        }
+
+        private fun registerReceivers() {
+            if (receiverRegistered) return
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_BATTERY_CHANGED)
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(lockStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    registerReceiver(lockStateReceiver, filter)
+                }
+                receiverRegistered = true
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to register lock state receiver: ${e.message}")
+            }
+        }
+
+        private fun unregisterReceivers() {
+            if (!receiverRegistered) return
+            try {
+                unregisterReceiver(lockStateReceiver)
+            } catch (_: Exception) {
+                // Ignore
+            }
+            receiverRegistered = false
+        }
+
+        private fun createWallpaperPresentation(holder: SurfaceHolder, width: Int, height: Int) {
+            try {
+                val surface = holder.surface
+                if (surface == null || !surface.isValid) return
+                val densityDpi = resources.displayMetrics.densityDpi
+                val vd = displayManager.createVirtualDisplay(
+                    "SachuQuantumCoreVD",
+                    width,
+                    height,
+                    densityDpi,
+                    surface,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+                )
+                virtualDisplay = vd
+                val pres = WallpaperPresentation(this@QuantumWallpaperService, vd.display) {
+                    pushTelemetryToWebView()
+                    pres_applyInitialState()
+                }
+                pres.show()
+                presentation = pres
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to create VirtualDisplay WebView wallpaper: ${e.message}")
+                releaseDisplay()
+            }
+        }
+
+        private fun pres_applyInitialState() {
+            presentation?.setLockscreenMode(isLockedOrPreview)
+            pushTelemetryToWebView()
+        }
+
+        private fun releaseDisplay() {
+            try {
+                presentation?.destroyWebView()
+                presentation?.dismiss()
+            } catch (_: Exception) {
+                // Ignore teardown errors
+            }
+            presentation = null
+            try {
+                virtualDisplay?.release()
+            } catch (_: Exception) {
+                // Ignore release errors
+            }
+            virtualDisplay = null
         }
 
         private fun hasActivityRecognitionPermission(): Boolean {
@@ -149,32 +282,72 @@ class QuantumWallpaperService : WallpaperService() {
         }
 
         private fun registerStepSensor() {
-            if (sensorRegistered) return
+            if (stepSensorRegistered) return
             val sensor = stepSensor ?: return
             if (!hasActivityRecognitionPermission()) return
             try {
-                sensorRegistered = sensorManager?.registerListener(
+                stepSensorRegistered = sensorManager?.registerListener(
                     this,
                     sensor,
                     SensorManager.SENSOR_DELAY_UI
                 ) == true
             } catch (_: Exception) {
-                sensorRegistered = false
+                stepSensorRegistered = false
             }
         }
 
         private fun unregisterStepSensor() {
-            if (!sensorRegistered) return
+            if (!stepSensorRegistered) return
             try {
-                sensorManager?.unregisterListener(this)
+                sensorManager?.unregisterListener(this, stepSensor)
             } catch (_: Exception) {
                 // Ignore
             }
-            sensorRegistered = false
+            stepSensorRegistered = false
+        }
+
+        private fun registerGyroSensor() {
+            if (gyroSensorRegistered) return
+            val sensor = gyroSensor ?: return
+            lastGyroTimestampNs = 0L
+            try {
+                gyroSensorRegistered = sensorManager?.registerListener(
+                    this,
+                    sensor,
+                    SensorManager.SENSOR_DELAY_UI
+                ) == true
+            } catch (_: Exception) {
+                gyroSensorRegistered = false
+            }
+        }
+
+        private fun unregisterGyroSensor() {
+            if (!gyroSensorRegistered) return
+            lastGyroTimestampNs = 0L
+            try {
+                sensorManager?.unregisterListener(this, gyroSensor)
+            } catch (_: Exception) {
+                // Ignore
+            }
+            gyroSensorRegistered = false
+        }
+
+        private fun refreshBatteryLevel() {
+            try {
+                val batteryIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                extractBatteryFromIntent(batteryIntent)
+            } catch (_: Exception) {
+                batteryPct = -1
+            }
+        }
+
+        private fun extractBatteryFromIntent(intent: Intent?) {
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            batteryPct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
         }
 
         private fun refreshFitnessFromPrefs() {
-            showFitnessHud = fitnessPrefs.getBoolean("show_fitness_hud", true)
             val todayKey = dateFormatter.format(Date())
             val savedDate = fitnessPrefs.getString("last_date", "").orEmpty()
             todaySteps = if (savedDate == todayKey) {
@@ -182,311 +355,285 @@ class QuantumWallpaperService : WallpaperService() {
             } else {
                 0L
             }
-            activeKcal = Math.round(todaySteps * 0.04).toInt()
+            activeKcal = todaySteps * 0.04
+            distanceKm = todaySteps * 0.00076
+        }
+
+        private fun pushTelemetryToWebView() {
+            if (!isLockedOrPreview) return
+            presentation?.pushTelemetry(todaySteps, activeKcal, distanceKm, batteryPct)
         }
 
         override fun onSensorChanged(event: SensorEvent?) {
-            if (event?.sensor?.type != Sensor.TYPE_STEP_COUNTER) return
-            val totalSinceBoot = event.values.firstOrNull()?.toLong() ?: return
-            val todayKey = dateFormatter.format(Date())
-            val savedDate = fitnessPrefs.getString("last_date", "").orEmpty()
-            var baseline = fitnessPrefs.getLong("baseline_steps", -1L)
-            val priorTodaySteps = if (savedDate == todayKey) {
-                fitnessPrefs.getLong("today_steps", 0L).coerceAtLeast(0L)
-            } else {
-                0L
-            }
+            if (event == null) return
+            when (event.sensor.type) {
+                Sensor.TYPE_STEP_COUNTER -> {
+                    val totalSinceBoot = event.values.firstOrNull()?.toLong() ?: return
+                    val todayKey = dateFormatter.format(Date())
+                    val savedDate = fitnessPrefs.getString("last_date", "").orEmpty()
+                    var baseline = fitnessPrefs.getLong("baseline_steps", -1L)
+                    val priorTodaySteps = if (savedDate == todayKey) {
+                        fitnessPrefs.getLong("today_steps", 0L).coerceAtLeast(0L)
+                    } else {
+                        0L
+                    }
 
-            if (savedDate != todayKey || baseline < 0L) {
-                // New day rollover at midnight (or first sensor sample ever)
-                baseline = totalSinceBoot
-                todaySteps = 0L
-            } else if (totalSinceBoot < baseline) {
-                // Device rebooted mid-day; preserve steps recorded earlier today
-                baseline = totalSinceBoot - priorTodaySteps
-                todaySteps = priorTodaySteps
-            } else {
-                todaySteps = (totalSinceBoot - baseline).coerceAtLeast(0L)
-            }
+                    if (savedDate != todayKey || baseline < 0L) {
+                        // Midnight rollover (or initial sample) resets today's step counter to 0
+                        baseline = totalSinceBoot
+                        todaySteps = 0L
+                    } else if (totalSinceBoot < baseline) {
+                        // Device rebooted mid-day; preserve earlier steps from today
+                        baseline = totalSinceBoot - priorTodaySteps
+                        todaySteps = priorTodaySteps
+                    } else {
+                        todaySteps = (totalSinceBoot - baseline).coerceAtLeast(0L)
+                    }
 
-            activeKcal = Math.round(todaySteps * 0.04).toInt()
-            fitnessPrefs.edit()
-                .putString("last_date", todayKey)
-                .putLong("baseline_steps", baseline)
-                .putLong("today_steps", todaySteps)
-                .apply()
+                    activeKcal = todaySteps * 0.04
+                    distanceKm = todaySteps * 0.00076
+                    fitnessPrefs.edit()
+                        .putString("last_date", todayKey)
+                        .putLong("baseline_steps", baseline)
+                        .putLong("today_steps", todaySteps)
+                        .apply()
+
+                    pushTelemetryToWebView()
+                }
+                Sensor.TYPE_GYROSCOPE -> {
+                    if (!isLockedOrPreview || !visible) return
+                    val ts = event.timestamp
+                    if (lastGyroTimestampNs != 0L) {
+                        val dt = ((ts - lastGyroTimestampNs) * 1e-9).toFloat().coerceIn(0f, 0.08f)
+                        val rx = (event.values[0] * dt * 0.35f).coerceIn(-0.08f, 0.08f)
+                        val ry = (event.values[1] * dt * 0.35f).coerceIn(-0.08f, 0.08f)
+                        if (kotlin.math.abs(rx) > 0.0004f || kotlin.math.abs(ry) > 0.0004f) {
+                            presentation?.applyGyroDelta(rx, ry)
+                        }
+                    }
+                    lastGyroTimestampNs = ts
+                }
+            }
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
             // No-op
         }
+    }
 
-        override fun onTouchEvent(event: MotionEvent) {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = event.x
-                    downY = event.y
-                    lastX = event.x
-                    lastY = event.y
-                    isDragging = false
-                    velAngleX = 0f
-                    velAngleY = 0f
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.x - lastX
-                    val dy = event.y - lastY
-                    val totalDist = hypot(event.x - downX, event.y - downY)
-                    if (totalDist > 12f) {
-                        isDragging = true
-                    }
-                    if (isDragging) {
-                        val sens = 0.0085f
-                        val ax = dy * sens
-                        val ay = -dx * sens
-                        applyWorldRotation(ax, ay)
-                        velAngleX = ax
-                        velAngleY = ay
-                    }
-                    lastX = event.x
-                    lastY = event.y
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!isDragging && abs(event.x - downX) <= 16f && abs(event.y - downY) <= 16f) {
-                        // Single tap launches Sachu AI
-                        val launch = Intent(this@QuantumWallpaperService, MainActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        }
-                        startActivity(launch)
-                    }
-                    isDragging = false
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    isDragging = false
-                }
-            }
-            super.onTouchEvent(event)
-        }
+    private inner class WallpaperPresentation(
+        outerContext: Context,
+        display: android.view.Display,
+        private val onPageReady: () -> Unit
+    ) : Presentation(outerContext, display) {
 
-        private fun applyWorldRotation(angleX: Float, angleY: Float) {
-            val mag = hypot(angleX, angleY)
-            if (mag < 1e-6f) return
-            val half = mag * 0.5f
-            val s = sin(half) / mag
-            val dw = cos(half)
-            val dx = angleX * s
-            val dy = angleY * s
+        private var webView: WebView? = null
+        private var homeDarkCover: View? = null
 
-            // Pre-multiply delta * current so drags always follow finger direction even when upside down
-            val nw = dw * qw - dx * qx - dy * qy
-            val nx = dw * qx + dx * qw + dy * qz
-            val ny = dw * qy - dx * qz + dy * qw
-            val nz = dw * qz + dx * qy - dy * qx
+        @SuppressLint("SetJavaScriptEnabled")
+        override fun onCreate(savedInstanceState: Bundle?) {
+            super.onCreate(savedInstanceState)
 
-            val norm = kotlin.math.sqrt(nw * nw + nx * nx + ny * ny + nz * nz)
-            if (norm > 1e-6f) {
-                val inv = 1f / norm
-                qw = nw * inv
-                qx = nx * inv
-                qy = ny * inv
-                qz = nz * inv
-            }
-        }
+            window?.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
+            window?.setBackgroundDrawable(null)
 
-        private fun stepSimulation() {
-            // Continuous unrestricted 360-degree rotation + smooth momentum inertia
-            if (!isDragging) {
-                applyWorldRotation(velAngleX, velAngleY - 0.011f)
-                velAngleX *= 0.94f
-                velAngleY *= 0.94f
-                if (abs(velAngleX) < 0.0001f) velAngleX = 0f
-                if (abs(velAngleY) < 0.0001f) velAngleY = 0f
-            }
-            ringSpin += 0.016f
-            wavePhase += 0.025f
-        }
-
-        private fun project3D(
-            x: Float,
-            y: Float,
-            z: Float,
-            cx: Float,
-            cy: Float,
-            fov: Float
-        ): Triple<Float, Float, Float> {
-            // Rotate vector (x, y, z) by unit quaternion (qw, qx, qy, qz)
-            val tx = 2f * (qy * z - qz * y)
-            val ty = 2f * (qz * x - qx * z)
-            val tz = 2f * (qx * y - qy * x)
-
-            val rx = x + qw * tx + (qy * tz - qz * ty)
-            val ry = y + qw * ty + (qz * tx - qx * tz)
-            val rz = z + qw * tz + (qx * ty - qy * tx)
-
-            val perspective = fov / (fov + rz + 520f)
-            return Triple(cx + rx * perspective, cy + ry * perspective, rz)
-        }
-
-        private fun drawOrbitRing(
-            canvas: Canvas,
-            cx: Float,
-            cy: Float,
-            radius: Float,
-            tiltX: Float,
-            tiltZ: Float,
-            spinDir: Float,
-            alpha: Int,
-            colorRgb: Triple<Int, Int, Int>
-        ) {
-            ringPaint.color = Color.argb(alpha, colorRgb.first, colorRgb.second, colorRgb.third)
-            val segs = 96
-            val cosTX = cos(tiltX)
-            val sinTX = sin(tiltX)
-            val cosTZ = cos(tiltZ)
-            val sinTZ = sin(tiltZ)
-            val localSpin = ringSpin * spinDir
-
-            var prevX = 0f
-            var prevY = 0f
-            for (i in 0..segs) {
-                val a = (i.toFloat() / segs) * (Math.PI.toFloat() * 2f) + localSpin
-                val lx = cos(a) * radius
-                val lz = sin(a) * radius
-
-                // Tilt X
-                val y1 = -lz * sinTX
-                val z1 = lz * cosTX
-                // Tilt Z
-                val x2 = lx * cosTZ - y1 * sinTZ
-                val y2 = lx * sinTZ + y1 * cosTZ
-
-                val (px, py, _) = project3D(x2, y2, z1, cx, cy, 560f)
-                if (i > 0) {
-                    canvas.drawLine(prevX, prevY, px, py, ringPaint)
-                }
-                prevX = px
-                prevY = py
-            }
-        }
-
-        private fun drawFrame() {
-            var canvas: Canvas? = null
-            try {
-                canvas = surfaceHolder.lockCanvas()
-                if (canvas == null) return
-
-                val w = canvas.width.toFloat()
-                val h = canvas.height.toFloat()
-                val cx = w / 2f
-                val cy = h * 0.50f
-                val baseR = minOf(w, h) * 0.26f
-
-                canvas.drawColor(Color.BLACK)
-
-                // Crisp pinpoint nucleus (70% smaller radius & gentler glow)
-                val breath = 1f + 0.045f * sin(wavePhase * 2f)
-                val glowR = baseR * 0.36f * breath
-                haloPaint.shader = RadialGradient(
-                    cx, cy, glowR,
-                    intArrayOf(
-                        Color.argb(230, 255, 255, 255),
-                        Color.argb(115, 165, 238, 255),
-                        Color.argb(28, 34, 150, 210),
-                        Color.TRANSPARENT
-                    ),
-                    floatArrayOf(0f, 0.24f, 0.6f, 1f),
-                    Shader.TileMode.CLAMP
+            val root = FrameLayout(context).apply {
+                setBackgroundColor(Color.parseColor(BG_COLOR))
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
                 )
-                canvas.drawCircle(cx, cy, glowR, haloPaint)
+            }
 
-                // 3 counter-rotating tilted 3D orbital rings
-                drawOrbitRing(canvas, cx, cy, baseR * 1.18f, 0.55f, -0.32f, 1.0f, 115, Triple(205, 235, 250))
-                drawOrbitRing(canvas, cx, cy, baseR * 1.34f, -0.78f, 0.44f, -0.82f, 88, Triple(135, 224, 255))
-                drawOrbitRing(canvas, cx, cy, baseR * 1.50f, 1.08f, -0.58f, 0.64f, 64, Triple(220, 245, 255))
+            val wv = WebView(context).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                setBackgroundColor(Color.parseColor(BG_COLOR))
+                isVerticalScrollBarEnabled = false
+                isHorizontalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
 
-                // Full 360-degree rotating 3D harmonic dotted contour sphere
-                val latBands = 18
-                for (b in 1 until latBands) {
-                    val lat = ((b.toFloat() / latBands) - 0.5f) * Math.PI.toFloat()
-                    val cosLat = cos(lat)
-                    val sinLat = sin(lat)
-                    val dots = (cosLat * 34f).toInt().coerceAtLeast(8)
-                    for (j in 0 until dots) {
-                        val lon = (j.toFloat() / dots) * (Math.PI.toFloat() * 2f)
-                        val wave = 1f + 0.12f * sin(lat * 4f - wavePhase * 2f) * cos(lon * 3f + wavePhase)
-                        val x3 = cosLat * cos(lon) * baseR * wave
-                        val y3 = sinLat * baseR * wave
-                        val z3 = cosLat * sin(lon) * baseR * wave
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    allowFileAccess = true
+                    allowContentAccess = true
+                    @Suppress("DEPRECATION")
+                    allowFileAccessFromFileURLs = true
+                    @Suppress("DEPRECATION")
+                    allowUniversalAccessFromFileURLs = true
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    mediaPlaybackRequiresUserGesture = false
+                }
 
-                        val (px, py, pz) = project3D(x3, y3, z3, cx, cy, 560f)
-                        val depth = ((-pz / baseR) + 1f) * 0.5f
-                        val clamped = depth.coerceIn(0f, 1f)
-                        val alpha = (42 + clamped * 205).toInt().coerceIn(0, 255)
-                        val dotSize = 1.4f + clamped * 2.5f
-
-                        dotPaint.color = if (clamped > 0.65f) {
-                            Color.argb(alpha, 242, 251, 255)
-                        } else {
-                            Color.argb(alpha, 125, 224, 255)
+                webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): WebResourceResponse? {
+                        val uri = request?.url ?: return super.shouldInterceptRequest(view, request)
+                        if (uri.host != ASSET_HOST) {
+                            return super.shouldInterceptRequest(view, request)
                         }
-                        canvas.drawCircle(px, py, dotSize, dotPaint)
+                        return serveLocalAsset(context, uri.path ?: "/")
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        onPageReady()
                     }
                 }
+            }
 
-                // Minimalist futuristic Steps & Calories HUD pill below the hologram
-                if (showFitnessHud) {
-                    drawFitnessHud(canvas, w, h, cx, cy, baseR)
-                }
-            } finally {
-                if (canvas != null) {
-                    surfaceHolder.unlockCanvasAndPost(canvas)
+            // Solid minimal #050508 cover shown when unlocked on the Home Screen
+            val cover = View(context).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                setBackgroundColor(Color.parseColor(BG_COLOR))
+                visibility = View.GONE
+            }
+
+            root.addView(wv)
+            root.addView(cover)
+            setContentView(root)
+
+            webView = wv
+            homeDarkCover = cover
+            wv.loadUrl(WALLPAPER_URL)
+        }
+
+        fun setLockscreenMode(active: Boolean) {
+            val wv = webView ?: return
+            val cover = homeDarkCover
+            wv.post {
+                if (active) {
+                    cover?.visibility = View.GONE
+                    wv.onResume()
+                    wv.resumeTimers()
+                    wv.evaluateJavascript("window.setLockscreenActive && window.setLockscreenActive(true);", null)
+                } else {
+                    cover?.visibility = View.VISIBLE
+                    wv.evaluateJavascript("window.setLockscreenActive && window.setLockscreenActive(false);", null)
+                    wv.onPause()
                 }
             }
         }
 
-        private fun drawFitnessHud(
-            canvas: Canvas,
-            w: Float,
-            h: Float,
-            cx: Float,
-            cy: Float,
-            baseR: Float
-        ) {
-            val density = resources.displayMetrics.density
-            val formattedSteps = numberFormatter.format(todaySteps)
-            val label = "STEPS  $formattedSteps   |   BURNED  $activeKcal KCAL"
-
-            val maxPillWidth = w * 0.88f
-            var textSize = (11.5f * density).coerceIn(22f, 40f)
-            hudTextPaint.textSize = textSize
-            var measuredWidth = hudTextPaint.measureText(label)
-            val padX = (18f * density).coerceIn(28f, 56f)
-            if (measuredWidth + padX * 2f > maxPillWidth && measuredWidth > 0f) {
-                val scale = (maxPillWidth - padX * 2f) / measuredWidth
-                textSize *= scale
-                hudTextPaint.textSize = textSize
-                measuredWidth = hudTextPaint.measureText(label)
+        fun pushTelemetry(steps: Long, calories: Double, distanceKm: Double, battery: Int) {
+            val wv = webView ?: return
+            val calStr = String.format(Locale.US, "%.2f", calories)
+            val distStr = String.format(Locale.US, "%.4f", distanceKm)
+            val js = "window.updateLockscreenTelemetry && window.updateLockscreenTelemetry({steps:$steps,calories:$calStr,distanceKm:$distStr,battery:$battery});"
+            wv.post {
+                wv.evaluateJavascript(js, null)
             }
+        }
 
-            val pillW = measuredWidth + padX * 2f
-            val pillH = textSize * 2.55f
-            // Position cleanly below the outer orbital hologram radius at centerY + orbRadius + 80f
-            val orbRadius = baseR * 1.50f
-            val hudCenterY = (cy + orbRadius + 80f).coerceAtMost(h * 0.84f)
+        fun applyGyroDelta(rx: Float, ry: Float) {
+            val wv = webView ?: return
+            val rxStr = String.format(Locale.US, "%.5f", rx)
+            val ryStr = String.format(Locale.US, "%.5f", ry)
+            wv.post {
+                wv.evaluateJavascript(
+                    "window.applyLockscreenGyro && window.applyLockscreenGyro($rxStr,$ryStr);",
+                    null
+                )
+            }
+        }
 
-            hudRect.set(
-                cx - pillW * 0.5f,
-                hudCenterY - pillH * 0.5f,
-                cx + pillW * 0.5f,
-                hudCenterY + pillH * 0.5f
+        fun dispatchTouchToWebView(event: MotionEvent) {
+            val wv = webView ?: return
+            val copy = MotionEvent.obtain(event)
+            wv.post {
+                try {
+                    wv.dispatchTouchEvent(copy)
+                } finally {
+                    copy.recycle()
+                }
+            }
+        }
+
+        fun destroyWebView() {
+            try {
+                webView?.loadUrl("about:blank")
+                webView?.destroy()
+            } catch (_: Exception) {
+                // Ignore
+            }
+            webView = null
+            homeDarkCover = null
+        }
+
+        private fun serveLocalAsset(ctx: Context, rawPath: String): WebResourceResponse {
+            val trimmed = rawPath.trimStart('/').substringBefore('?').substringBefore('#')
+            val requested = if (trimmed.isEmpty()) "index.html" else trimmed
+            if (requested.contains("..")) {
+                return WebResourceResponse(
+                    "text/plain",
+                    "UTF-8",
+                    404,
+                    "Not Found",
+                    mapOf("Access-Control-Allow-Origin" to "*"),
+                    ByteArrayInputStream("Blocked".toByteArray(Charsets.UTF_8))
+                )
+            }
+            val candidates = listOf(requested, "www/$requested")
+            for (candidate in candidates) {
+                try {
+                    val stream = ctx.assets.open(candidate)
+                    val mime = resolveMimeType(candidate)
+                    val encoding = if (
+                        mime.startsWith("text/") ||
+                        mime == "application/javascript" ||
+                        mime == "application/json" ||
+                        mime == "image/svg+xml"
+                    ) "UTF-8" else null
+                    val headers = mapOf(
+                        "Access-Control-Allow-Origin" to "*",
+                        "Cache-Control" to "no-cache"
+                    )
+                    return WebResourceResponse(mime, encoding, 200, "OK", headers, stream)
+                } catch (_: IOException) {
+                    // Try next candidate
+                }
+            }
+            return WebResourceResponse(
+                "text/plain",
+                "UTF-8",
+                404,
+                "Not Found",
+                mapOf("Access-Control-Allow-Origin" to "*"),
+                ByteArrayInputStream("Asset not found: $requested".toByteArray(Charsets.UTF_8))
             )
-            val radius = pillH * 0.5f
-            canvas.drawRoundRect(hudRect, radius, radius, hudBgPaint)
-            hudBorderPaint.strokeWidth = (1f * density).coerceIn(1.2f, 3f)
-            canvas.drawRoundRect(hudRect, radius, radius, hudBorderPaint)
+        }
 
-            val fm = hudTextPaint.fontMetrics
-            val textBaseline = hudCenterY - (fm.ascent + fm.descent) * 0.5f
-            canvas.drawText(label, cx, textBaseline, hudTextPaint)
+        private fun resolveMimeType(path: String): String {
+            val ext = path.substringAfterLast('.', "").lowercase()
+            return when (ext) {
+                "html", "htm" -> "text/html"
+                "js", "mjs" -> "application/javascript"
+                "css" -> "text/css"
+                "json" -> "application/json"
+                "svg" -> "image/svg+xml"
+                "png" -> "image/png"
+                "jpg", "jpeg" -> "image/jpeg"
+                "webp" -> "image/webp"
+                "gif" -> "image/gif"
+                "ico" -> "image/x-icon"
+                "woff2" -> "font/woff2"
+                "woff" -> "font/woff"
+                "ttf" -> "font/ttf"
+                "wasm" -> "application/wasm"
+                "mp3" -> "audio/mpeg"
+                "wav" -> "audio/wav"
+                "txt" -> "text/plain"
+                else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+            }
         }
     }
 }

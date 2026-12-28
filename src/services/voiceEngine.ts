@@ -62,6 +62,7 @@ export class SachuVoiceEngine {
   private muted = false;
   private speakStartMs = 0;
   private speakWordPulse = 0;
+  private nativeTtsPollTimer: number | null = null;
 
   /**
    * Samples live Web Audio API AnalyserNode (when listening) and rhythmic
@@ -254,7 +255,7 @@ export class SachuVoiceEngine {
     text: string,
     callbacks: { onStart?: () => void; onEnd?: () => void }
   ): void {
-    if (this.muted || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    if (this.muted || typeof window === 'undefined') {
       callbacks.onEnd?.();
       return;
     }
@@ -267,8 +268,65 @@ export class SachuVoiceEngine {
       return;
     }
 
+    // Prefer native Android TextToSpeech inside the compiled APK for guaranteed deep voice output
+    if (typeof window.AndroidBridge?.speak === 'function') {
+      this.isSpeaking = true;
+      this.speakStartMs = performance.now();
+      this.speakWordPulse = 0.8;
+      callbacks.onStart?.();
+      try {
+        window.AndroidBridge.speak(cleaned);
+      } catch {
+        this.isSpeaking = false;
+        this.speakWordPulse = 0;
+        callbacks.onEnd?.();
+        return;
+      }
+
+      const startedAt = performance.now();
+      const maxDurationMs = Math.min(120_000, Math.max(4_000, cleaned.length * 140));
+      let sawSpeaking = false;
+
+      this.nativeTtsPollTimer = window.setInterval(() => {
+        if (!this.isSpeaking) {
+          if (this.nativeTtsPollTimer !== null) {
+            window.clearInterval(this.nativeTtsPollTimer);
+            this.nativeTtsPollTimer = null;
+          }
+          return;
+        }
+        const elapsed = performance.now() - startedAt;
+        const stillSpeaking = window.AndroidBridge?.isSpeaking?.();
+        if (stillSpeaking === true) {
+          sawSpeaking = true;
+          this.speakWordPulse = 0.72;
+          return;
+        }
+        const shouldFinish =
+          (sawSpeaking && stillSpeaking === false) ||
+          (stillSpeaking === false && elapsed > 1800) ||
+          elapsed > maxDurationMs;
+
+        if (shouldFinish) {
+          if (this.nativeTtsPollTimer !== null) {
+            window.clearInterval(this.nativeTtsPollTimer);
+            this.nativeTtsPollTimer = null;
+          }
+          this.isSpeaking = false;
+          this.speakWordPulse = 0;
+          callbacks.onEnd?.();
+        }
+      }, 160);
+      return;
+    }
+
+    if (!('speechSynthesis' in window)) {
+      callbacks.onEnd?.();
+      return;
+    }
+
     const utterance = new SpeechSynthesisUtterance(cleaned);
-    utterance.rate = 1.02;
+    utterance.rate = 0.95;
     utterance.pitch = 0.85;
     utterance.volume = 1.0;
 
@@ -317,11 +375,22 @@ export class SachuVoiceEngine {
   stopSpeaking(): void {
     this.isSpeaking = false;
     this.speakWordPulse = 0;
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    if (this.nativeTtsPollTimer !== null) {
+      window.clearInterval(this.nativeTtsPollTimer);
+      this.nativeTtsPollTimer = null;
+    }
+    if (typeof window !== 'undefined') {
       try {
-        window.speechSynthesis.cancel();
+        window.AndroidBridge?.stopSpeaking?.();
       } catch {
-        // ignore cancel error
+        // ignore native stop race
+      }
+      if ('speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore cancel error
+        }
       }
     }
   }

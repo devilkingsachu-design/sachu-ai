@@ -36,6 +36,7 @@ export interface StoredSettings {
   floatingOrbEnabled: boolean;
   wakeWordEnabled: boolean;
   wallpaperFitnessHudEnabled: boolean;
+  monochromeMode: boolean;
   honorific: UserHonorific;
 }
 
@@ -79,6 +80,7 @@ export interface InstalledAppItem {
   name: string;
   packageName: string;
   isSystem: boolean;
+  icon?: string;
 }
 
 export interface CalendarEventItem {
@@ -151,16 +153,33 @@ export interface AndroidBridgeAPI {
   getInstalledApps?: () => string;
   launchApp?: (packageName: string) => boolean;
   uninstallApp?: (packageName: string) => boolean;
+  openDefaultLauncherSettings?: () => void;
 
   // System, hardware, clipboard & navigation
   setSystemSetting?: (type: string, value: string) => string;
   getDeviceStatusJson?: () => string;
   navigateTo?: (place: string) => string;
   getClipboardText?: () => string;
+
+  // Native Android TextToSpeech
+  speak?: (text: string) => void;
+  stopSpeaking?: () => void;
+  isSpeaking?: () => boolean;
+}
+
+export interface LockscreenTelemetry {
+  steps: number;
+  calories: number;
+  distanceKm: number;
+  battery: number;
 }
 
 declare global {
   interface Window {
     AndroidBridge?: AndroidBridgeAPI;
+    updateLockscreenTelemetry?: (data: Partial<LockscreenTelemetry>) => void;
+    setLockscreenActive?: (active: boolean) => void;
+    applyLockscreenGyro?: (rx: number, ry: number) => void;
+    setLauncherHomeMode?: (enabled: boolean) => void;
   }
 }

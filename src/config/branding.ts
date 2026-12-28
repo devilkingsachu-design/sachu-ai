@@ -9,7 +9,7 @@ export const BRANDING = {
   ASSISTANT_FULL_NAME: 'Sachu AI',
   EVO_HOME_TITLE: 'SACHU EVO HOME',
   WALLPAPER_TITLE: 'Sachu AI Live Wallpaper',
-  WALLPAPER_SUBTITLE: '3D Interactive Orb + Subtitle HUD',
+  WALLPAPER_SUBTITLE: 'Lock-Screen 3D Hologram · Steps, Calories & Battery HUD',
   GREETING_MESSAGE: 'Sachu Evo core online. How may I serve you, sir?',
   INPUT_PLACEHOLDER: 'Ask Sachu AI anything...',
   GEMINI_KEY_HELP_URL: 'https://google.com',
@@ -30,6 +30,7 @@ export const STORAGE_KEYS = {
   FLOATING_ORB_ENABLED: 'sachu_floating_orb_enabled',
   WAKE_WORD_ENABLED: 'sachu_wake_word_enabled',
   WALLPAPER_FITNESS_HUD: 'sachu_wallpaper_fitness_hud',
+  MONOCHROME_MODE: 'sachu_monochrome_mode',
   MANUAL_STEPS: 'sachu_manual_steps',
 } as const;
 
