@@ -31,12 +31,17 @@ jobs:
 
       - name: Prepare Android Project, Logo & Web Assets
         run: |
-          mkdir -p android-project/app/src/main/assets/www
+          test -f dist/index.html || { echo "ERROR: dist/index.html missing — npm run build must run first!"; exit 1; }
+          mkdir -p android-project/app/src/main/assets
           mkdir -p android-project/app/src/main/java/com/sachu/assistant
           mkdir -p android-project/app/src/main/res/xml
           mkdir -p android-project/app/src/main/res/values
           mkdir -p android-project/app/src/main/res/mipmap-xxxhdpi
-          cp -r dist/* android-project/app/src/main/assets/www/
+          rm -rf android-project/app/src/main/assets/*
+          cp -r dist/* android-project/app/src/main/assets/
+          test -f android-project/app/src/main/assets/index.html || { echo "ERROR: android-project/app/src/main/assets/index.html missing!"; exit 1; }
+          echo "Verified Android web assets:"
+          ls -la android-project/app/src/main/assets/
           if [ -f "public/logo.png" ]; then
             cp public/logo.png android-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
             cp public/logo.png android-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png

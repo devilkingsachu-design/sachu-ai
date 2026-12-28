@@ -5,25 +5,49 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.ConsoleMessage
+import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.io.ByteArrayInputStream
+import java.io.IOException
 
 /**
  * Hardware-accelerated WebView host for the built SACHU AI web app.
- * Persists each user's localStorage API keys permanently on device.
+ * Serves local assets over https://appassets.androidplatform.net/ so ES modules,
+ * Web Speech, camera/mic permissions, and device-local localStorage work reliably.
  */
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
+    private lateinit var errorOverlay: LinearLayout
+    private lateinit var errorTextView: TextView
+    private val errorLog = StringBuilder()
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
     private val baseRuntimePermissions = arrayOf(
@@ -43,6 +67,10 @@ class MainActivity : Activity() {
     )
 
     companion object {
+        private const val TAG = "SachuWebView"
+        private const val ASSET_HOST = "appassets.androidplatform.net"
+        private const val START_URL = "https://$ASSET_HOST/index.html"
+        private const val BG_COLOR = "#050508"
         private const val REQ_PERMISSIONS = 1001
         private const val REQ_FILE_CHOOSER = 1002
     }
@@ -51,11 +79,27 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Request core audio/camera permissions at startup; full bundle available in Permission Hub.
         requestCorePermissions()
 
+        val rootLayout = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor(BG_COLOR))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
+
         webView = WebView(this).apply {
-            setBackgroundColor(0xFF000000.toInt())
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.parseColor(BG_COLOR))
+
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true // Permanent device-local localStorage for user API keys
@@ -63,18 +107,122 @@ class MainActivity : Activity() {
                 mediaPlaybackRequiresUserGesture = false
                 allowFileAccess = true
                 allowContentAccess = true
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = true
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = true
                 cacheMode = WebSettings.LOAD_DEFAULT
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
 
             addJavascriptInterface(AndroidBridge(this@MainActivity), "AndroidBridge")
 
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val uri = request?.url ?: return super.shouldInterceptRequest(view, request)
+                    if (uri.host != ASSET_HOST) {
+                        return super.shouldInterceptRequest(view, request)
+                    }
+                    return serveLocalAsset(uri.path ?: "/")
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return false
+                    if (uri.host == ASSET_HOST || uri.scheme == "file" || uri.scheme == "about") {
+                        return false
+                    }
+                    return try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    val failingUrl = request?.url?.toString() ?: "unknown"
+                    val isMainFrame = request?.isForMainFrame == true
+                    val code = error?.errorCode ?: -1
+                    val desc = error?.description?.toString() ?: "Unknown error"
+
+                    // Ignore offline Google Fonts / favicon errors so offline mode stays clean
+                    if (!isMainFrame && isNonCriticalExternalUrl(failingUrl)) {
+                        Log.w(TAG, "Non-critical resource failed ($code): $failingUrl — $desc")
+                        return
+                    }
+
+                    val msg = "Load error ($code) [${if (isMainFrame) "MAIN" else "RES"}]: $desc\nURL: $failingUrl"
+                    Log.e(TAG, msg)
+                    showDiagnosticError(msg)
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    val failingUrl = request?.url?.toString() ?: "unknown"
+                    val isMainFrame = request?.isForMainFrame == true
+                    val status = errorResponse?.statusCode ?: 0
+                    if (!isMainFrame && isNonCriticalExternalUrl(failingUrl)) {
+                        return
+                    }
+                    if (isMainFrame || failingUrl.contains(ASSET_HOST)) {
+                        val msg = "HTTP $status [${if (isMainFrame) "MAIN" else "ASSET"}]: $failingUrl"
+                        Log.e(TAG, msg)
+                        showDiagnosticError(msg)
+                    }
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    val crashed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        detail?.didCrash() == true
+                    } else {
+                        false
+                    }
+                    val msg = "WebView renderer stopped (didCrash=$crashed)."
+                    Log.e(TAG, msg)
+                    showDiagnosticError(msg)
+                    return true
+                }
+            }
+
             webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest) {
                     runOnUiThread {
                         request.grant(request.resources)
                     }
+                }
+
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                    if (consoleMessage != null) {
+                        val level = consoleMessage.messageLevel()
+                        val formatted = "[${level.name}] ${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})"
+                        when (level) {
+                            ConsoleMessage.MessageLevel.ERROR -> {
+                                Log.e(TAG, formatted)
+                                if (!isNonCriticalExternalUrl(consoleMessage.message())) {
+                                    showDiagnosticError(formatted)
+                                }
+                            }
+                            ConsoleMessage.MessageLevel.WARNING -> Log.w(TAG, formatted)
+                            else -> Log.d(TAG, formatted)
+                        }
+                    }
+                    return true
                 }
 
                 override fun onShowFileChooser(
@@ -87,7 +235,7 @@ class MainActivity : Activity() {
                     return try {
                         val intent = params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE)
-                            type = "image/*"
+                            type = "*/*"
                         }
                         startActivityForResult(intent, REQ_FILE_CHOOSER)
                         true
@@ -99,8 +247,195 @@ class MainActivity : Activity() {
             }
         }
 
-        setContentView(webView)
-        webView.loadUrl("file:///android_asset/www/index.html")
+        errorOverlay = buildErrorOverlay()
+        rootLayout.addView(webView)
+        rootLayout.addView(errorOverlay)
+        setContentView(rootLayout)
+
+        loadAppEntryPoint()
+    }
+
+    private fun loadAppEntryPoint() {
+        errorLog.clear()
+        errorOverlay.visibility = View.GONE
+        if (assetExists("index.html") || assetExists("www/index.html")) {
+            webView.loadUrl(START_URL)
+        } else {
+            val topLevelAssets = try {
+                assets.list("")?.joinToString(", ") ?: "(none)"
+            } catch (e: Exception) {
+                "error: ${e.message}"
+            }
+            val msg = "Missing web bundle: index.html was not found in Android assets/.\nTop-level assets: $topLevelAssets"
+            Log.e(TAG, msg)
+            showDiagnosticError(msg)
+        }
+    }
+
+    private fun assetExists(path: String): Boolean {
+        return try {
+            assets.open(path).use { true }
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    private fun serveLocalAsset(rawPath: String): WebResourceResponse {
+        val trimmed = rawPath.trimStart('/').substringBefore('?').substringBefore('#')
+        val requested = if (trimmed.isEmpty()) "index.html" else trimmed
+        if (requested.contains("..")) {
+            return notFoundResponse("Blocked path: $requested")
+        }
+
+        val candidates = listOf(requested, "www/$requested")
+        for (candidate in candidates) {
+            try {
+                val stream = assets.open(candidate)
+                val mime = resolveMimeType(candidate)
+                val encoding = if (mime.startsWith("text/") || mime == "application/javascript" || mime == "application/json" || mime == "image/svg+xml") {
+                    "UTF-8"
+                } else {
+                    null
+                }
+                val headers = mapOf(
+                    "Access-Control-Allow-Origin" to "*",
+                    "Cache-Control" to "no-cache"
+                )
+                return WebResourceResponse(mime, encoding, 200, "OK", headers, stream)
+            } catch (_: IOException) {
+                // Try next candidate
+            }
+        }
+
+        Log.w(TAG, "Local asset not found: $requested")
+        return notFoundResponse("Asset not found: $requested")
+    }
+
+    private fun notFoundResponse(message: String): WebResourceResponse {
+        return WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            404,
+            "Not Found",
+            mapOf("Access-Control-Allow-Origin" to "*"),
+            ByteArrayInputStream(message.toByteArray(Charsets.UTF_8))
+        )
+    }
+
+    private fun resolveMimeType(path: String): String {
+        val ext = path.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "html", "htm" -> "text/html"
+            "js", "mjs" -> "application/javascript"
+            "css" -> "text/css"
+            "json" -> "application/json"
+            "svg" -> "image/svg+xml"
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "ico" -> "image/x-icon"
+            "woff2" -> "font/woff2"
+            "woff" -> "font/woff"
+            "ttf" -> "font/ttf"
+            "wasm" -> "application/wasm"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "txt" -> "text/plain"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        }
+    }
+
+    private fun isNonCriticalExternalUrl(url: String): Boolean {
+        return url.contains("fonts.googleapis.com") ||
+            url.contains("fonts.gstatic.com") ||
+            url.endsWith("favicon.ico")
+    }
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
+
+    private fun buildErrorOverlay(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#E8050508"))
+            setPadding(dp(20), dp(48), dp(20), dp(24))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val title = TextView(this).apply {
+            text = "SACHU AI — WebView Diagnostics"
+            setTextColor(Color.parseColor("#67E8F9"))
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(12))
+        }
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            setBackgroundColor(Color.parseColor("#11131A"))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+
+        errorTextView = TextView(this).apply {
+            setTextColor(Color.parseColor("#FCA5A5"))
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        scroll.addView(errorTextView)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(16), 0, 0)
+        }
+
+        val retryBtn = Button(this).apply {
+            text = "Retry"
+            setOnClickListener { loadAppEntryPoint() }
+        }
+
+        val dismissBtn = Button(this).apply {
+            text = "Dismiss"
+            setOnClickListener { errorOverlay.visibility = View.GONE }
+        }
+
+        btnRow.addView(retryBtn)
+        btnRow.addView(dismissBtn)
+
+        container.addView(title)
+        container.addView(scroll)
+        container.addView(btnRow)
+        return container
+    }
+
+    private fun showDiagnosticError(message: String) {
+        runOnUiThread {
+            if (!this::errorOverlay.isInitialized || !this::errorTextView.isInitialized) return@runOnUiThread
+            if (errorLog.length > 6000) {
+                errorLog.delete(0, errorLog.length - 4000)
+            }
+            if (errorLog.isNotEmpty()) {
+                errorLog.append("\n\n---\n\n")
+            }
+            errorLog.append(message)
+            errorTextView.text = errorLog.toString()
+            errorOverlay.visibility = View.VISIBLE
+        }
     }
 
     private fun requestCorePermissions() {

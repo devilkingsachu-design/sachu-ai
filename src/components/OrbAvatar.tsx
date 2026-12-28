@@ -9,7 +9,7 @@ export function OrbAvatar({ size = 28 }: { size?: number }) {
       aria-hidden="true"
     >
       <img
-        src="/logo.png"
+        src="./logo.png"
         alt=""
         width={size}
         height={size}
