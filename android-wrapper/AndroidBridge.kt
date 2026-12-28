@@ -2,6 +2,7 @@ package com.sachu.assistant
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.WallpaperManager
 import android.content.ClipboardManager
@@ -70,6 +71,10 @@ class AndroidBridge(
 ) : TextToSpeech.OnInitListener {
 
     companion object {
+        const val LOCKED_ERROR_MESSAGE = "LOCKED: Please unlock your device first."
+        const val POWER_OFF_ERROR_MESSAGE = "SYSTEM OFFLINE: Master Power is turned off."
+        const val KEY_MASTER_POWER_ON = "master_power_on"
+
         @Volatile
         var pendingDeleteFile: String? = null
 
@@ -79,6 +84,24 @@ class AndroidBridge(
         @Volatile
         var pendingDeleteSize: String? = null
 
+        fun isMasterPowerOn(context: Context): Boolean {
+            return try {
+                context.getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
+                    .getBoolean(KEY_MASTER_POWER_ON, true)
+            } catch (_: Exception) {
+                true
+            }
+        }
+
+        fun isDeviceLocked(context: Context): Boolean {
+            return try {
+                val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                keyguard?.isKeyguardLocked == true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
         fun checkNetworkAvailable(context: Context): Boolean {
             return try {
                 val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -86,13 +109,12 @@ class AndroidBridge(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     val network = cm.activeNetwork ?: return false
                     val caps = cm.getNetworkCapabilities(network) ?: return false
-                    val hasTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                    val hasTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                         caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                         caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                     val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    hasTransport && hasInternet && isValidated
+                    hasTransport && hasInternet
                 } else {
                     @Suppress("DEPRECATION")
                     cm.activeNetworkInfo?.isConnected == true
@@ -147,6 +169,12 @@ class AndroidBridge(
             category: String,
             folder: String = "Download"
         ): String {
+            if (!isMasterPowerOn(context)) {
+                return POWER_OFF_ERROR_MESSAGE
+            }
+            if (isDeviceLocked(context)) {
+                return LOCKED_ERROR_MESSAGE
+            }
             val allFilesOk = isAllFilesPermissionGranted(context)
             val accessibilityOk = SachuAccessibilityService.instance != null
             val missing = mutableListOf<String>()
@@ -356,6 +384,7 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun speak(text: String) {
+        if (!isMasterPowerOn(context)) return
         val cleaned = text.replace(Regex("[*_`#>\\[\\]]"), "").trim()
         if (cleaned.isEmpty()) return
         mainHandler.post {
@@ -440,8 +469,54 @@ class AndroidBridge(
 
     // --- 0b. Native Offline-Capable Android SpeechRecognizer ---
 
+    private fun pauseWakeWordForActiveMic() {
+        WakeWordService.isPausedForActiveMic = true
+        if (WakeWordService.isRunning) {
+            try {
+                context.startService(
+                    Intent(context, WakeWordService::class.java).apply {
+                        action = WakeWordService.ACTION_PAUSE
+                    }
+                )
+            } catch (_: Exception) {
+                // ignore
+            }
+        }
+    }
+
+    private fun resumeWakeWordAfterActiveMic() {
+        WakeWordService.isPausedForActiveMic = false
+        if (isMasterPowerOn(context) &&
+            prefs.getBoolean("wake_word_enabled", false) &&
+            hasPermission(Manifest.permission.RECORD_AUDIO)
+        ) {
+            if (WakeWordService.isRunning) {
+                try {
+                    context.startService(
+                        Intent(context, WakeWordService::class.java).apply {
+                            action = WakeWordService.ACTION_RESUME
+                        }
+                    )
+                } catch (_: Exception) {
+                    WakeWordService.startService(context)
+                }
+            } else {
+                WakeWordService.startService(context)
+            }
+        }
+    }
+
     @JavascriptInterface
     fun startNativeListening(): Boolean {
+        if (!isMasterPowerOn(context)) {
+            emitSpeechCallback("onNativeSpeechEnd", null)
+            return false
+        }
+        if (isDeviceLocked(context)) {
+            emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
+            emitSpeechCallback("onNativeSpeechEnd", null)
+            return false
+        }
         if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
             emitSpeechCallback("onNativeSpeechError", "Microphone permission denied. Grant RECORD_AUDIO permission to use voice.")
             emitSpeechCallback("onNativeSpeechEnd", null)
@@ -453,7 +528,8 @@ class AndroidBridge(
                 emitSpeechCallback("onNativeSpeechEnd", null)
                 return@post
             }
-            stopNativeListeningInternal()
+            pauseWakeWordForActiveMic()
+            stopNativeListeningInternal(resumeWakeWord = false)
             nativeListeningDeliveredFinal = false
             nativeListeningTriedOnlineFallback = false
             launchNativeRecognizer(preferOffline = true)
@@ -464,11 +540,11 @@ class AndroidBridge(
     @JavascriptInterface
     fun stopNativeListening() {
         mainHandler.post {
-            stopNativeListeningInternal()
+            stopNativeListeningInternal(resumeWakeWord = true)
         }
     }
 
-    private fun stopNativeListeningInternal() {
+    private fun stopNativeListeningInternal(resumeWakeWord: Boolean = true) {
         nativeListeningActive = false
         try {
             speechRecognizer?.stopListening()
@@ -478,6 +554,9 @@ class AndroidBridge(
             // Ignore cleanup race
         }
         speechRecognizer = null
+        if (resumeWakeWord) {
+            resumeWakeWordAfterActiveMic()
+        }
     }
 
     private fun launchNativeRecognizer(preferOffline: Boolean) {
@@ -528,13 +607,13 @@ class AndroidBridge(
 
                     if (canFallbackOnline) {
                         nativeListeningTriedOnlineFallback = true
-                        stopNativeListeningInternal()
+                        stopNativeListeningInternal(resumeWakeWord = false)
                         launchNativeRecognizer(preferOffline = false)
                         return
                     }
 
                     nativeListeningActive = false
-                    stopNativeListeningInternal()
+                    stopNativeListeningInternal(resumeWakeWord = true)
 
                     if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                         if (!nativeListeningDeliveredFinal) {
@@ -569,12 +648,13 @@ class AndroidBridge(
             recognizer.startListening(intent)
         } catch (e: Exception) {
             nativeListeningActive = false
-            stopNativeListeningInternal()
+            stopNativeListeningInternal(resumeWakeWord = false)
             Log.e("SachuSpeech", "startListening failed: ${e.message}")
             if (preferOffline && !nativeListeningTriedOnlineFallback && checkNetworkAvailable(context)) {
                 nativeListeningTriedOnlineFallback = true
                 launchNativeRecognizer(preferOffline = false)
             } else {
+                resumeWakeWordAfterActiveMic()
                 emitSpeechCallback("onNativeSpeechError", "Unable to start offline speech recognizer.")
                 emitSpeechCallback("onNativeSpeechEnd", null)
             }
@@ -819,7 +899,72 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    fun isMasterPowerOn(): Boolean {
+        return isMasterPowerOn(context)
+    }
+
+    @JavascriptInterface
+    fun getLastCapturedScreen(): String {
+        if (!isMasterPowerOn(context)) return ""
+        return try {
+            val file = File(context.cacheDir, SachuAccessibilityService.SCAN_CACHE_FILENAME)
+            if (!file.exists() || !file.isFile || file.length() <= 0L) return ""
+            val bytes = file.readBytes()
+            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            "data:image/jpeg;base64,$b64"
+        } catch (e: Exception) {
+            Log.e("SachuBridge", "getLastCapturedScreen failed: ${e.message}")
+            ""
+        }
+    }
+
+    @JavascriptInterface
+    fun setMasterPower(enabled: Boolean): Boolean {
+        prefs.edit().putBoolean(KEY_MASTER_POWER_ON, enabled).commit()
+        if (!enabled) {
+            // Total 100% hard kill-switch: halt Accessibility plans, mic, TTS, wake-word service, alarms, and overlay orb
+            try {
+                SachuAccessibilityService.instance?.cancelActivePlan()
+            } catch (_: Exception) {
+                // ignore
+            }
+            mainHandler.post {
+                stopNativeListeningInternal(resumeWakeWord = false)
+            }
+            stopSpeaking()
+            WakeWordService.hardShutdown(context)
+            try {
+                context.stopService(Intent(context, FloatingOrbService::class.java))
+            } catch (_: Exception) {
+                // ignore
+            }
+            return false
+        }
+
+        // Power restored — resume background services only if user previously opted in
+        if (prefs.getBoolean("wake_word_enabled", false) && hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            WakeWordService.isPausedForActiveMic = false
+            WakeWordService.startService(context)
+        }
+        val canDraw = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+        if (prefs.getBoolean("floating_orb_enabled", false) && canDraw) {
+            try {
+                val orbIntent = Intent(context, FloatingOrbService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(orbIntent)
+                } else {
+                    context.startService(orbIntent)
+                }
+            } catch (_: Exception) {
+                // ignore
+            }
+        }
+        return true
+    }
+
+    @JavascriptInterface
     fun toggleFloatingOrb(enable: Boolean) {
+        if (enable && !isMasterPowerOn(context)) return
         prefs.edit().putBoolean("floating_orb_enabled", enable).apply()
         if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
             Toast.makeText(
@@ -849,8 +994,20 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    fun isDeviceLocked(): Boolean {
+        return isDeviceLocked(context)
+    }
+
+    @JavascriptInterface
     fun setWakeWordEnabled(enable: Boolean) {
         prefs.edit().putBoolean("wake_word_enabled", enable).apply()
+        if (enable) {
+            if (!isMasterPowerOn(context)) return
+            WakeWordService.isPausedForActiveMic = false
+            WakeWordService.startService(context)
+        } else {
+            WakeWordService.stopService(context)
+        }
     }
 
     @JavascriptInterface
@@ -964,11 +1121,13 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun performSystemAction(action: String): Boolean {
+        if (!isMasterPowerOn(context)) return false
         return SachuAccessibilityService.instance?.performGlobalNavigation(action) ?: false
     }
 
     @JavascriptInterface
     fun runPilotAction(json: String): String {
+        if (!isMasterPowerOn(context)) return POWER_OFF_ERROR_MESSAGE
         val service = SachuAccessibilityService.instance
             ?: return JSONObject().apply {
                 put("ok", false)
@@ -983,6 +1142,13 @@ class AndroidBridge(
      */
     @JavascriptInterface
     fun executeActionPlan(stepsJson: String): String {
+        if (!isMasterPowerOn(context)) {
+            return POWER_OFF_ERROR_MESSAGE
+        }
+        if (isDeviceLocked(context)) {
+            emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
+            return LOCKED_ERROR_MESSAGE
+        }
         return try {
             val trimmed = stepsJson.trim()
             val steps = if (trimmed.startsWith("[")) {
@@ -1041,6 +1207,13 @@ class AndroidBridge(
      */
     @JavascriptInterface
     fun prepareDeleteRecentFile(category: String): String {
+        if (!isMasterPowerOn(context)) {
+            return POWER_OFF_ERROR_MESSAGE
+        }
+        if (isDeviceLocked(context)) {
+            emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
+            return LOCKED_ERROR_MESSAGE
+        }
         return prepareDeleteRecentFileStatic(context, category, "Download")
     }
 
@@ -1049,6 +1222,13 @@ class AndroidBridge(
      */
     @JavascriptInterface
     fun confirmDeletePendingFile(): String {
+        if (!isMasterPowerOn(context)) {
+            return POWER_OFF_ERROR_MESSAGE
+        }
+        if (isDeviceLocked(context)) {
+            emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
+            return LOCKED_ERROR_MESSAGE
+        }
         if (!isAllFilesPermissionGranted(context)) {
             return JSONObject().apply {
                 put("ok", false)
@@ -1145,6 +1325,7 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun replyToNotification(key: String, text: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
         val service = SachuNotificationListenerService.instance
             ?: return statusJson(false, "Notification Listener is not enabled.")
         val ok = service.replyToNotification(key, text)
@@ -1186,6 +1367,7 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun sendSms(number: String, body: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
         if (!hasPermission(Manifest.permission.SEND_SMS)) {
             return statusJson(false, "SEND_SMS permission is required.")
         }
@@ -1249,6 +1431,7 @@ class AndroidBridge(
     @SuppressLint("MissingPermission")
     @JavascriptInterface
     fun callContact(numberOrName: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
         if (!hasPermission(Manifest.permission.CALL_PHONE)) {
             return statusJson(false, "CALL_PHONE permission is required.")
         }
@@ -1271,6 +1454,7 @@ class AndroidBridge(
     @SuppressLint("MissingPermission")
     @JavascriptInterface
     fun controlCall(action: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
         val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
             ?: return statusJson(false, "Telecom service unavailable.")
         if (!hasPermission(Manifest.permission.ANSWER_PHONE_CALLS)) {
@@ -1409,6 +1593,7 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun deleteFiles(pathsJson: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
         val rootCanonical = try {
             Environment.getExternalStorageDirectory().canonicalPath
         } catch (e: Exception) {
@@ -1503,6 +1688,11 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun launchApp(packageName: String): Boolean {
+        if (!isMasterPowerOn(context)) return false
+        if (isDeviceLocked(context)) {
+            emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
+            return false
+        }
         return try {
             val intent = context.packageManager.getLaunchIntentForPackage(packageName.trim()) ?: return false
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1515,6 +1705,7 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun uninstallApp(packageName: String): Boolean {
+        if (!isMasterPowerOn(context)) return false
         val pkg = packageName.trim()
         if (pkg.isEmpty() || pkg == context.packageName) return false
         return try {
@@ -1532,6 +1723,7 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun setSystemSetting(type: String, value: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
         return try {
             when (type.lowercase()) {
                 "brightness" -> {
@@ -1676,6 +1868,7 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun navigateTo(place: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
         val dest = place.trim()
         if (dest.isEmpty()) return statusJson(false, "Destination is required.")
         return try {

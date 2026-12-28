@@ -55,9 +55,15 @@ class SachuNotificationListenerService : NotificationListenerService() {
         )
     }
 
+    private fun isMasterPowerOn(): Boolean {
+        return getSharedPreferences("sachu_prefs", MODE_PRIVATE)
+            .getBoolean("master_power_on", true)
+    }
+
     override fun onListenerConnected() {
         super.onListenerConnected()
         instance = this
+        if (!isMasterPowerOn()) return
         // Seed list from currently active notifications
         try {
             activeNotifications?.forEach { captureNotification(it) }
@@ -74,6 +80,7 @@ class SachuNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (!isMasterPowerOn()) return
         sbn ?: return
         captureNotification(sbn)
     }
@@ -139,6 +146,7 @@ class SachuNotificationListenerService : NotificationListenerService() {
     }
 
     fun getNotificationsJson(filterApp: String? = null): String {
+        if (!isMasterPowerOn()) return "[]"
         val array = JSONArray()
         val normalized = filterApp?.trim()?.lowercase().orEmpty()
         for (item in recentItems) {
@@ -165,6 +173,7 @@ class SachuNotificationListenerService : NotificationListenerService() {
     }
 
     fun getLatestMessagesJson(limit: Int = 6): String {
+        if (!isMasterPowerOn()) return "[]"
         val messagingPackages = setOf(
             "com.whatsapp",
             "com.whatsapp.w4b",
@@ -196,6 +205,7 @@ class SachuNotificationListenerService : NotificationListenerService() {
     }
 
     fun replyToNotification(key: String, replyText: String): Boolean {
+        if (!isMasterPowerOn()) return false
         val action = replyActions[key] ?: return false
         val trimmed = replyText.trim()
         if (trimmed.isEmpty()) return false

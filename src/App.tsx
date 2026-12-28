@@ -9,6 +9,7 @@ import {
   Camera,
   FileText,
   Image as ImageIcon,
+  Lock,
   Maximize2,
   Minimize2,
   Mic,
@@ -61,6 +62,7 @@ import { EvoHomeSettings } from './components/EvoHomeSettings';
 import { FloatingOrbPreview } from './components/FloatingOrbPreview';
 import { TelemetryBar } from './components/TelemetryBar';
 import { LockscreenTelemetryHud } from './components/LockscreenTelemetryHud';
+import { VisionScannerModal } from './components/VisionScannerModal';
 
 function formatTimestamp(date = new Date()): string {
   return date.toLocaleTimeString([], {
@@ -131,6 +133,22 @@ export default function App() {
   const [previewInfoNote, setPreviewInfoNote] = useState<string | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [sending, setSending] = useState(false);
+  const [deviceLocked, setDeviceLocked] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [scannerImageDataUrl, setScannerImageDataUrl] = useState('');
+  const [masterPowerOn, setMasterPowerOn] = useState<boolean>(() => {
+    try {
+      if (typeof window !== 'undefined' && typeof window.AndroidBridge?.isMasterPowerOn === 'function') {
+        return window.AndroidBridge.isMasterPowerOn() !== false;
+      }
+      if (typeof localStorage !== 'undefined') {
+        return localStorage.getItem('sachu_master_power_on') !== 'false';
+      }
+    } catch {
+      // ignore
+    }
+    return true;
+  });
   const [lockscreenActive, setLockscreenActive] = useState(true);
   const [lockscreenTelemetry, setLockscreenTelemetry] = useState<LockscreenTelemetry>(() => ({
     steps: 0,
@@ -142,11 +160,39 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const liveCallTimerRef = useRef<number | null>(null);
   const pendingVoiceDeleteRef = useRef(false);
+  const deviceLockedRef = useRef(deviceLocked);
+  const masterPowerRef = useRef(masterPowerOn);
   const settingsRef = useRef(settings);
   const messagesRef = useRef(messages);
   const mutedRef = useRef(muted);
   const liveCallRef = useRef(liveCallActive);
   const statusRef = useRef(status);
+
+  useEffect(() => {
+    deviceLockedRef.current = deviceLocked;
+  }, [deviceLocked]);
+
+  useEffect(() => {
+    masterPowerRef.current = masterPowerOn;
+    sceneControllerRef.current?.setMasterPower(masterPowerOn);
+    if (!masterPowerOn) {
+      if (liveCallTimerRef.current) {
+        window.clearTimeout(liveCallTimerRef.current);
+        liveCallTimerRef.current = null;
+      }
+      setLiveCallActive(false);
+      liveCallRef.current = false;
+      voiceEngineRef.current?.stopListening();
+      voiceEngineRef.current?.stopSpeaking();
+      wakeWordRef.current?.stop();
+      void wakeLockRef.current?.disable();
+      setInterimTranscript('');
+      setAttachMenuOpen(false);
+      setScannerOpen(false);
+      setStatus('SYSTEM OFFLINE');
+      statusRef.current = 'SYSTEM OFFLINE';
+    }
+  }, [masterPowerOn]);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -218,6 +264,7 @@ export default function App() {
         )
       : null;
     sceneControllerRef.current = controller;
+    controller?.setMasterPower(masterPowerRef.current);
 
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -367,6 +414,116 @@ export default function App() {
     };
   }, [isWallpaperMode, showNotice]);
 
+  // Listen for native WakeWordService launch & lock-screen unlock/block events
+  useEffect(() => {
+    if (isWallpaperMode) return;
+
+    const isInitiallyLocked = (() => {
+      try {
+        return window.AndroidBridge?.isDeviceLocked?.() === true;
+      } catch {
+        return false;
+      }
+    })();
+    if (isInitiallyLocked) {
+      deviceLockedRef.current = true;
+      setDeviceLocked(true);
+    }
+
+    window.onWakeTriggered = (isLocked) => {
+      const locked = Boolean(isLocked) || window.AndroidBridge?.isDeviceLocked?.() === true;
+      if (locked) {
+        deviceLockedRef.current = true;
+        setDeviceLocked(true);
+        if (liveCallTimerRef.current) {
+          window.clearTimeout(liveCallTimerRef.current);
+          liveCallTimerRef.current = null;
+        }
+        setLiveCallActive(false);
+        liveCallRef.current = false;
+        voiceEngineRef.current?.stopListening();
+        setInterimTranscript('');
+        setStatus((prev) => (prev === 'API KEY REQUIRED' ? prev : 'READY'));
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `wake-lock-${Date.now()}`,
+            role: 'assistant',
+            text: 'Sachu AI is online. Please unlock your phone to continue.',
+            timestamp: formatTimestamp(),
+          },
+        ]);
+        showNotice('Device locked — unlock your phone to continue.');
+        return;
+      }
+
+      deviceLockedRef.current = false;
+      setDeviceLocked(false);
+      showNotice(`Yes, ${settingsRef.current.honorific}? Listening…`);
+      window.setTimeout(() => {
+        if (!deviceLockedRef.current) {
+          void handleToggleMicRef.current();
+        }
+      }, 150);
+    };
+
+    window.onDeviceUnlocked = () => {
+      deviceLockedRef.current = false;
+      setDeviceLocked(false);
+      showNotice('Device unlocked — Sachu AI ready.');
+    };
+
+    window.onDeviceLockBlocked = (message) => {
+      deviceLockedRef.current = true;
+      setDeviceLocked(true);
+      const notice = (message || 'LOCKED: Please unlock your device first.').trim();
+      showNotice(notice);
+    };
+
+    window.onMasterPowerChanged = (enabled) => {
+      const next = Boolean(enabled);
+      masterPowerRef.current = next;
+      setMasterPowerOn(next);
+      try {
+        localStorage.setItem('sachu_master_power_on', next ? 'true' : 'false');
+      } catch {
+        // ignore
+      }
+      if (!next) {
+        setStatus('SYSTEM OFFLINE');
+      } else {
+        setStatus(
+          settingsRef.current.geminiKey || settingsRef.current.openRouterKey
+            ? 'READY'
+            : 'API KEY REQUIRED'
+        );
+      }
+    };
+
+    window.onOpenScreenScanner = () => {
+      if (!masterPowerRef.current) return;
+      if (window.AndroidBridge?.isDeviceLocked?.() === true) {
+        deviceLockedRef.current = true;
+        setDeviceLocked(true);
+        showNotice('LOCKED: Please unlock your device first.');
+        return;
+      }
+      const img = window.AndroidBridge?.getLastCapturedScreen?.() ?? '';
+      setScannerImageDataUrl(img);
+      setShowSettings(false);
+      setAttachMenuOpen(false);
+      setScannerOpen(true);
+    };
+
+    return () => {
+      delete window.onWakeTriggered;
+      delete window.onDeviceUnlocked;
+      delete window.onDeviceLockBlocked;
+      delete window.onMasterPowerChanged;
+      delete window.onOpenScreenScanner;
+    };
+  }, [isWallpaperMode, showNotice]);
+
   // Accelerate 360-degree hologram rotation smoothly during THINKING & SPEAKING
   useEffect(() => {
     sceneControllerRef.current?.setStatus(status);
@@ -380,14 +537,18 @@ export default function App() {
     }
   }, [messages, interimTranscript, expanded]);
 
-  // Sync status whenever key presence changes while idle
+  // Sync status whenever key presence changes while idle (never override SYSTEM OFFLINE)
   useEffect(() => {
+    if (!masterPowerOn) {
+      setStatus('SYSTEM OFFLINE');
+      return;
+    }
     if (!hasAnyKey) {
       setStatus('API KEY REQUIRED');
-    } else if (status === 'API KEY REQUIRED') {
+    } else if (status === 'API KEY REQUIRED' || status === 'SYSTEM OFFLINE') {
       setStatus('READY');
     }
-  }, [hasAnyKey, status]);
+  }, [hasAnyKey, masterPowerOn, status]);
 
   const handleUpdateSettings = useCallback((patch: Partial<StoredSettings>) => {
     saveStoredSettings(patch);
@@ -521,7 +682,24 @@ export default function App() {
       overrideAttachment?: ChatAttachment | null,
       isVoiceInput = false
     ) => {
+      if (!masterPowerRef.current) return;
       const currentSettings = settingsRef.current;
+      if (deviceLockedRef.current || window.AndroidBridge?.isDeviceLocked?.() === true) {
+        const lockMsg = 'LOCKED: Please unlock your device first.';
+        deviceLockedRef.current = true;
+        setDeviceLocked(true);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `lock-${Date.now()}`,
+            role: 'assistant',
+            text: lockMsg,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+        showNotice(lockMsg);
+        return;
+      }
       if (!currentSettings.geminiKey && !currentSettings.openRouterKey) {
         setStatus('API KEY REQUIRED');
         return;
@@ -735,7 +913,15 @@ export default function App() {
   );
 
   const handleConfirmPending = useCallback(() => {
+    if (!masterPowerRef.current) return;
     if (!pendingConfirmation) return;
+    if (deviceLockedRef.current || window.AndroidBridge?.isDeviceLocked?.() === true) {
+      const lockMsg = 'LOCKED: Please unlock your device first.';
+      deviceLockedRef.current = true;
+      setDeviceLocked(true);
+      showNotice(lockMsg);
+      return;
+    }
     const current = pendingConfirmation;
     setPendingConfirmation(null);
     if (current.kind === 'delete_pending_file') {
@@ -758,7 +944,7 @@ export default function App() {
         onEnd: () => setStatus('READY'),
       });
     }
-  }, [pendingConfirmation]);
+  }, [pendingConfirmation, showNotice]);
 
   const handleToggleConfirmedFile = useCallback((path: string) => {
     setPendingConfirmation((prev) => {
@@ -771,6 +957,14 @@ export default function App() {
   }, []);
 
   const handleRunDailyBriefing = useCallback(async () => {
+    if (!masterPowerRef.current) return;
+    if (deviceLockedRef.current || window.AndroidBridge?.isDeviceLocked?.() === true) {
+      const lockMsg = 'LOCKED: Please unlock your device first.';
+      deviceLockedRef.current = true;
+      setDeviceLocked(true);
+      showNotice(lockMsg);
+      return;
+    }
     setStatus('THINKING');
     const summary = await buildDailyBriefing();
     setMessages((prev) => [
@@ -791,7 +985,7 @@ export default function App() {
     } else {
       setStatus('READY');
     }
-  }, []);
+  }, [showNotice]);
 
   // Background wake-word listener ("Hey Sachu") — pauses automatically while busy
   const handleSendRef = useRef(handleSend);
@@ -802,7 +996,16 @@ export default function App() {
   useEffect(() => {
     const ww = wakeWordRef.current;
     if (!ww) return;
-    if (isWallpaperMode || !settings.wakeWordEnabled || !hasAnyKey) {
+    // Inside the Android APK, native WakeWordService handles background "Hey Sachu" detection
+    const hasNativeWakeWord = typeof window.AndroidBridge?.setWakeWordEnabled === 'function';
+    if (
+      isWallpaperMode ||
+      !masterPowerOn ||
+      deviceLocked ||
+      hasNativeWakeWord ||
+      !settings.wakeWordEnabled ||
+      !hasAnyKey
+    ) {
       ww.stop();
       return;
     }
@@ -833,21 +1036,32 @@ export default function App() {
       showNotice('Wake word listening is not supported in this browser.');
     }
     return () => ww.stop();
-  }, [isWallpaperMode, settings.wakeWordEnabled, hasAnyKey, showNotice]);
+  }, [isWallpaperMode, masterPowerOn, deviceLocked, settings.wakeWordEnabled, hasAnyKey, showNotice]);
 
   useEffect(() => {
     const busy =
+      !masterPowerOn ||
+      deviceLocked ||
       liveCallActive ||
       status === 'LISTENING' ||
       status === 'THINKING' ||
       status === 'SPEAKING' ||
       showSettings;
     wakeWordRef.current?.setPaused(busy);
-  }, [liveCallActive, status, showSettings]);
+  }, [masterPowerOn, deviceLocked, liveCallActive, status, showSettings]);
 
   const handleToggleLiveCall = useCallback(async () => {
+    if (!masterPowerRef.current) return;
     const engine = voiceEngineRef.current;
     if (!engine) return;
+
+    if (deviceLockedRef.current || window.AndroidBridge?.isDeviceLocked?.() === true) {
+      const lockMsg = 'LOCKED: Please unlock your device first.';
+      deviceLockedRef.current = true;
+      setDeviceLocked(true);
+      showNotice(lockMsg);
+      return;
+    }
 
     if (!settingsRef.current.geminiKey && !settingsRef.current.openRouterKey) {
       setStatus('API KEY REQUIRED');
@@ -884,8 +1098,17 @@ export default function App() {
   }, [showNotice, startLiveCallListening]);
 
   const handleToggleMic = useCallback(async () => {
+    if (!masterPowerRef.current) return;
     const engine = voiceEngineRef.current;
     if (!engine) return;
+
+    if (deviceLockedRef.current || window.AndroidBridge?.isDeviceLocked?.() === true) {
+      const lockMsg = 'LOCKED: Please unlock your device first.';
+      deviceLockedRef.current = true;
+      setDeviceLocked(true);
+      showNotice(lockMsg);
+      return;
+    }
 
     if (!settingsRef.current.geminiKey && !settingsRef.current.openRouterKey) {
       setStatus('API KEY REQUIRED');
@@ -939,7 +1162,26 @@ export default function App() {
     }
   }, [attachedFile, handleSend, showNotice, status]);
 
-  const handlePowerReset = useCallback(() => {
+  const handleToggleMicRef = useRef(handleToggleMic);
+  useEffect(() => {
+    handleToggleMicRef.current = handleToggleMic;
+  }, [handleToggleMic]);
+
+  const handleToggleMasterPower = useCallback(() => {
+    const nextPower = !masterPowerRef.current;
+    masterPowerRef.current = nextPower;
+    setMasterPowerOn(nextPower);
+    try {
+      localStorage.setItem('sachu_master_power_on', nextPower ? 'true' : 'false');
+    } catch {
+      // ignore
+    }
+    try {
+      window.AndroidBridge?.setMasterPower?.(nextPower);
+    } catch {
+      // ignore
+    }
+
     if (liveCallTimerRef.current) {
       window.clearTimeout(liveCallTimerRef.current);
       liveCallTimerRef.current = null;
@@ -949,19 +1191,28 @@ export default function App() {
     const engine = voiceEngineRef.current;
     engine?.stopListening();
     engine?.stopSpeaking();
+    wakeWordRef.current?.stop();
     void wakeLockRef.current?.disable();
-
-    const nextMuted = !mutedRef.current;
-    setMuted(nextMuted);
-    engine?.setMuted(nextMuted);
-
-    setMessages([createGreetingMessage(settingsRef.current.honorific)]);
-    setAttachedFile(null);
     setAttachMenuOpen(false);
-    setInputText('');
     setInterimTranscript('');
-    setStatus(hasAnyKey ? 'READY' : 'API KEY REQUIRED');
-    showNotice(nextMuted ? 'Session reset & audio muted.' : 'Session reset & audio active.');
+
+    if (!nextPower) {
+      sceneControllerRef.current?.setMasterPower(false);
+      setMuted(true);
+      engine?.setMuted(true);
+      setStatus('SYSTEM OFFLINE');
+      statusRef.current = 'SYSTEM OFFLINE';
+      setPendingConfirmation(null);
+      setToast(null);
+    } else {
+      sceneControllerRef.current?.setMasterPower(true);
+      setMuted(false);
+      engine?.setMuted(false);
+      const nextStatus: AssistantStatus = hasAnyKey ? 'READY' : 'API KEY REQUIRED';
+      setStatus(nextStatus);
+      statusRef.current = nextStatus;
+      showNotice(`${BRANDING.ASSISTANT_SHORT_NAME} Master Power ON.`);
+    }
   }, [hasAnyKey, showNotice]);
 
   const handleFilePick = (
@@ -1053,17 +1304,27 @@ export default function App() {
                 className="absolute inline-flex h-9 w-9 animate-ping rounded-full bg-cyan-300/45"
               />
             )}
-            <OrbAvatar size={28} />
+            <OrbAvatar size={28} offline={!masterPowerOn} />
           </div>
           <div className="min-w-0">
-            <h1 className="truncate text-sm font-medium tracking-[0.28em] text-white sm:text-base">
+            <h1
+              className={`truncate text-sm font-medium tracking-[0.28em] sm:text-base ${
+                masterPowerOn ? 'text-white' : 'text-slate-600'
+              }`}
+            >
               {BRANDING.APP_NAME_SPACED}
             </h1>
             <p
-              className="mt-0.5 text-[10px] font-medium tracking-[0.2em] text-slate-400"
+              className={`mt-0.5 text-[10px] font-medium tracking-[0.2em] ${
+                masterPowerOn ? 'text-slate-400' : 'text-rose-400/75'
+              }`}
               style={{ fontFamily: "'JetBrains Mono', monospace" }}
             >
-              {liveCallActive ? `LIVE CALL · ${status}` : status}
+              {!masterPowerOn
+                ? 'SYSTEM OFFLINE'
+                : liveCallActive
+                  ? `LIVE CALL · ${status}`
+                  : status}
             </p>
           </div>
         </div>
@@ -1071,14 +1332,15 @@ export default function App() {
         <div className="pointer-events-auto flex items-center gap-2 shrink-0">
           <button
             type="button"
+            disabled={!masterPowerOn}
             onClick={() => void handleToggleLiveCall()}
             aria-pressed={liveCallActive}
             aria-label={liveCallActive ? 'End live voice call' : 'Start live voice call'}
             title={liveCallActive ? 'End live voice call' : 'Continuous live voice call'}
-            className={`flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border transition-colors ${
+            className={`flex h-10 w-10 items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
               liveCallActive
-                ? 'border-cyan-300/80 bg-cyan-400/20 text-cyan-200 shadow-[0_0_18px_rgba(34,211,238,0.35)]'
-                : 'border-white/10 bg-[#0B0F16]/75 text-slate-300 hover:border-cyan-300/40 hover:text-cyan-200'
+                ? 'cursor-pointer border-cyan-300/80 bg-cyan-400/20 text-cyan-200 shadow-[0_0_18px_rgba(34,211,238,0.35)]'
+                : 'cursor-pointer border-white/10 bg-[#0B0F16]/75 text-slate-300 hover:border-cyan-300/40 hover:text-cyan-200'
             }`}
           >
             {liveCallActive ? <PhoneOff className="h-4 w-4" /> : <PhoneCall className="h-4 w-4" />}
@@ -1086,14 +1348,15 @@ export default function App() {
 
           <button
             type="button"
+            disabled={!masterPowerOn}
             onClick={() => setExpanded((v) => !v)}
             aria-pressed={expanded}
             aria-label={expanded ? 'Hide system telemetry bar' : 'Show system telemetry bar'}
             title={expanded ? 'Hide telemetry bar' : 'System telemetry bar'}
-            className={`flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border transition-colors ${
+            className={`flex h-10 w-10 items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
               expanded
-                ? 'border-cyan-300/60 bg-cyan-400/15 text-cyan-200'
-                : 'border-white/10 bg-[#0B0F16]/75 text-slate-300 hover:border-white/25 hover:text-white'
+                ? 'cursor-pointer border-cyan-300/60 bg-cyan-400/15 text-cyan-200'
+                : 'cursor-pointer border-white/10 bg-[#0B0F16]/75 text-slate-300 hover:border-white/25 hover:text-white'
             }`}
           >
             {expanded ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
@@ -1101,22 +1364,24 @@ export default function App() {
 
           <button
             type="button"
+            disabled={!masterPowerOn}
             onClick={() => setShowSettings(true)}
             aria-label={`Open ${BRANDING.EVO_HOME_TITLE}`}
-            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-[#0B0F16]/75 text-slate-300 transition-colors hover:border-white/25 hover:text-white"
+            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-[#0B0F16]/75 text-slate-300 transition-colors hover:border-white/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-30"
           >
             <Settings className="h-4 w-4" />
           </button>
 
           <button
             type="button"
-            onClick={handlePowerReset}
-            aria-label="Reset session and toggle mute"
-            title={muted ? 'Unmute & reset session' : 'Mute & reset session'}
+            onClick={handleToggleMasterPower}
+            aria-pressed={masterPowerOn}
+            aria-label={masterPowerOn ? 'Master Power Off' : 'Master Power On'}
+            title={masterPowerOn ? 'Turn off Sachu AI completely' : 'Power On Sachu AI'}
             className={`flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border transition-colors ${
-              muted
-                ? 'border-rose-400/60 bg-rose-500/20 text-rose-300'
-                : 'border-rose-500/30 bg-[#0B0F16]/75 text-rose-400 hover:border-rose-400/60 hover:bg-rose-500/15 hover:text-rose-300'
+              masterPowerOn
+                ? 'border-rose-500/35 bg-[#0B0F16]/75 text-rose-400 hover:border-rose-400/65 hover:bg-rose-500/15 hover:text-rose-300'
+                : 'border-emerald-400/70 bg-emerald-500/20 text-emerald-300 shadow-[0_0_18px_rgba(52,211,153,0.4)] hover:bg-emerald-500/30'
             }`}
           >
             <Power className="h-4 w-4" />
@@ -1127,12 +1392,26 @@ export default function App() {
       {/* Expandable System Telemetry Bar (toggled via top-right expand icon) */}
       {expanded && !showSettings && <TelemetryBar />}
 
+      {/* Strict Lock-Screen Security Guard Banner */}
+      {deviceLocked && !showSettings && (
+        <div
+          role="alert"
+          className={`fixed left-1/2 z-40 flex max-w-[92vw] -translate-x-1/2 items-center gap-2 rounded-full border border-amber-300/45 bg-[#141009]/95 px-4 py-2 text-[11px] font-medium tracking-[0.12em] text-amber-100 shadow-[0_8px_30px_rgba(0,0,0,0.9)] ${
+            expanded ? 'top-48 sm:top-44' : 'top-20'
+          }`}
+          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+        >
+          <Lock className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+          <span className="truncate">DEVICE LOCKED — Unlock your phone to continue</span>
+        </div>
+      )}
+
       {/* Toast Notification */}
       {toast && (
         <div
           role="status"
           className={`pointer-events-none fixed left-1/2 z-40 max-w-[90vw] -translate-x-1/2 rounded-full border border-cyan-200/25 bg-[#0C121B]/95 px-4 py-2 text-center text-xs text-cyan-100 shadow-[0_8px_30px_rgba(0,0,0,0.85)] ${
-            expanded ? 'top-48 sm:top-44' : 'top-20'
+            deviceLocked ? (expanded ? 'top-60 sm:top-56' : 'top-32') : expanded ? 'top-48 sm:top-44' : 'top-20'
           }`}
         >
           {toast}
@@ -1182,7 +1461,7 @@ export default function App() {
                   >
                     <div className="mb-1.5 flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5">
-                        {isAssistant && <OrbAvatar size={24} />}
+                        {isAssistant && <OrbAvatar size={24} offline={!masterPowerOn} />}
                         <span
                           className={`text-[11px] font-semibold tracking-[0.16em] ${
                             isAssistant ? 'text-cyan-100/95' : 'text-slate-300'
@@ -1446,15 +1725,16 @@ export default function App() {
 
                 <button
                   type="button"
+                  disabled={!masterPowerOn}
                   onClick={() => setAttachMenuOpen((v) => !v)}
                   aria-haspopup="menu"
                   aria-expanded={attachMenuOpen}
                   aria-label="Open attachment menu"
                   title="Attach photo, image, or PDF document"
-                  className={`flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full border transition-all ${
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full border transition-all disabled:cursor-not-allowed disabled:opacity-30 ${
                     attachMenuOpen
-                      ? 'rotate-45 border-cyan-300/60 bg-cyan-400/20 text-cyan-100'
-                      : 'border-white/15 bg-white/[0.06] text-slate-200 hover:border-cyan-300/40 hover:bg-white/12 hover:text-white'
+                      ? 'cursor-pointer rotate-45 border-cyan-300/60 bg-cyan-400/20 text-cyan-100'
+                      : 'cursor-pointer border-white/15 bg-white/[0.06] text-slate-200 hover:border-cyan-300/40 hover:bg-white/12 hover:text-white'
                   }`}
                 >
                   <Plus className="h-4.5 w-4.5" />
@@ -1465,20 +1745,25 @@ export default function App() {
                 type="text"
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
-                placeholder={BRANDING.INPUT_PLACEHOLDER}
-                disabled={sending}
-                className="h-10 min-w-0 flex-1 bg-transparent px-1 text-sm text-white placeholder:text-slate-500 focus:outline-none disabled:opacity-60"
+                placeholder={
+                  masterPowerOn
+                    ? BRANDING.INPUT_PLACEHOLDER
+                    : 'SYSTEM OFFLINE — Tap Power On to resume'
+                }
+                disabled={!masterPowerOn || sending}
+                className="h-10 min-w-0 flex-1 bg-transparent px-1 text-sm text-white placeholder:text-slate-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
               />
 
               <button
                 type="button"
+                disabled={!masterPowerOn}
                 onClick={() => void handleToggleMic()}
                 aria-pressed={status === 'LISTENING'}
                 aria-label={status === 'LISTENING' ? 'Stop listening' : 'Start voice input'}
-                className={`flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
                   status === 'LISTENING'
-                    ? 'bg-cyan-400/25 text-cyan-200 ring-1 ring-cyan-300/60'
-                    : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                    ? 'cursor-pointer bg-cyan-400/25 text-cyan-200 ring-1 ring-cyan-300/60'
+                    : 'cursor-pointer text-slate-300 hover:bg-white/10 hover:text-white'
                 }`}
               >
                 {status === 'LISTENING' ? (
@@ -1490,7 +1775,7 @@ export default function App() {
 
               <button
                 type="submit"
-                disabled={sending || (!inputText.trim() && !attachedFile)}
+                disabled={!masterPowerOn || sending || (!inputText.trim() && !attachedFile)}
                 aria-label="Send message"
                 className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-black transition-colors hover:bg-cyan-100 disabled:cursor-not-allowed disabled:bg-white/15 disabled:text-slate-500"
               >
@@ -1504,7 +1789,7 @@ export default function App() {
       )}
 
       {/* Interactive draggable glowing mini orb preview (browser mode) */}
-      {!isWallpaperMode && settings.floatingOrbEnabled && !window.AndroidBridge && (
+      {!isWallpaperMode && masterPowerOn && settings.floatingOrbEnabled && !window.AndroidBridge && (
         <FloatingOrbPreview
           onTap={() => {
             setShowSettings(false);
@@ -1514,7 +1799,7 @@ export default function App() {
       )}
 
       {/* Full-screen SACHU EVO HOME Settings Screen */}
-      {!isWallpaperMode && showSettings && (
+      {!isWallpaperMode && masterPowerOn && showSettings && (
         <EvoHomeSettings
           settings={settings}
           onUpdateSettings={handleUpdateSettings}
@@ -1525,8 +1810,51 @@ export default function App() {
         />
       )}
 
-      {/* First-Launch INITIALIZE CORE Onboarding Modal (hidden in Wallpaper mode) */}
-      {!isWallpaperMode && !hasAnyKey && !showSettings && (
+      {/* Full-screen Sachu Vision Scanner Modal */}
+      {!isWallpaperMode && masterPowerOn && scannerOpen && (
+        <VisionScannerModal
+          imageDataUrl={scannerImageDataUrl}
+          settings={settings}
+          voiceEngine={voiceEngineRef.current}
+          onClose={() => setScannerOpen(false)}
+          onReplaceImage={(url) => setScannerImageDataUrl(url)}
+          onScanComplete={(resultText, croppedDataUrl, q) => {
+            const now = Date.now();
+            const ts = formatTimestamp();
+            const userPrompt = (q || '').trim() || 'Scan this screen region';
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `scan-user-${now}`,
+                role: 'user',
+                text: userPrompt,
+                timestamp: ts,
+                imageDataUrl: croppedDataUrl,
+              },
+              {
+                id: `scan-ai-${now + 1}`,
+                role: 'assistant',
+                text: resultText,
+                timestamp: ts,
+              },
+            ]);
+            if (!mutedRef.current && voiceEngineRef.current) {
+              setStatus('SPEAKING');
+              voiceEngineRef.current.speak(resultText, {
+                onStart: () => setStatus('SPEAKING'),
+                onEnd: () => {
+                  if (masterPowerRef.current) {
+                    setStatus('READY');
+                  }
+                },
+              });
+            }
+          }}
+        />
+      )}
+
+      {/* First-Launch INITIALIZE CORE Onboarding Modal (hidden in Wallpaper or Offline mode) */}
+      {!isWallpaperMode && masterPowerOn && !hasAnyKey && !showSettings && (
         <InitializeCoreModal
           initialProvider={settings.provider}
           initialHonorific={settings.honorific}

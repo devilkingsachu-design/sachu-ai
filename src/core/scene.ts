@@ -83,6 +83,7 @@ export interface CoreSceneController {
   setStatus: (status: AssistantStatus) => void;
   applyGyroDelta: (rx: number, ry: number) => void;
   setPaused: (paused: boolean) => void;
+  setMasterPower: (enabled: boolean) => void;
   dispose: () => void;
 }
 
@@ -145,6 +146,32 @@ export function mountEnergyCoreScene(
   coreRoot.add(rings.group);
   scene.add(particles.group);
 
+  // Dead silhouette shown exclusively when Master Power is OFF (#16181d, opacity 0.2, zero glow/animation)
+  const deadSilhouetteGroup = new THREE.Group();
+  deadSilhouetteGroup.visible = false;
+  const deadSphereGeo = new THREE.SphereGeometry(0.95, 48, 36);
+  const deadSphereMat = new THREE.MeshBasicMaterial({
+    color: 0x16181d,
+    transparent: true,
+    opacity: 0.2,
+    depthWrite: false,
+  });
+  const deadSphere = new THREE.Mesh(deadSphereGeo, deadSphereMat);
+  deadSilhouetteGroup.add(deadSphere);
+
+  const deadRingGeo = new THREE.RingGeometry(1.18, 1.32, 72);
+  const deadRingMat = new THREE.MeshBasicMaterial({
+    color: 0x16181d,
+    transparent: true,
+    opacity: 0.2,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const deadRing = new THREE.Mesh(deadRingGeo, deadRingMat);
+  deadRing.rotation.set(1.18, 0.22, -0.35);
+  deadSilhouetteGroup.add(deadRing);
+  scene.add(deadSilhouetteGroup);
+
   // Post-processing pipeline (volumetric 4K glow on GPUs; skipped on software WebGL for speed)
   let composer: EffectComposer | null = null;
   let bloomPass: UnrealBloomPass | null = null;
@@ -181,6 +208,7 @@ export function mountEnergyCoreScene(
 
   let expandedMode = wallpaperMode;
   let paused = false;
+  let masterPowerOn = true;
   let currentStatus: AssistantStatus = 'READY';
   let dampedSpinSpeed = 0.008;
   let dampedBaseScale = wallpaperMode ? 0.84 : 0.62;
@@ -211,7 +239,7 @@ export function mountEnergyCoreScene(
   };
 
   const onPointerDown = (e: PointerEvent) => {
-    if (!e.isPrimary) return;
+    if (!e.isPrimary || !masterPowerOn) return;
     isDragging = true;
     activePointerId = e.pointerId;
     lastDragX = e.clientX;
@@ -227,7 +255,7 @@ export function mountEnergyCoreScene(
   };
 
   const onPointerMove = (e: PointerEvent) => {
-    if (!isDragging || activePointerId !== e.pointerId) return;
+    if (!masterPowerOn || !isDragging || activePointerId !== e.pointerId) return;
     const now = performance.now();
     const dx = e.clientX - lastDragX;
     const dy = e.clientY - lastDragY;
@@ -311,6 +339,12 @@ export function mountEnergyCoreScene(
     if (bloomPass) {
       bloomPass.resolution.set(w, h);
     }
+    if (!masterPowerOn && !contextLost) {
+      deadSilhouetteGroup.scale.setScalar(
+        wallpaperMode ? (w < 640 ? 0.84 : 0.96) : expandedMode ? 1.0 : w < 640 ? 0.56 : 0.62
+      );
+      renderer.render(scene, camera);
+    }
   };
   window.addEventListener('resize', onResize);
   const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : null;
@@ -364,8 +398,38 @@ export function mountEnergyCoreScene(
     listenLevel: 0,
   };
 
+  const renderDeadFrame = () => {
+    if (contextLost || disposed) return;
+    coreRoot.visible = false;
+    particles.group.visible = false;
+    deadSilhouetteGroup.visible = true;
+    deadSilhouetteGroup.quaternion.copy(coreQuat);
+    const scale = wallpaperMode
+      ? currentW < 640
+        ? 0.84
+        : 0.96
+      : expandedMode
+        ? 1.0
+        : currentW < 640
+          ? 0.56
+          : 0.62;
+    deadSilhouetteGroup.scale.setScalar(scale);
+    if (bloomPass) {
+      bloomPass.strength = 0;
+      bloomPass.enabled = false;
+    }
+    if (opticalPass) {
+      opticalPass.enabled = false;
+    }
+    renderer.render(scene, camera);
+  };
+
   const tick = () => {
     if (disposed) return;
+    if (!masterPowerOn) {
+      renderDeadFrame();
+      return;
+    }
 
     const now = performance.now();
     const dt = Math.min(0.1, (now - lastTime) * 0.001);
@@ -504,13 +568,45 @@ export function mountEnergyCoreScene(
       currentStatus = status;
     },
     applyGyroDelta(rx: number, ry: number) {
-      if (!Number.isFinite(rx) || !Number.isFinite(ry)) return;
+      if (!masterPowerOn || !Number.isFinite(rx) || !Number.isFinite(ry)) return;
       applyScreenRotation(rx, ry);
     },
     setPaused(nextPaused: boolean) {
       paused = nextPaused;
-      if (!paused) {
+      if (!paused && masterPowerOn) {
         lastTime = performance.now();
+      }
+    },
+    setMasterPower(enabled: boolean) {
+      if (masterPowerOn === enabled) {
+        if (!enabled) renderDeadFrame();
+        return;
+      }
+      masterPowerOn = enabled;
+      if (!enabled) {
+        isDragging = false;
+        velRotX = 0;
+        velRotY = 0;
+        window.cancelAnimationFrame(frameId);
+        window.clearTimeout(frameId);
+        renderDeadFrame();
+      } else {
+        deadSilhouetteGroup.visible = false;
+        coreRoot.visible = true;
+        particles.group.visible = true;
+        if (bloomPass) {
+          bloomPass.enabled = true;
+          bloomPass.strength = 0.20;
+        }
+        if (opticalPass) {
+          opticalPass.enabled = true;
+        }
+        lastTime = performance.now();
+        if (isSoftwareGl) {
+          tick();
+        } else {
+          frameId = window.requestAnimationFrame(tick);
+        }
       }
     },
     dispose() {
@@ -531,6 +627,10 @@ export function mountEnergyCoreScene(
       filaments.dispose();
       rings.dispose();
       particles.dispose();
+      deadSphereGeo.dispose();
+      deadSphereMat.dispose();
+      deadRingGeo.dispose();
+      deadRingMat.dispose();
 
       if (composer) {
         composer.dispose();

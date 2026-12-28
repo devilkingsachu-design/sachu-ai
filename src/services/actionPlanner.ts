@@ -471,7 +471,11 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
   if (plan.steps.length === 1 && plan.steps[0].type === 'prepare_delete_recent_file') {
     const category = plan.steps[0].category ?? 'any';
     if (bridge.prepareDeleteRecentFile) {
-      const res = safeParse<PrepareDeleteResult>(bridge.prepareDeleteRecentFile(category), {
+      const rawPrepare = bridge.prepareDeleteRecentFile(category);
+      if (rawPrepare && rawPrepare.trim().startsWith('LOCKED:')) {
+        return { spokenReply: rawPrepare.trim(), awaitingVerbalDelete: false };
+      }
+      const res = safeParse<PrepareDeleteResult>(rawPrepare, {
         ok: false,
         message: 'Could not scan Downloads folder.',
       });
@@ -487,6 +491,9 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
   }
 
   const raw = bridge.executeActionPlan(JSON.stringify(plan.steps));
+  if (raw && raw.trim().startsWith('LOCKED:')) {
+    return { spokenReply: raw.trim(), awaitingVerbalDelete: false };
+  }
   const res = safeParse<
     PrepareDeleteResult & {
       started?: boolean;

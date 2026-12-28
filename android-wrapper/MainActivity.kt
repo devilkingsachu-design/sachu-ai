@@ -3,7 +3,11 @@ package com.sachu.assistant
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -16,6 +20,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
@@ -51,6 +56,25 @@ class MainActivity : Activity() {
     private lateinit var errorTextView: TextView
     private val errorLog = StringBuilder()
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var webPageLoaded = false
+    private var pendingWakeTriggered = false
+    private var pendingWakeIsLocked = false
+    private var pendingOpenScreenScanner = false
+    private var unlockReceiverRegistered = false
+
+    private val userPresentReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_USER_PRESENT) {
+                Log.i(TAG, "Device unlocked (ACTION_USER_PRESENT) — lifting Sachu AI lock guard.")
+                pendingWakeIsLocked = false
+                if (this@MainActivity::webView.isInitialized && webPageLoaded) {
+                    runOnUiThread {
+                        webView.evaluateJavascript("window.onDeviceUnlocked && window.onDeviceUnlocked();", null)
+                    }
+                }
+            }
+        }
+    }
 
     private val baseRuntimePermissions = arrayOf(
         Manifest.permission.RECORD_AUDIO,
@@ -81,10 +105,15 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        configureLockScreenWakeFlags()
+
         // Ensure hardware volume buttons control assistant speech volume immediately
         volumeControlStream = AudioManager.STREAM_MUSIC
 
         requestCorePermissions()
+        registerUnlockReceiver()
+        captureWakeIntent(intent)
+        captureScannerIntent(intent)
 
         val rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor(BG_COLOR))
@@ -150,6 +179,34 @@ class MainActivity : Activity() {
                         true
                     } catch (_: Exception) {
                         false
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    webPageLoaded = true
+                    val powerOn = AndroidBridge.isMasterPowerOn(this@MainActivity)
+                    view?.evaluateJavascript(
+                        "window.onMasterPowerChanged && window.onMasterPowerChanged($powerOn);",
+                        null
+                    )
+                    if (!powerOn) {
+                        pendingWakeTriggered = false
+                        pendingOpenScreenScanner = false
+                        return
+                    }
+                    if (pendingOpenScreenScanner) {
+                        deliverOpenScreenScannerToWeb()
+                        pendingOpenScreenScanner = false
+                    }
+                    if (pendingWakeTriggered) {
+                        deliverWakeStateToWeb(pendingWakeIsLocked)
+                        pendingWakeTriggered = false
+                    } else if (isKeyguardCurrentlyLocked()) {
+                        view?.evaluateJavascript(
+                            "window.onWakeTriggered && window.onWakeTriggered(true);",
+                            null
+                        )
                     }
                 }
 
@@ -272,6 +329,117 @@ class MainActivity : Activity() {
         setContentView(rootLayout)
 
         loadAppEntryPoint()
+
+        // If launched by WakeWordService while locked (and Master Power is ON), speak security notice right away
+        val prefs = getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
+        val masterPowerOn = prefs.getBoolean(WakeWordService.KEY_MASTER_POWER_ON, true)
+        if (masterPowerOn && pendingWakeTriggered && pendingWakeIsLocked) {
+            androidBridge.speak("Sachu AI is online. Please unlock your phone to continue.")
+        }
+
+        // Ensure persistent WakeWordService is running ONLY if Master Power is ON & Always-On Wake Word enabled
+        if (masterPowerOn &&
+            prefs.getBoolean("wake_word_enabled", false) &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            WakeWordService.startService(this)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent == null) return
+        setIntent(intent)
+        if (!AndroidBridge.isMasterPowerOn(this)) return
+        configureLockScreenWakeFlags()
+        captureWakeIntent(intent)
+        captureScannerIntent(intent)
+        if (pendingOpenScreenScanner && webPageLoaded && this::webView.isInitialized) {
+            deliverOpenScreenScannerToWeb()
+            pendingOpenScreenScanner = false
+        }
+        if (pendingWakeTriggered) {
+            val isLocked = pendingWakeIsLocked
+            if (isLocked && this::androidBridge.isInitialized) {
+                androidBridge.speak("Sachu AI is online. Please unlock your phone to continue.")
+            }
+            if (webPageLoaded && this::webView.isInitialized) {
+                deliverWakeStateToWeb(isLocked)
+                pendingWakeTriggered = false
+            }
+        }
+    }
+
+    private fun configureLockScreenWakeFlags() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun isKeyguardCurrentlyLocked(): Boolean {
+        val kg = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return kg?.isKeyguardLocked == true
+    }
+
+    private fun captureWakeIntent(src: Intent?) {
+        if (src?.getBooleanExtra(WakeWordService.EXTRA_WAKE_TRIGGERED, false) == true) {
+            pendingWakeTriggered = true
+            pendingWakeIsLocked = src.getBooleanExtra(
+                WakeWordService.EXTRA_IS_LOCKED,
+                isKeyguardCurrentlyLocked()
+            ) || isKeyguardCurrentlyLocked()
+            Log.i(TAG, "Wake intent received: isLocked=$pendingWakeIsLocked")
+        }
+    }
+
+    private fun captureScannerIntent(src: Intent?) {
+        if (src?.getBooleanExtra(SachuAccessibilityService.EXTRA_OPEN_SCREEN_SCANNER, false) == true) {
+            pendingOpenScreenScanner = true
+            Log.i(TAG, "Screen Scanner intent received.")
+        }
+    }
+
+    private fun deliverOpenScreenScannerToWeb() {
+        runOnUiThread {
+            if (!this::webView.isInitialized) return@runOnUiThread
+            webView.evaluateJavascript(
+                "window.onOpenScreenScanner && window.onOpenScreenScanner();",
+                null
+            )
+        }
+    }
+
+    private fun deliverWakeStateToWeb(isLocked: Boolean) {
+        runOnUiThread {
+            if (!this::webView.isInitialized) return@runOnUiThread
+            webView.evaluateJavascript(
+                "window.onWakeTriggered && window.onWakeTriggered($isLocked);",
+                null
+            )
+        }
+    }
+
+    private fun registerUnlockReceiver() {
+        if (unlockReceiverRegistered) return
+        val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(userPresentReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(userPresentReceiver, filter)
+            }
+            unlockReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register ACTION_USER_PRESENT receiver: ${e.message}")
+        }
     }
 
     private fun loadAppEntryPoint() {
@@ -549,6 +717,14 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (unlockReceiverRegistered) {
+            try {
+                unregisterReceiver(userPresentReceiver)
+            } catch (_: Exception) {
+                // ignore
+            }
+            unlockReceiverRegistered = false
+        }
         if (this::androidBridge.isInitialized) {
             androidBridge.release()
         }

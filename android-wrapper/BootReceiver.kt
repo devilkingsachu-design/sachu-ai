@@ -16,6 +16,10 @@ class BootReceiver : BroadcastReceiver() {
         if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
 
         val prefs = context.getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("master_power_on", true)) {
+            WakeWordService.cancelScheduledRestart(context)
+            return
+        }
         val orbEnabled = prefs.getBoolean("floating_orb_enabled", false)
         val canDraw = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
 
@@ -26,6 +30,11 @@ class BootReceiver : BroadcastReceiver() {
             } else {
                 context.startService(serviceIntent)
             }
+        }
+
+        val wakeEnabled = prefs.getBoolean("wake_word_enabled", false)
+        if (wakeEnabled) {
+            WakeWordService.startService(context)
         }
     }
 }

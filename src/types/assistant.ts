@@ -9,7 +9,8 @@ export type AssistantStatus =
   | 'LISTENING'
   | 'THINKING'
   | 'SPEAKING'
-  | 'API KEY REQUIRED';
+  | 'API KEY REQUIRED'
+  | 'SYSTEM OFFLINE';
 
 export interface ChatAttachment {
   kind: 'image' | 'document';
@@ -214,6 +215,10 @@ export interface AndroidBridgeAPI {
 
   // Offline-capable telemetry, connectivity & native speech recognition
   isNetworkAvailable?: () => boolean;
+  isDeviceLocked?: () => boolean;
+  isMasterPowerOn?: () => boolean;
+  setMasterPower?: (enabled: boolean) => boolean;
+  getLastCapturedScreen?: () => string;
   getDeviceStorage?: () => string;
   readLatestMessages?: () => string;
   startNativeListening?: () => boolean;
@@ -266,5 +271,10 @@ declare global {
     onNativeSpeechFinal?: (text: string) => void;
     onNativeSpeechError?: (message: string) => void;
     onNativeSpeechEnd?: () => void;
+    onWakeTriggered?: (isLocked: boolean) => void;
+    onDeviceUnlocked?: () => void;
+    onDeviceLockBlocked?: (message: string) => void;
+    onMasterPowerChanged?: (enabled: boolean) => void;
+    onOpenScreenScanner?: () => void;
   }
 }

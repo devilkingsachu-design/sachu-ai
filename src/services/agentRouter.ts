@@ -29,14 +29,17 @@ export const OFFLINE_FALLBACK_MESSAGE =
   'You are currently offline. I can still tell the time, check storage, read your messages, open apps, or manage files.';
 
 export function isDeviceOnline(): boolean {
+  const navOnline = typeof navigator !== 'undefined' ? navigator.onLine === true : true;
+  if (navOnline) return true;
+
   if (typeof window !== 'undefined' && typeof window.AndroidBridge?.isNetworkAvailable === 'function') {
     try {
-      return Boolean(window.AndroidBridge.isNetworkAvailable());
+      return window.AndroidBridge.isNetworkAvailable() === true;
     } catch {
-      // fall through to navigator.onLine
+      return false;
     }
   }
-  return typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+  return false;
 }
 
 function safeParseJson<T>(raw: string | undefined, fallback: T): T {
@@ -56,6 +59,9 @@ function formatBytes(bytes: number): string {
 }
 
 function parseActionStatus(raw: string | undefined, fallbackError: string): { ok: boolean; message: string } {
+  if (raw && raw.trim().startsWith('LOCKED:')) {
+    return { ok: false, message: raw.trim() };
+  }
   const parsed = safeParseJson<{ ok?: boolean; message?: string; error?: string }>(raw, {});
   if (typeof parsed.ok === 'boolean') {
     return { ok: parsed.ok, message: parsed.message || parsed.error || (parsed.ok ? 'Done.' : fallbackError) };
@@ -762,6 +768,9 @@ export async function routeAutonomousCommand(
       const apps = safeParseJson<InstalledAppItem[]>(bridge.getInstalledApps(), []);
       const match = apps.find((a) => a.name.toLowerCase().includes(query));
       if (match) {
+        if (bridge.isDeviceLocked?.()) {
+          return { handled: true, reply: 'LOCKED: Please unlock your device first.' };
+        }
         const ok = bridge.launchApp(match.packageName);
         return { handled: true, reply: ok ? `Opening ${match.name}.` : `Unable to open ${match.name}.` };
       }
