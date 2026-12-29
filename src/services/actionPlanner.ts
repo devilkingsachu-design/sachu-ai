@@ -10,6 +10,10 @@ import {
   buildOrderActionPlan,
   parseOrderCommand,
 } from './orderParser';
+import {
+  loadSessionEntities,
+  saveSessionEntities,
+} from './sessionMemory';
 import type {
   ActionPlan,
   ActionStep,
@@ -199,11 +203,33 @@ User: "open Settings and turn on Dark theme"
 Always return valid JSON matching the exact schema.`;
 }
 
+export const MAX_AGENT_STEPS = 10;
+
 const DYNAMIC_DECIDE_SCHEMA: Record<string, unknown> = {
   type: 'OBJECT',
   properties: {
-    done: { type: 'BOOLEAN', description: 'True when the goal is fully accomplished on screen or cannot progress further.' },
-    summary: { type: 'STRING', description: 'Brief calm status message if done is true.' },
+    done: {
+      type: 'BOOLEAN',
+      description:
+        'True ONLY when the user end goal is ACTUALLY visible and confirmed on the live screen (e.g., Google Maps place card, Swiggy/Zomato cart, WhatsApp sent checkmark). NEVER return true after only opening an app or typing a search.',
+    },
+    goalConfirmed: {
+      type: 'BOOLEAN',
+      description:
+        'True only when concrete visual evidence of the finished destination state is present in screenNodes.',
+    },
+    summary: {
+      type: 'STRING',
+      description: 'Brief calm status message describing what is visibly confirmed on screen.',
+    },
+    discoveredShopName: {
+      type: 'STRING',
+      description: 'Exact restaurant, store, or shop name visible on screen if relevant.',
+    },
+    discoveredDistance: {
+      type: 'STRING',
+      description: 'Exact distance (e.g., "1.2 km") visible on screen if relevant.',
+    },
     nextAction: {
       type: 'OBJECT',
       properties: {
@@ -214,22 +240,27 @@ const DYNAMIC_DECIDE_SCHEMA: Record<string, unknown> = {
       },
     },
   },
-  required: ['done', 'summary'],
+  required: ['done', 'goalConfirmed', 'summary'],
 };
 
-const DYNAMIC_DECIDE_SYSTEM_PROMPT = `You are the live Android Screen Co-Pilot for SACHU AI.
+const DYNAMIC_DECIDE_SYSTEM_PROMPT = `You are the closed-loop Android Screen Co-Pilot for SACHU AI (up to 10 iterative steps).
 You receive:
-- The user's goal
+- The user's end goal
+- Session entity memory (lastRestaurantName, lastItemQuery, lastContactName, lastDistance)
 - Previously attempted actions
 - A compact JSON snapshot of visible Accessibility nodes on the current Android screen (text, contentDescription, viewId, clickable, editable, scrollable).
 
-Pick the single best next atomic action to move closer to the goal:
+Pick the single best next atomic action to move closer to the end goal:
 - CLICK: set targetText to the exact visible text or contentDescription of the button/row to tap.
 - TYPE: set inputText (and optional targetText of the input field label/hint).
 - SCROLL: set direction to "down" or "up".
 - BACK / HOME: navigate back or home if stuck.
-If the goal is complete, return { "done": true, "summary": "..." }.
-Never loop infinitely on the exact same failed action. Return strictly valid JSON.`;
+
+CRITICAL RULES:
+- Return { "done": true, "goalConfirmed": true, ... } ONLY when the target destination state is clearly visible in screenNodes (for example, the Google Maps place card showing the shop name, the Swiggy/Zomato cart, or the WhatsApp sent state).
+- NEVER stop early just because an app opened or a search ran — keep issuing nextAction steps (up to 10 steps) until the goal is actually confirmed on screen.
+- If a shop/restaurant name or distance is visible on screen, populate discoveredShopName and discoveredDistance so session memory stores them.
+- Never loop infinitely on the exact same failed action. Return strictly valid JSON.`;
 
 function stripCodeFences(raw: string): string {
   const trimmed = raw.trim();
@@ -758,9 +789,11 @@ function serializeStepsForBridge(steps: ActionStep[]): Array<Record<string, unkn
 }
 
 /**
- * Dynamic Screen Co-Pilot loop: iteratively inspects live Accessibility nodes via
- * `AndroidBridge.getScreenNodesJson()`, asks Gemini for the next UI action, and executes it
- * via `AndroidBridge.performDynamicAction()` until the goal completes or max steps reached.
+ * Closed-loop iterative Screen Co-Pilot (up to 10 steps):
+ * Inspects live Accessibility nodes via `AndroidBridge.getScreenNodesJson()`, asks Gemini
+ * for the next atomic action, executes it via `AndroidBridge.performDynamicAction()`,
+ * waits 2.0 seconds, re-captures live UI nodes, and ONLY announces "Task completed, [Sir/Ma'am]"
+ * once the target destination state is visually confirmed on screen.
  */
 export async function runDynamicScreenLoop(
   goal: string,
@@ -772,10 +805,10 @@ export async function runDynamicScreenLoop(
     return 'Dynamic screen inspection requires the updated Android APK with Accessibility enabled.';
   }
 
+  const label = formatHonorificLabel(settings.honorific);
   const history: string[] = [];
-  const maxSteps = 8;
 
-  for (let i = 0; i < maxSteps; i++) {
+  for (let i = 0; i < MAX_AGENT_STEPS; i++) {
     const nodesJson = bridge.getScreenNodesJson();
     if (!nodesJson || nodesJson.includes('"ok":false')) {
       return 'Unable to read active screen elements. Confirm Accessibility Service is enabled.';
@@ -784,6 +817,8 @@ export async function runDynamicScreenLoop(
     const userPrompt = JSON.stringify({
       goal,
       step: i + 1,
+      maxSteps: MAX_AGENT_STEPS,
+      sessionEntities: loadSessionEntities(),
       history,
       screenNodes: safeParse<unknown>(nodesJson, {}),
     });
@@ -802,17 +837,51 @@ export async function runDynamicScreenLoop(
 
     const decision = safeParse<{
       done?: boolean;
+      goalConfirmed?: boolean;
       summary?: string;
+      discoveredShopName?: string;
+      discoveredDistance?: string;
       nextAction?: {
         intent?: string;
         targetText?: string;
         inputText?: string;
         direction?: string;
       };
-    }>(stripCodeFences(rawDecision), { done: true, summary: 'Could not parse next UI step.' });
+    }>(stripCodeFences(rawDecision), {
+      done: false,
+      goalConfirmed: false,
+      summary: 'Could not parse next UI step.',
+    });
 
-    if (decision.done || !decision.nextAction?.intent) {
-      return decision.summary?.trim() || `Completed goal: ${goal}`;
+    if (decision.discoveredShopName?.trim() || decision.discoveredDistance?.trim()) {
+      saveSessionEntities({
+        ...(decision.discoveredShopName?.trim()
+          ? { lastRestaurantName: decision.discoveredShopName.trim() }
+          : {}),
+        ...(decision.discoveredDistance?.trim()
+          ? { lastDistance: decision.discoveredDistance.trim() }
+          : {}),
+      });
+    }
+
+    if (decision.done && decision.goalConfirmed) {
+      const detail = decision.summary?.trim();
+      return detail ? `Task completed, ${label}. ${detail}` : `Task completed, ${label}.`;
+    }
+
+    if (!decision.nextAction?.intent) {
+      if (decision.done) {
+        return decision.summary?.trim() || `Stopped before confirming final screen state for: ${goal}.`;
+      }
+      // If model omitted nextAction on an unconfirmed screen, scroll down once to gather more nodes
+      const fallbackExec = safeParse<{ ok?: boolean; message?: string }>(
+        bridge.performDynamicAction(JSON.stringify({ intent: 'SCROLL', direction: 'down' })),
+        { ok: false, message: 'Scroll failed.' }
+      );
+      history.push(`Step ${i + 1}: SCROLL down -> ${fallbackExec.ok ? 'OK' : fallbackExec.message}`);
+      onProgress?.(`Step ${i + 1}/${MAX_AGENT_STEPS}: Scanning further down screen...`);
+      await new Promise((resolve) => window.setTimeout(resolve, 2000));
+      continue;
     }
 
     const actionJson = JSON.stringify(decision.nextAction);
@@ -822,12 +891,13 @@ export async function runDynamicScreenLoop(
     );
     const desc = `${decision.nextAction.intent}${decision.nextAction.targetText ? ` "${decision.nextAction.targetText}"` : ''} -> ${execRes.ok ? 'OK' : execRes.message}`;
     history.push(desc);
-    onProgress?.(execRes.message || `Step ${i + 1}: ${decision.nextAction.intent}`);
+    onProgress?.(execRes.message || `Step ${i + 1}/${MAX_AGENT_STEPS}: ${decision.nextAction.intent}`);
 
-    await new Promise((resolve) => window.setTimeout(resolve, 1300));
+    // Wait 2.0 seconds after every action before re-capturing live UI nodes
+    await new Promise((resolve) => window.setTimeout(resolve, 2000));
   }
 
-  return `Reached maximum dynamic steps while attempting: ${goal}.`;
+  return `Reached ${MAX_AGENT_STEPS} steps without confirming the final destination on screen for: ${goal}.`;
 }
 
 /**

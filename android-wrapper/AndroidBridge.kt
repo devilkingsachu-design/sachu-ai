@@ -2866,12 +2866,12 @@ class AndroidBridge(
         val dest = place.trim()
         if (dest.isEmpty()) return statusJson(false, "Destination is required.")
         return try {
-            val navIntent = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=${Uri.encode(dest)}")).apply {
+            val geoMapsIntent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=${Uri.encode(dest)}")).apply {
                 setPackage("com.google.android.apps.maps")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.startActivity(navIntent)
-            statusJson(true, "Starting Google Maps navigation to $dest.")
+            context.startActivity(geoMapsIntent)
+            statusJson(true, "Opening $dest in Google Maps.")
         } catch (_: Exception) {
             try {
                 val geoIntent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=${Uri.encode(dest)}")).apply {
@@ -2879,8 +2879,17 @@ class AndroidBridge(
                 }
                 context.startActivity(geoIntent)
                 statusJson(true, "Opening maps for $dest.")
-            } catch (e: Exception) {
-                statusJson(false, e.message ?: "Unable to launch maps.")
+            } catch (_: Exception) {
+                try {
+                    val navIntent = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=${Uri.encode(dest)}")).apply {
+                        setPackage("com.google.android.apps.maps")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(navIntent)
+                    statusJson(true, "Starting Google Maps navigation to $dest.")
+                } catch (e: Exception) {
+                    statusJson(false, e.message ?: "Unable to launch maps.")
+                }
             }
         }
     }

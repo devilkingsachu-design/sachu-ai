@@ -25,6 +25,7 @@ import { BRANDING, getGreetingMessage } from './config/branding';
 import { mountEnergyCoreScene, type CoreSceneController } from './core/scene';
 import {
   clearStoredKeys,
+  isAllGeminiModelsBusyError,
   loadStoredSettings,
   saveStoredSettings,
   sendAssistantMessage,
@@ -47,6 +48,11 @@ import {
   planCommandWithAI,
   runDynamicScreenLoop,
 } from './services/actionPlanner';
+import {
+  extractAndRememberEntities,
+  formatSessionEntitiesContext,
+  saveSessionEntities,
+} from './services/sessionMemory';
 import { ScreenWakeLockManager } from './audio/wakeLock';
 import type {
   AIProvider,
@@ -407,6 +413,15 @@ export default function App() {
             ]);
           }
         })();
+        return;
+      }
+
+      if (payload.phase === 'entity_update') {
+        saveSessionEntities({
+          lastRestaurantName: payload.shopName,
+          lastItemQuery: payload.itemQuery,
+          lastDistance: payload.distance,
+        });
         return;
       }
 
@@ -824,6 +839,7 @@ export default function App() {
         let deviceContext: string | undefined;
         const online = isDeviceOnline();
         if (!fileAttachment && rawText) {
+          extractAndRememberEntities(rawText);
           const routed = await routeAutonomousCommand(rawText, {
             hasPendingVoiceDelete: pendingVoiceDeleteRef.current,
           });
@@ -920,9 +936,11 @@ export default function App() {
           return;
         }
 
-        // 4. Otherwise dispatch to user's Gemini or OpenRouter model (with optional device context)
-        const enrichedPrompt = deviceContext
-          ? `${rawText}\n\n[Live device context]\n${deviceContext}`
+        // 4. Otherwise dispatch to user's Gemini or OpenRouter model (with optional device + session entity context)
+        const sessionEntityContext = formatSessionEntitiesContext();
+        const combinedContext = [deviceContext, sessionEntityContext].filter(Boolean).join('\n\n');
+        const enrichedPrompt = combinedContext
+          ? `${rawText}\n\n[Live device context]\n${combinedContext}`
           : rawText;
 
         const replyText = await sendAssistantMessage({
@@ -932,8 +950,29 @@ export default function App() {
           attachment: fileAttachment ?? undefined,
         });
 
+        extractAndRememberEntities(replyText);
         speakAndAppend(replyText);
       } catch (err) {
+        // Automatic fallback to local offline action router when all Gemini models are temporarily overloaded
+        if (isAllGeminiModelsBusyError(err) && !fileAttachment && rawText) {
+          const fallbackPlan = parseOfflineActionPlan(rawText);
+          if (fallbackPlan) {
+            const outcome = executeActionPlanWithBridge(fallbackPlan);
+            if (outcome.awaitingVerbalDelete !== undefined) {
+              pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
+            }
+            if (outcome.pendingConfirmation) {
+              setPendingConfirmation(outcome.pendingConfirmation);
+            }
+            speakAndAppend(outcome.spokenReply);
+            return;
+          }
+          const honorificLabel = settingsRef.current.honorific === "ma'am" ? "Ma'am" : 'Sir';
+          speakAndAppend(
+            `Cloud AI models are experiencing high demand right now, ${honorificLabel}. Local device commands like calls, WhatsApp voice notes, Maps, and orders are still ready.`
+          );
+          return;
+        }
         const errText = err instanceof Error ? err.message : 'Unable to reach AI provider.';
         setMessages((prev) => [
           ...prev,

@@ -19,12 +19,36 @@ import type {
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const GEMINI_FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'] as const;
 
 export const PREVIEW_PROXY_INFO_NOTE =
   'Gemini key saved (AI Studio preview blocks direct Google API calls; works natively in APK or use OpenRouter in preview).';
 
 export function isProxyGenerationDisabled(message: string): boolean {
   return message.toUpperCase().includes('PROXY_GENERATION_DISABLED');
+}
+
+export function isGeminiOverloadError(status: number, message: string): boolean {
+  if (status === 503 || status === 429) return true;
+  return /\b(503|429|high demand|overloaded|resource_exhausted|rate limit|quota|temporarily unavailable|service unavailable|try again later|busy)\b/i.test(
+    message
+  );
+}
+
+export class AllGeminiModelsBusyError extends Error {
+  readonly code = 'GEMINI_OVERLOADED';
+  constructor(message: string) {
+    super(message);
+    this.name = 'AllGeminiModelsBusyError';
+  }
+}
+
+export function isAllGeminiModelsBusyError(err: unknown): boolean {
+  if (err instanceof AllGeminiModelsBusyError) return true;
+  if (err instanceof Error) {
+    return isGeminiOverloadError(0, err.message);
+  }
+  return false;
 }
 
 /**
@@ -288,6 +312,62 @@ async function postGeminiJson(
   return { ok: true, status: response.status, data };
 }
 
+async function postGeminiWithFallback(
+  apiKey: string,
+  preferredModel: string,
+  payload: unknown
+): Promise<{
+  ok: boolean;
+  status: number;
+  data: GeminiResponsePayload;
+  errorMessage?: string;
+  modelUsed: string;
+  allBusy?: boolean;
+}> {
+  const models: string[] = [];
+  for (const m of [preferredModel, ...GEMINI_FALLBACK_MODELS]) {
+    if (m && !models.includes(m)) models.push(m);
+  }
+
+  let lastRes: { ok: boolean; status: number; data: GeminiResponsePayload; errorMessage?: string } = {
+    ok: false,
+    status: 503,
+    data: {},
+    errorMessage: 'All Gemini models are temporarily busy.',
+  };
+  let sawOnlyOverload = false;
+
+  for (let i = 0; i < models.length; i++) {
+    const modelId = models[i];
+    const url = `${GEMINI_API_BASE}/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await postGeminiJson(url, payload);
+    if (res.ok) {
+      return { ...res, modelUsed: modelId };
+    }
+
+    lastRes = res;
+    const msg = res.errorMessage ?? `Gemini returned HTTP ${res.status}.`;
+    if (isProxyGenerationDisabled(msg)) {
+      return { ...res, modelUsed: modelId, allBusy: false };
+    }
+
+    const overload = isGeminiOverloadError(res.status, msg);
+    if (overload) {
+      sawOnlyOverload = true;
+      // Immediately retry with the next fallback model in chain
+      if (i < models.length - 1) {
+        continue;
+      }
+      return { ...res, modelUsed: modelId, allBusy: true };
+    }
+
+    // Non-overload error (e.g., invalid key / bad request) stops chain immediately
+    return { ...res, modelUsed: modelId, allBusy: false };
+  }
+
+  return { ...lastRes, modelUsed: models[models.length - 1], allBusy: sawOnlyOverload };
+}
+
 export interface ApiKeyValidationResult {
   ok: boolean;
   message: string;
@@ -462,8 +542,7 @@ export async function sendAssistantMessage({
     contents.push({ role: 'user', parts: userParts });
 
     const systemPrompt = buildSystemPrompt(settings.honorific);
-    const url = `${GEMINI_API_BASE}/${encodeURIComponent(settings.geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const res = await postGeminiJson(url, {
+    const res = await postGeminiWithFallback(apiKey, settings.geminiModel, {
       system_instruction: {
         parts: [{ text: systemPrompt }],
       },
@@ -476,6 +555,9 @@ export async function sendAssistantMessage({
         throw new Error(
           'AI Studio preview blocks direct Google API calls (PROXY_GENERATION_DISABLED). Switch to OpenRouter in preview, or install the Android APK to run Gemini natively.'
         );
+      }
+      if (res.allBusy) {
+        throw new AllGeminiModelsBusyError(apiError);
       }
       throw new Error(apiError);
     }
@@ -589,8 +671,7 @@ export async function callJsonPlanner({
     if (!apiKey) {
       throw new Error('No Google Gemini API key saved.');
     }
-    const url = `${GEMINI_API_BASE}/${encodeURIComponent(settings.geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const res = await postGeminiJson(url, {
+    const res = await postGeminiWithFallback(apiKey, settings.geminiModel, {
       system_instruction: {
         parts: [{ text: systemPrompt }],
       },
@@ -608,7 +689,11 @@ export async function callJsonPlanner({
     });
 
     if (!res.ok) {
-      throw new Error(res.errorMessage ?? `Gemini planner returned HTTP ${res.status}.`);
+      const msg = res.errorMessage ?? `Gemini planner returned HTTP ${res.status}.`;
+      if (res.allBusy) {
+        throw new AllGeminiModelsBusyError(msg);
+      }
+      throw new Error(msg);
     }
 
     const text = extractGeminiText(res.data);

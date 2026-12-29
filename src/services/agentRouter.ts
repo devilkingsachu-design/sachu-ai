@@ -10,6 +10,13 @@ import {
   isStopViewingCommand,
   parseOrderCommand,
 } from './orderParser';
+import {
+  formatSessionEntitiesContext,
+  loadSessionEntities,
+  parseMapFollowUpCommand,
+  resolvePlaceFromMemory,
+  saveSessionEntities,
+} from './sessionMemory';
 import type {
   ActionPlan,
   CalendarEventItem,
@@ -339,6 +346,7 @@ export async function routeAutonomousCommand(
   // 0a2. Synthesized WhatsApp Voice Note ("send a voice message to [Contact] saying ...", "tell [Contact] on WhatsApp ...")
   const parsedVoiceNote = parseWhatsAppVoiceNoteCommand(input, getStoredHonorific());
   if (parsedVoiceNote) {
+    saveSessionEntities({ lastContactName: parsedVoiceNote.contactName });
     return {
       handled: true,
       relayPlan: buildWhatsAppVoiceNotePlan(parsedVoiceNote, getStoredHonorific()),
@@ -360,9 +368,39 @@ export async function routeAutonomousCommand(
   // 0a4. Autonomous Food & Shopping Order Agent (Swiggy, Zomato, Amazon, Flipkart)
   const parsedOrder = parseOrderCommand(input);
   if (parsedOrder) {
+    saveSessionEntities({ lastItemQuery: parsedOrder.itemQuery });
     return {
       handled: true,
       relayPlan: buildOrderActionPlan(parsedOrder, getStoredHonorific()),
+    };
+  }
+
+  // 0a5. Session-memory Google Maps follow-up ("Can you open the shop name in Google map")
+  const mapFollowUp = parseMapFollowUpCommand(input);
+  if (mapFollowUp) {
+    const label = getStoredHonorific() === "ma'am" ? "Ma'am" : 'Sir';
+    if (!mapFollowUp.destination) {
+      return {
+        handled: true,
+        reply: `${label}, I don't have a recent shop or restaurant name saved in this session yet. Please tell me the name to open in Google Maps.`,
+      };
+    }
+    saveSessionEntities({ lastRestaurantName: mapFollowUp.destination });
+    if (bridge?.navigateTo) {
+      const res = parseActionStatus(
+        bridge.navigateTo(mapFollowUp.destination),
+        `Unable to open ${mapFollowUp.destination} in Google Maps.`
+      );
+      return {
+        handled: true,
+        reply: mapFollowUp.usedMemory
+          ? `Opening ${mapFollowUp.destination} in Google Maps, ${label}.`
+          : res.message,
+      };
+    }
+    return {
+      handled: true,
+      reply: `Opening ${mapFollowUp.destination} in Google Maps, ${label}.`,
     };
   }
 
@@ -557,19 +595,28 @@ export async function routeAutonomousCommand(
     }
   }
 
-  // 3. Google Maps navigation (English + Tanglish)
+  // 3. Google Maps navigation (English + Tanglish + session entity resolution)
   const navMatch =
     input.match(/^(?:navigate to|directions to|take me to|route to)\s+(.+)$/i) ||
     input.match(/^(.+?)\s+ku\s+(?:vazhi kaattu|route podu|navigate pannu)$/i);
   if (navMatch) {
-    const destination = navMatch[1].trim();
+    const rawDest = navMatch[1].trim();
+    const resolvedDest = resolvePlaceFromMemory(rawDest);
+    const label = getStoredHonorific() === "ma'am" ? "Ma'am" : 'Sir';
+    if (!resolvedDest) {
+      return {
+        handled: true,
+        reply: `${label}, please tell me the exact shop or destination name to open in Google Maps.`,
+      };
+    }
+    saveSessionEntities({ lastRestaurantName: resolvedDest });
     if (bridge?.navigateTo) {
-      const res = parseActionStatus(bridge.navigateTo(destination), `Unable to navigate to ${destination}.`);
+      const res = parseActionStatus(bridge.navigateTo(resolvedDest), `Unable to navigate to ${resolvedDest}.`);
       return { handled: true, reply: res.message };
     }
     return {
       handled: true,
-      reply: `Google Maps navigation to "${destination}" is ready in the Android APK wrapper.`,
+      reply: `Google Maps navigation to "${resolvedDest}" is ready in the Android APK wrapper.`,
     };
   }
 
@@ -734,6 +781,7 @@ export async function routeAutonomousCommand(
   }
   const parsedCall = parseCallAndRelayCommand(input, getStoredHonorific());
   if (parsedCall) {
+    saveSessionEntities({ lastContactName: parsedCall.contactName });
     if (parsedCall.isRelay && parsedCall.spokenMessage) {
       return {
         handled: true,
@@ -951,18 +999,21 @@ export async function routeAutonomousCommand(
     };
   }
 
-  // 13. Not a direct local command — pass to Gemini/OpenRouter (with brief calendar/battery context if relevant)
-  let deviceContext: string | undefined;
+  // 13. Not a direct local command — pass to Gemini/OpenRouter with session entity memory + optional live device telemetry
+  const snippets: string[] = [formatSessionEntitiesContext()];
+  const memory = loadSessionEntities();
+  if (memory.lastRestaurantName && lower.includes('distance')) {
+    snippets.push(`Remember to explicitly state "${memory.lastRestaurantName}" along with the distance.`);
+  }
   if (bridge && (lower.includes('calendar') || lower.includes('schedule') || lower.includes('battery'))) {
-    const snippets: string[] = [];
     if (bridge.getDeviceStatusJson) {
       snippets.push(`DeviceStatus=${bridge.getDeviceStatusJson()}`);
     }
     if (bridge.getUpcomingEventsJson) {
       snippets.push(`UpcomingEvents=${bridge.getUpcomingEventsJson(3)}`);
     }
-    if (snippets.length > 0) deviceContext = snippets.join('\n');
   }
+  const deviceContext = snippets.join('\n');
 
   return { handled: false, deviceContext };
 }

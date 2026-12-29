@@ -180,7 +180,7 @@ export interface PrepareDeleteResult {
 }
 
 export interface ActionPlanStatusEvent {
-  phase?: 'step_done' | 'step_failed' | 'plan_complete' | 'cancelled' | 'screen_decide_request';
+  phase?: 'step_done' | 'step_failed' | 'plan_complete' | 'cancelled' | 'screen_decide_request' | 'entity_update';
   step?: number;
   total?: number;
   type?: string;
@@ -190,6 +190,9 @@ export interface ActionPlanStatusEvent {
   speak?: string;
   goal?: string;
   screenNodes?: string;
+  shopName?: string;
+  itemQuery?: string;
+  distance?: string;
   found?: boolean;
   needsPermission?: boolean;
   missingPermissions?: string[];

@@ -848,6 +848,7 @@ class SachuAccessibilityService : AccessibilityService() {
             val results = JSONArray()
             val ctx = PlanContext()
             var allOk = true
+            var triggeredDynamicLoop = false
 
             for (i in 0 until total) {
                 if (isPlanCancelled(planId)) {
@@ -865,6 +866,9 @@ class SachuAccessibilityService : AccessibilityService() {
 
                 val step = steps.optJSONObject(i) ?: continue
                 val type = resolveStepType(step)
+                if (type == "read_screen_and_decide") {
+                    triggeredDynamicLoop = true
+                }
 
                 // If the next step requires live online results and device is offline, stop cleanly before failing/hanging
                 if ((type == "click_nth_result" || type == "seek_video_seconds") &&
@@ -981,14 +985,18 @@ class SachuAccessibilityService : AccessibilityService() {
                 }
             }
 
-            if (!isPlanCancelled(planId)) {
+            if (!isPlanCancelled(planId) && !(triggeredDynamicLoop && allOk)) {
                 onStatus(
                     JSONObject().apply {
                         put("phase", "plan_complete")
                         put("total", total)
                         put("ok", allOk)
                         put("results", results)
-                        put("message", if (allOk) "Completed all $total steps." else "Stopped before completing all steps.")
+                        put(
+                            "message",
+                            if (allOk) "Executed $total action step(s); verifying on screen."
+                            else "Stopped before completing all steps."
+                        )
                     }
                 )
             }
@@ -1310,6 +1318,15 @@ class SachuAccessibilityService : AccessibilityService() {
             pendingOrderPrice = scraped.price
             orderState = OrderState.AWAITING_ORDER_CONFIRMATION
             orderConfirmationExpiryMs = System.currentTimeMillis() + 90_000L
+
+            lastStatusCallback?.invoke(
+                JSONObject().apply {
+                    put("phase", "entity_update")
+                    put("ok", true)
+                    put("shopName", scraped.shopName)
+                    put("itemQuery", cleanQuery)
+                }
+            )
 
             FloatingHologramService.updateCaption(this, FloatingHologramService.CAPTION_AWAITING_CONFIRM)
 
