@@ -13,6 +13,10 @@ class CallRejectActionReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "CallRejectAction"
+        const val REJECT_MESSAGE_SIR =
+            "Greetings, this is Sachu AI, Sir's personal AI assistant. He has stepped away from his phone right now, so I have declined the call on his behalf. Please reply here and I will pass your message along right away."
+        const val REJECT_MESSAGE_MAAM =
+            "Greetings, this is Sachu AI, Ma'am's personal AI assistant. She has stepped away from her phone right now, so I have declined the call on her behalf. Please reply here and I will pass your message along right away."
     }
 
     override fun onReceive(context: Context, intent: Intent?) {

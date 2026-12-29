@@ -246,6 +246,22 @@ export function parseWhatsAppVoiceNoteCommand(
     }
   }
 
+  // Pattern 1b: "open whatsapp search [Contact] ... (say|saying|tell|type) [Msg] and send voice message/note"
+  const openSearchSayVoiceMatch = trimmed.match(
+    /^(?:(?:open|launch)\s+whatsapp(?:\s+app)?(?:\s*(?:,|then|and)\s*|\s+))?(?:search(?:\s+for)?|find)\s+(.+?)(?:\s*(?:,|then|and)\s*|\s+)(?:(?:open|click|tap|select)(?:\s+the)?\s+(?:chat|contact|conversation|first\s+(?:chat|result))(?:\s*(?:,|then|and)\s*|\s+)?)?(?:say|saying|tell|type|write)\s+(.+?)\s+(?:and\s+)?send\s+(?:a\s+)?(?:voice|audio)\s+(?:message|note|msg)[.!?]*$/i
+  );
+  if (openSearchSayVoiceMatch) {
+    const contactName = cleanParsedContact(openSearchSayVoiceMatch[1]);
+    const rawMessage = cleanParsedMessage(openSearchSayVoiceMatch[2]);
+    if (contactName && rawMessage) {
+      return {
+        contactName,
+        rawMessage,
+        spokenMessage: formatVoiceNoteSpeech(rawMessage, true, honorific),
+      };
+    }
+  }
+
   // Pattern 2: "send (a) (voice|audio) (message|note) to [Contact] (saying|say|that|with|:)? [Msg]"
   const voiceSendMatch = trimmed.match(
     /^(?:(?:open|launch)\s+whatsapp(?:\s+app)?(?:\s*(?:,|then|and)\s*|\s+))?send\s+(?:a\s+)?(?:voice|audio)\s+(?:message|note|msg)\s+to\s+(.+)$/i

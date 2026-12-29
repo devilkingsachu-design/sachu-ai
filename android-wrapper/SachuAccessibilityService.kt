@@ -72,6 +72,15 @@ class SachuAccessibilityService : AccessibilityService() {
         var pendingWhatsAppFallbackContact: String = ""
 
         @Volatile
+        var pendingMicVoiceText: String? = null
+
+        @Volatile
+        var pendingVoiceContact: String = ""
+
+        @Volatile
+        var pendingVoiceStage: Int = 0
+
+        @Volatile
         var pendingVoiceNoteContact: String = ""
 
         @Volatile
@@ -394,6 +403,115 @@ class SachuAccessibilityService : AccessibilityService() {
                 ensureRunner().postDelayed(this, 350L)
             }
         }, 450L)
+    }
+
+    fun scheduleCleanVoiceAutoSend() {
+        if (pendingVoiceStage <= 0) return
+        ensureRunner().postDelayed(object : Runnable {
+            override fun run() {
+                if (pendingVoiceStage <= 0) return
+                if (!AndroidBridge.isMasterPowerOn(this@SachuAccessibilityService) ||
+                    AndroidBridge.isDeviceLocked(this@SachuAccessibilityService)
+                ) {
+                    pendingVoiceStage = 0
+                    pendingVoiceContact = ""
+                    return
+                }
+
+                val root = safeRoot()
+                val pkg = root?.packageName?.toString().orEmpty()
+                if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") {
+                    ensureRunner().postDelayed(this, 350L)
+                    return
+                }
+
+                val stage = pendingVoiceStage
+                val targetContact = pendingVoiceContact.trim()
+
+                if (stage == 1) {
+                    // Stage 1: Click the Search button (contentDescription containing "Search", case-insensitive) -> set Stage 2
+                    val searchNode = findMatchingActionNode(
+                        root = root,
+                        terms = listOf("search"),
+                        idHints = listOf("menuitem_search", ":id/search", "search_icon", "toolbar_search", "search_bar"),
+                        excludeTerms = listOf("voice", "mic", "camera", "status", "meta")
+                    ) ?: findNodeByContentDescription(root, "search")
+
+                    if (searchNode != null) {
+                        if (clickNodeOrAncestor(searchNode) || searchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                            pendingVoiceStage = 2
+                        }
+                    }
+                    ensureRunner().postDelayed(this, 400L)
+                    return
+                }
+
+                if (stage == 2) {
+                    // Stage 2: Find active EditText, set text to pendingVoiceContact via ACTION_SET_TEXT, wait 900ms, click first matching contact result row -> set Stage 3
+                    val editNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+                        ?: findSearchEditNode(root)
+                        ?: findEditableNode(root)
+
+                    if (editNode != null && targetContact.isNotEmpty()) {
+                        val args = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, targetContact)
+                        }
+                        editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+                        try { Thread.sleep(900L) } catch (_: Exception) {}
+
+                        val freshRoot = safeRoot() ?: root
+                        val rowNode = findVoiceNotePickerRow(freshRoot, targetContact.lowercase(Locale.ROOT))
+                            ?: findContactRowNode(freshRoot, targetContact.lowercase(Locale.ROOT))
+                            ?: findFirstWhatsAppChatRow(freshRoot)
+
+                        if (rowNode != null) {
+                            if (clickNodeOrAncestor(rowNode) || rowNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                pendingVoiceStage = 3
+                            }
+                        }
+                    }
+                    ensureRunner().postDelayed(this, 500L)
+                    return
+                }
+
+                if (stage == 3) {
+                    // Stage 3: Click the green Send button (com.whatsapp:id/send or contentDescription matching "Send") -> reset pendingVoiceStage = 0
+                    val sendBtn = findMatchingActionNode(
+                        root = root,
+                        terms = listOf("send"),
+                        idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "send_button"),
+                        excludeTerms = listOf("voice", "mic", "record", "emoji", "sticker", "camera", "search")
+                    ) ?: findNodeByContentDescription(root, "send")
+
+                    if (sendBtn != null) {
+                        if (clickNodeOrAncestor(sendBtn) || sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                            pendingVoiceStage = 0
+                            pendingVoiceContact = ""
+                            return
+                        }
+                    }
+                    ensureRunner().postDelayed(this, 400L)
+                    return
+                }
+
+                ensureRunner().postDelayed(this, 350L)
+            }
+        }, 400L)
+    }
+
+    private fun findNodeByContentDescription(node: AccessibilityNodeInfo?, query: String): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT) ?: ""
+        if (desc.contains(query.lowercase(Locale.ROOT))) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findNodeByContentDescription(child, query)
+            if (found != null) return found
+        }
+        return null
     }
 
     fun scheduleVoiceNotePickerPoll() {

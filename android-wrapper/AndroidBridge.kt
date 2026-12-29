@@ -34,6 +34,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.CalendarContract
@@ -325,9 +326,9 @@ class AndroidBridge(
             val honorificLabel = if (isFemale) "Ma'am" else "Sir"
 
             val messageText = if (isFemale) {
-                "Hello, I am Sachu AI assistant speaking. Ma'am is busy right now. I will convey your message to her shortly."
+                CallRejectActionReceiver.REJECT_MESSAGE_MAAM
             } else {
-                "Hello, I am Sachu AI assistant speaking. Sir is busy right now. I will convey your message to him shortly."
+                CallRejectActionReceiver.REJECT_MESSAGE_SIR
             }
 
             val cleanNumber = callerNumber.replace(Regex("[^0-9+]"), "").trim()
@@ -661,6 +662,12 @@ class AndroidBridge(
     @Volatile
     private var waVoiceSynthesizing = false
     @Volatile
+    private var pfdVoice: ParcelFileDescriptor? = null
+    @Volatile
+    private var currentAudioFile: File? = null
+    @Volatile
+    private var currentVoiceContact: String = ""
+    @Volatile
     private var pendingWaVoiceFile: File? = null
     @Volatile
     private var pendingWaVoiceJid: String? = null
@@ -723,7 +730,43 @@ class AndroidBridge(
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        if (utteranceId == UTTERANCE_WA_VOICE_NOTE) {
+                        if (utteranceId == "sachu_pfd_voice") {
+                            try { pfdVoice?.close() } catch (_: Exception) {}
+                            pfdVoice = null
+
+                            val file = currentAudioFile
+                            val contact = currentVoiceContact
+                            currentAudioFile = null
+                            currentVoiceContact = ""
+
+                            if (file == null || !file.exists() || file.length() <= 100L) {
+                                speak("Audio file generation failed")
+                                return
+                            }
+
+                            try {
+                                val targetPkg = resolveWhatsAppTargetPackage()
+                                val uri = FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    file
+                                )
+                                SachuAccessibilityService.pendingVoiceContact = contact
+                                SachuAccessibilityService.pendingVoiceStage = 1
+
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "audio/*"
+                                    setPackage(targetPkg)
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    clipData = ClipData.newUri(context.contentResolver, "Sachu Voice", uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(shareIntent)
+                                SachuAccessibilityService.instance?.scheduleCleanVoiceAutoSend()
+                            } catch (e: Exception) {
+                                speak("Audio file generation failed")
+                            }
+                        } else if (utteranceId == UTTERANCE_WA_VOICE_NOTE) {
                             dispatchPendingWhatsAppVoiceNote()
                         } else {
                             ttsSpeaking = false
@@ -732,7 +775,13 @@ class AndroidBridge(
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        if (utteranceId == UTTERANCE_WA_VOICE_NOTE) {
+                        if (utteranceId == "sachu_pfd_voice") {
+                            try { pfdVoice?.close() } catch (_: Exception) {}
+                            pfdVoice = null
+                            currentAudioFile = null
+                            currentVoiceContact = ""
+                            speak("Audio file generation failed")
+                        } else if (utteranceId == UTTERANCE_WA_VOICE_NOTE) {
                             handleWhatsAppVoiceNoteError("TTS synthesis failed.")
                         } else {
                             ttsSpeaking = false
@@ -740,7 +789,13 @@ class AndroidBridge(
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        if (utteranceId == UTTERANCE_WA_VOICE_NOTE) {
+                        if (utteranceId == "sachu_pfd_voice") {
+                            try { pfdVoice?.close() } catch (_: Exception) {}
+                            pfdVoice = null
+                            currentAudioFile = null
+                            currentVoiceContact = ""
+                            speak("Audio file generation failed")
+                        } else if (utteranceId == UTTERANCE_WA_VOICE_NOTE) {
                             handleWhatsAppVoiceNoteError("TTS synthesis error code=$errorCode")
                         } else {
                             ttsSpeaking = false
@@ -1107,27 +1162,35 @@ class AndroidBridge(
             return statusJson(false, "Contact name and message are required for a WhatsApp voice note.")
         }
 
-        val cleanDigits = resolveCleanWhatsAppDigits(cleanName)
-        val jid = if (cleanDigits != null) "$cleanDigits@s.whatsapp.net" else ""
-
-        val audioDir = File(context.cacheDir, "sachu_audio").apply { mkdirs() }
-        val outputFile = File(audioDir, "sachu_voice_${System.currentTimeMillis()}.wav").apply {
-            if (!exists()) createNewFile()
-        }
-
-        SachuAccessibilityService.pendingVoiceNoteContact = cleanName
-        SachuAccessibilityService.pendingVoiceNoteAutoSend = true
-
         mainHandler.post {
             val engine = tts
             if (!isTtsReady || engine == null) {
-                pendingWaVoiceQueuedText = cleanMsg
-                pendingWaVoiceFile = outputFile
-                pendingWaVoiceJid = jid
-                pendingWaVoiceContact = cleanName
                 initTtsOnce()
+                speak("Audio file generation failed")
             } else {
-                startVoiceNoteSynthesis(engine, cleanMsg, outputFile, jid, cleanName)
+                try {
+                    val dir = File(context.cacheDir, "sachu_audio").apply { mkdirs() }
+                    val audioFile = File(dir, "sachu_voice_${System.currentTimeMillis()}.wav").apply {
+                        if (!exists()) createNewFile()
+                    }
+                    currentAudioFile = audioFile
+                    currentVoiceContact = cleanName
+
+                    val pfd = ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_WRITE)
+                    pfdVoice = pfd
+
+                    applyHonorificVoiceSettings(engine)
+                    val result = engine.synthesizeToFile(cleanMsg, Bundle(), pfd, "sachu_pfd_voice")
+                    if (result == TextToSpeech.ERROR) {
+                        try { pfd.close() } catch (_: Exception) {}
+                        pfdVoice = null
+                        currentAudioFile = null
+                        currentVoiceContact = ""
+                        speak("Audio file generation failed")
+                    }
+                } catch (e: Exception) {
+                    speak("Audio file generation failed")
+                }
             }
         }
 
