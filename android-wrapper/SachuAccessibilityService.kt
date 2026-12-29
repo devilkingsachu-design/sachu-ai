@@ -451,8 +451,11 @@ class SachuAccessibilityService : AccessibilityService() {
                     return
                 }
 
-                val root = safeRoot()
-                val pkg = root?.packageName?.toString().orEmpty()
+                val root = safeRoot() ?: run {
+                    ensureRunner().postDelayed(this, 350L)
+                    return
+                }
+                val pkg = root.packageName?.toString().orEmpty()
                 if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") {
                     ensureRunner().postDelayed(this, 350L)
                     return
@@ -3846,7 +3849,7 @@ class SachuAccessibilityService : AccessibilityService() {
 
     // --- Node search & heuristic helpers ---
 
-    private fun safeRoot(): AccessibilityNodeInfo? {
+    fun safeRoot(): AccessibilityNodeInfo? {
         return try {
             rootInActiveWindow
         } catch (_: Exception) {
