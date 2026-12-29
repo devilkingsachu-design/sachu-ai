@@ -166,6 +166,70 @@ function cleanDictatedReplyText(raw: string): string {
     .trim();
 }
 
+function stripPronounRecipientSuffix(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\s+to\s+(?:him|her|them)\s*$/i, '')
+    .trim();
+}
+
+/**
+ * Generates an immediate natural contextual reply when Gemini/OpenRouter is offline,
+ * rate-limited, or throws an API error during "reply yourself".
+ */
+export function generateOfflineContextualReply(
+  messageText: string,
+  _senderName?: string,
+  appLabel?: string
+): string {
+  const msg = (messageText || '').trim().toLowerCase();
+  const app = (appLabel || '').trim().toLowerCase();
+
+  if (
+    /\b(photo|photos|image|images|pic|pics|picture|pictures|selfie|camera|sticker|gif|attachment|sent media|📷|🖼️)\b/i.test(
+      msg
+    ) ||
+    /^\d+\s+photos?$/i.test(msg)
+  ) {
+    return 'Thanks for sharing the photos!';
+  }
+
+  if (/\b(video|videos|reel|clip|🎥)\b/i.test(msg)) {
+    return 'Thanks for sharing the video!';
+  }
+
+  if (
+    /^(?:hi+|hello+|hey+|hlo+|yo+|sup+|good\s*(?:morning|afternoon|evening)|gm)\b[!.?]*$/i.test(
+      msg
+    ) ||
+    /\b(?:hi|hello|hey)\s+there\b/i.test(msg)
+  ) {
+    return "Hey! How's it going?";
+  }
+
+  if (/\b(how\s+are\s+you|how\s+r\s+u|hru|what'?s\s+up|wassup|how'?s\s+it\s+going)\b/i.test(msg)) {
+    return "I'm doing good! What's up?";
+  }
+
+  if (/\b(call|free|talk|available|busy)\b/i.test(msg)) {
+    return "Hey, I'm a bit tied up right now. I'll call you back soon.";
+  }
+
+  if (/\b(where|location|reach|coming|on\s+your\s+way)\b/i.test(msg)) {
+    return "On my way, I'll update you shortly!";
+  }
+
+  if (/\b(thanks|thank\s*you|thx|ty)\b/i.test(msg)) {
+    return "You're welcome!";
+  }
+
+  if (app.includes('gmail') || app.includes('mail') || app.includes('outlook')) {
+    return 'Thank you for your email. I have received it and will respond shortly.';
+  }
+
+  return "Got your message! I'll get back to you shortly.";
+}
+
 /**
  * Matches autonomous AI auto-reply commands such as:
  * "Reply yourself", "You reply", "Handle it", "Reply for me",
@@ -175,12 +239,13 @@ export function parseAutonomousAutoReplyCommand(rawInput: string): { target: str
   const cleaned = rawInput
     .trim()
     .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you)\s+/i, '')
     .replace(/[.!?]+$/g, '')
     .trim();
   if (!cleaned) return null;
 
   if (
-    /^(?:you\s+reply|reply\s+(?:it\s+)?yourself|reply\s+for\s+me|auto[\s-]*reply|handle\s+(?:it|this|that)|you\s+handle\s+(?:it|this|that)|respond\s+yourself|answer\s+(?:it\s+)?yourself|you\s+respond|take\s+care\s+of\s+(?:it|this))$/i.test(
+    /^(?:you\s+reply(?:\s+to\s+(?:him|her|them|it|this))?|reply\s+(?:it\s+)?(?:to\s+(?:him|her|them)\s+)?yourself(?:\s+to\s+(?:him|her|them))?|reply\s+(?:to\s+(?:him|her|them)\s+)?for\s+me|auto[\s-]*reply(?:\s+to\s+(?:him|her|them))?|handle\s+(?:it|this|that)|you\s+handle\s+(?:it|this|that)|respond\s+(?:to\s+(?:him|her|them)\s+)?yourself|answer\s+(?:it\s+)?(?:to\s+(?:him|her|them)\s+)?yourself|you\s+respond|take\s+care\s+of\s+(?:it|this))$/i.test(
       cleaned
     )
   ) {
@@ -192,7 +257,7 @@ export function parseAutonomousAutoReplyCommand(rawInput: string): { target: str
     cleaned.match(/^(?:handle|auto[\s-]*reply\s+to)\s+(?:the\s+)?(.+?)(?:\s+(?:message|email|mail|chat|dm|notification))?$/i);
   if (targeted) {
     const target = targeted[1].trim();
-    if (target && !/^(?:it|this|that)$/i.test(target)) {
+    if (target && !/^(?:it|this|that|him|her|them)$/i.test(target)) {
       return { target };
     }
     return { target: '' };
@@ -202,9 +267,9 @@ export function parseAutonomousAutoReplyCommand(rawInput: string): { target: str
 }
 
 /**
- * Matches natural dictated replies to recent notifications across all apps:
+ * Matches natural dictated replies to recent notifications / active WhatsApp contact:
  * "Tell him I will come after 10 minutes", "Reply to Instagram that I'm busy",
- * "Reply that I'm busy", "Say okay".
+ * "Reply that I'm busy", "Reply okay", "Say hi", "Say thanks to him".
  * Keeps the text strictly natural first-person (never adds "Sachu AI speaking").
  * Excludes phone calls, SMS commands, WhatsApp voice notes, and questions like "tell me".
  */
@@ -214,6 +279,7 @@ export function parseDictatedReplyCommand(
   const cleaned = rawInput
     .trim()
     .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you)\s+/i, '')
     .trim();
   if (!cleaned) return null;
 
@@ -224,21 +290,37 @@ export function parseDictatedReplyCommand(
 
   // Never hijack "tell me ..." or "tell a joke/story" or "say what/how/why/something"
   if (
-    /^(?:tell\s+me\b|tell\s+(?:a|an)\s+(?:joke|story|fact|quote)\b|say\s+(?:what|how|why|when|where|who|something\s+about|hello\s+to\s+yourself)\b)/i.test(
+    /^(?:tell\s+me\b|tell\s+(?:a|an)\s+(?:joke|story|fact|quote)\b|say\s+(?:what|how|why|when|where|who|something\s+about|hello\s+to\s+yourself|hi\s+to\s+yourself)\b)/i.test(
       cleaned
     )
   ) {
     return null;
   }
 
+  // "Reply to (him|her|them) [that|saying|with|:] [message]"
+  const replyPronounMatch = cleaned.match(
+    /^reply(?:\s+back)?\s+to\s+(?:him|her|them)(?:\s+(?:that|saying|with)|:)?\s+(.+)$/i
+  );
+  if (replyPronounMatch) {
+    const replyText = cleanDictatedReplyText(replyPronounMatch[1]);
+    if (replyText && !/^(?:yourself|for\s+me)$/i.test(replyText)) {
+      return { target: '', replyText };
+    }
+  }
+
   // "Reply to [App/Sender] (that|saying|with|:) [message]"
   const replyToMatch = cleaned.match(
-    /^reply\s+(?:back\s+)?to\s+(.+?)\s+(?:that|saying|with|:)\s+(.+)$/i
+    /^reply(?:\s+back)?\s+to\s+(.+?)\s+(?:that|saying|with|:)\s+(.+)$/i
   );
   if (replyToMatch) {
     const target = replyToMatch[1].trim();
     const replyText = cleanDictatedReplyText(replyToMatch[2]);
-    if (target && replyText) return { target, replyText };
+    if (target && replyText && !/^(?:yourself|for\s+me)$/i.test(replyText)) {
+      return {
+        target: /^(?:him|her|them)$/i.test(target) ? '' : target,
+        replyText,
+      };
+    }
   }
 
   // "Tell (him|her|them) [that] [message]"
@@ -262,19 +344,47 @@ export function parseDictatedReplyCommand(
     }
   }
 
-  // "Reply (that|saying|with|:) [message]" or "Reply [message]" (skipping "reply yourself")
-  const genericReplyMatch = cleaned.match(/^reply(?:\s+back)?(?:\s+(?:that|saying|with)|:)\s+(.+)$/i);
+  // "Reply (back)? (that|saying|with|:)? [message]" (including short "reply ok", "reply hi", "reply thanks")
+  const genericReplyMatch = cleaned.match(
+    /^reply(?:\s+back)?(?:\s+(?:that|saying|with)|:)?\s+(.+)$/i
+  );
   if (genericReplyMatch) {
-    const replyText = cleanDictatedReplyText(genericReplyMatch[1]);
-    if (replyText && !/^(?:yourself|for\s+me)$/i.test(replyText)) {
+    const rawCandidate = stripPronounRecipientSuffix(genericReplyMatch[1]);
+    const replyText = cleanDictatedReplyText(rawCandidate);
+    if (
+      replyText &&
+      !/^(?:yourself|for\s+me|to\s+(?:him|her|them|it|this))$/i.test(replyText) &&
+      !/\byourself$/i.test(replyText)
+    ) {
       return { target: '', replyText };
     }
   }
 
-  // "Say [short/natural reply]"
+  // "Say [short/natural reply] to (him|her|them)" -> target: '', replyText: msg
+  const sayPronounMatch = cleaned.match(/^say\s+(.+?)\s+to\s+(?:him|her|them)[.!?]*$/i);
+  if (sayPronounMatch) {
+    const replyText = cleanDictatedReplyText(sayPronounMatch[1]);
+    if (replyText) return { target: '', replyText };
+  }
+
+  // "Say [msg] to [Contact/App]" -> target: Contact, replyText: msg
+  const sayToNamedMatch = cleaned.match(/^say\s+(.+?)\s+to\s+([a-zA-Z0-9._\s]{1,30}?)[.!?]*$/i);
+  if (sayToNamedMatch) {
+    const replyText = cleanDictatedReplyText(sayToNamedMatch[1]);
+    const target = sayToNamedMatch[2].trim();
+    if (
+      replyText &&
+      target &&
+      !/^(?:yourself|me|us|everyone|everybody)$/i.test(target)
+    ) {
+      return { target, replyText };
+    }
+  }
+
+  // "Say [short/natural reply]" -> target: '', replyText: msg
   const sayMatch = cleaned.match(/^say\s+(.+)$/i);
   if (sayMatch) {
-    const replyText = cleanDictatedReplyText(sayMatch[1]);
+    const replyText = cleanDictatedReplyText(stripPronounRecipientSuffix(sayMatch[1]));
     if (replyText) return { target: '', replyText };
   }
 
@@ -783,11 +893,13 @@ export async function routeAutonomousCommand(
       }
     }
 
-    const senderName = (latest.senderName || latest.title || '').trim();
-    const appLabel = (latest.appLabel || latest.app || '').trim();
+    const sessionContact = loadSessionEntities().lastContactName?.trim() || '';
+    const resolvedTarget = autoReplyCmd.target.trim() || (!latest.senderName ? sessionContact : '');
+    const senderName = (latest.senderName || latest.title || resolvedTarget || '').trim();
+    const appLabel = (latest.appLabel || latest.app || (senderName ? 'WhatsApp' : '')).trim();
     const messageText = (latest.messageText || latest.text || '').trim();
 
-    if (!bridge?.replyToUniversalNotification) {
+    if (!bridge?.replyToUniversalNotification && !bridge?.sendWhatsAppText) {
       return {
         handled: true,
         reply: `Universal auto-reply runs natively inside the Android APK with Notification Listener enabled, ${label}.`,
@@ -797,44 +909,104 @@ export async function routeAutonomousCommand(
     if (!senderName && !appLabel && !messageText) {
       return {
         handled: true,
-        reply: `No incoming notification is queued to reply to right now, ${label}.`,
+        reply: `No incoming notification or active contact is queued to reply to right now, ${label}.`,
       };
+    }
+
+    if (senderName) {
+      saveSessionEntities({ lastContactName: senderName });
     }
 
     return {
       handled: false,
       autoReplyRequest: {
-        target: autoReplyCmd.target,
+        target: autoReplyCmd.target || (latest.senderName ? '' : sessionContact),
         senderName: senderName || 'Unknown sender',
-        appLabel: appLabel || 'App',
+        appLabel: appLabel || 'WhatsApp',
         messageText,
       },
     };
   }
 
-  // 0a2c. Natural Dictated Reply ("Tell him I will come after 10 minutes", "Reply to Instagram that I'm busy", "Say okay")
+  // 0a2c. Natural Dictated Reply ("Say hi", "Say thanks to him", "Tell him I will come after 10 minutes", "Reply okay")
   const dictatedReply = parseDictatedReplyCommand(input);
   if (dictatedReply) {
     const label = formatHonorificLabel(getStoredHonorific());
-    if (!bridge?.replyToUniversalNotification) {
+    let latest: LastIncomingNotification = {};
+    if (bridge?.getLastIncomingNotificationJson) {
+      latest = safeParseJson<LastIncomingNotification>(bridge.getLastIncomingNotificationJson(), {});
+    }
+    const sessionContact = loadSessionEntities().lastContactName?.trim() || '';
+    const hasActiveTarget = Boolean(
+      dictatedReply.target.trim() ||
+        latest.senderName ||
+        latest.title ||
+        latest.appLabel ||
+        sessionContact
+    );
+
+    if (!bridge?.replyToUniversalNotification && !bridge?.sendWhatsAppText) {
+      if (!hasActiveTarget) {
+        return { handled: false };
+      }
       return {
         handled: true,
         reply: `Notification replies run natively inside the Android APK with Notification Listener enabled, ${label}.`,
       };
     }
-    const rawRes = bridge.replyToUniversalNotification(dictatedReply.target, dictatedReply.replyText);
-    const parsed = safeParseJson<UniversalReplyBridgeResult>(rawRes, {});
-    if (parsed.ok === true) {
-      const sender = (parsed.senderName || dictatedReply.target || 'them').trim();
-      const app = (parsed.appLabel || 'the app').trim();
+
+    if (!hasActiveTarget) {
       return {
         handled: true,
-        reply: `Replied to ${sender} on ${app}, ${label}.`,
+        reply: `No incoming notification or active contact is available to reply to right now, ${label}.`,
       };
     }
+
+    const effectiveTarget =
+      dictatedReply.target.trim() || (latest.senderName || latest.title ? '' : sessionContact);
+
+    if (bridge?.replyToUniversalNotification) {
+      const rawRes = bridge.replyToUniversalNotification(effectiveTarget, dictatedReply.replyText);
+      const parsed = safeParseJson<UniversalReplyBridgeResult>(rawRes, {});
+      if (parsed.ok === true) {
+        const sender = (parsed.senderName || effectiveTarget || sessionContact || 'them').trim();
+        const app = (parsed.appLabel || 'WhatsApp').trim();
+        if (sender && sender !== 'them') {
+          saveSessionEntities({ lastContactName: sender });
+        }
+        return {
+          handled: true,
+          reply: `Replied "${dictatedReply.replyText}" to ${sender} on ${app}, ${label}.`,
+        };
+      }
+    }
+
+    const fallbackContact =
+      dictatedReply.target.trim() ||
+      (latest.senderName || latest.title || '').trim() ||
+      sessionContact;
+    if (fallbackContact && bridge?.sendWhatsAppText) {
+      const waRaw = bridge.sendWhatsAppText(fallbackContact, dictatedReply.replyText);
+      const waStatus = parseActionStatus(
+        waRaw,
+        `Unable to send WhatsApp reply to ${fallbackContact}.`
+      );
+      if (waStatus.ok) {
+        saveSessionEntities({ lastContactName: fallbackContact });
+        return {
+          handled: true,
+          reply: `Sending "${dictatedReply.replyText}" to ${fallbackContact} on WhatsApp, ${label}.`,
+        };
+      }
+      return {
+        handled: true,
+        reply: waStatus.message,
+      };
+    }
+
     return {
       handled: true,
-      reply: parsed.message || parsed.error || `Unable to send that reply, ${label}.`,
+      reply: `Unable to send that reply right now, ${label}.`,
     };
   }
 

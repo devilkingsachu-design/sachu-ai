@@ -1017,6 +1017,86 @@ class AndroidBridge(
         return statusJson(true, "Synthesizing voice message for $cleanName.")
     }
 
+    @JavascriptInterface
+    fun sendWhatsAppText(contactName: String, message: String): String {
+        if (!isMasterPowerOn(context)) {
+            return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        }
+        if (isDeviceLocked(context)) {
+            emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
+            return statusJson(false, LOCKED_ERROR_MESSAGE)
+        }
+        val (ok, detail) = sendWhatsAppTextInternal(contactName, message)
+        return statusJson(ok, detail)
+    }
+
+    private fun sendWhatsAppTextInternal(contactName: String, message: String): Pair<Boolean, String> {
+        val cleanName = contactName.trim()
+        val cleanMsg = message.trim()
+        if (cleanMsg.isEmpty()) {
+            return false to "Reply message cannot be empty."
+        }
+
+        // First try cached incoming notification if no phone number was specified
+        if (cleanName.isNotEmpty()) {
+            val isNumericInput = cleanName.any { it.isDigit() } && !cleanName.any { it.isLetter() }
+            val resolvedNumber = if (isNumericInput) {
+                normalizeSinglePhoneNumber(cleanName)
+            } else if (hasPermission(Manifest.permission.READ_CONTACTS)) {
+                resolveContactNumber(cleanName)
+            } else {
+                null
+            }
+
+            if (resolvedNumber != null) {
+                val rawDigits = resolvedNumber.replace(Regex("[^0-9]"), "")
+                val cleanDigits = when {
+                    rawDigits.length == 10 -> "91$rawDigits"
+                    rawDigits.length == 11 && rawDigits.startsWith("0") -> "91${rawDigits.drop(1)}"
+                    else -> rawDigits
+                }
+                if (cleanDigits.length in 10..15) {
+                    val targetPkg = when {
+                        context.packageManager.getLaunchIntentForPackage("com.whatsapp") != null -> "com.whatsapp"
+                        context.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b") != null -> "com.whatsapp.w4b"
+                        else -> "com.whatsapp"
+                    }
+                    SachuAccessibilityService.armWhatsAppAutoSend(15_000L, cleanMsg)
+                    return try {
+                        val waUri = Uri.parse(
+                            "https://api.whatsapp.com/send?phone=$cleanDigits&text=${Uri.encode(cleanMsg)}"
+                        )
+                        val waIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
+                            setPackage(targetPkg)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(waIntent)
+                        true to "Launched WhatsApp for $cleanName and queued send."
+                    } catch (e: Exception) {
+                        SachuAccessibilityService.pendingWhatsAppAutoSend = false
+                        SachuAccessibilityService.pendingWhatsAppAutoSendText = ""
+                        false to "Unable to open WhatsApp for $cleanName: ${e.message}"
+                    }
+                }
+            }
+        }
+
+        // Secondary backup: check notification listener if contact wasn't found in Contacts (e.g., group chat or unsaved sender)
+        val listener = SachuNotificationListenerService.instance
+        if (listener != null) {
+            val res = listener.replyToUniversalNotification(cleanName.ifEmpty { null }, cleanMsg)
+            if (res.ok) {
+                return true to res.detail
+            }
+        }
+
+        return if (cleanName.isEmpty()) {
+            false to "No contact name or incoming notification was available to reply to."
+        } else {
+            false to "Could not find a saved WhatsApp number or active notification for $cleanName."
+        }
+    }
+
     private fun speakInternal(
         cleaned: String,
         queueMode: Int = TextToSpeech.QUEUE_FLUSH,
@@ -2466,16 +2546,54 @@ class AndroidBridge(
     fun replyToUniversalNotification(targetSenderOrApp: String?, replyText: String): String {
         if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
         val service = SachuNotificationListenerService.instance
-            ?: return statusJson(false, "Notification Listener is not enabled.")
-        val result = service.replyToUniversalNotification(targetSenderOrApp, replyText)
-        return JSONObject().apply {
-            put("ok", result.ok)
-            put("senderName", result.senderName)
-            put("appLabel", result.appLabel)
-            put("messageText", result.messageText)
-            put("mode", result.mode)
-            put("message", result.detail)
-        }.toString()
+        val result = service?.replyToUniversalNotification(targetSenderOrApp, replyText)
+        if (result != null && result.ok) {
+            return JSONObject().apply {
+                put("ok", true)
+                put("senderName", result.senderName)
+                put("appLabel", result.appLabel)
+                put("messageText", result.messageText)
+                put("mode", result.mode)
+                put("message", result.detail)
+            }.toString()
+        }
+
+        // Channel 2 guaranteed WhatsApp fallback when RemoteInput/contentIntent is unavailable, stale, or listener unbound
+        val fallbackContact = targetSenderOrApp
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("whatsapp", ignoreCase = true) }
+            ?: result?.senderName?.trim().orEmpty()
+        val isWhatsAppTarget = result == null ||
+            result.appLabel.isEmpty() ||
+            result.appLabel.contains("whatsapp", ignoreCase = true) ||
+            targetSenderOrApp.orEmpty().contains("whatsapp", ignoreCase = true)
+
+        if (fallbackContact.isNotEmpty() && isWhatsAppTarget && !isDeviceLocked(context)) {
+            val (waOk, waDetail) = sendWhatsAppTextInternal(fallbackContact, replyText)
+            if (waOk) {
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("senderName", fallbackContact)
+                    put("appLabel", "WhatsApp")
+                    put("messageText", result?.messageText.orEmpty())
+                    put("mode", "whatsapp_intent_fallback")
+                    put("message", waDetail)
+                }.toString()
+            }
+        }
+
+        if (result != null) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("senderName", result.senderName)
+                put("appLabel", result.appLabel)
+                put("messageText", result.messageText)
+                put("mode", result.mode)
+                put("message", result.detail)
+            }.toString()
+        }
+
+        return statusJson(false, "Notification Listener is not enabled and no WhatsApp fallback contact was resolved.")
     }
 
     @JavascriptInterface

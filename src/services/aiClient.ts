@@ -20,7 +20,7 @@ import type {
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const GEMINI_FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'] as const;
+const GEMINI_FALLBACK_MODELS = ['gemini-3-flash', 'gemini-3.5-flash-lite'] as const;
 
 export const PREVIEW_PROXY_INFO_NOTE =
   'Gemini key saved (AI Studio preview blocks direct Google API calls; works natively in APK or use OpenRouter in preview).';
@@ -32,6 +32,13 @@ export function isProxyGenerationDisabled(message: string): boolean {
 export function isGeminiOverloadError(status: number, message: string): boolean {
   if (status === 503 || status === 429) return true;
   return /\b(503|429|high demand|overloaded|resource_exhausted|rate limit|quota|temporarily unavailable|service unavailable|try again later|busy)\b/i.test(
+    message
+  );
+}
+
+export function isGeminiModelUnavailableError(status: number, message: string): boolean {
+  if (status === 404) return true;
+  return /\b(404|not_found|no longer available|not found for api version|is not supported for generatecontent|deprecated|retired)\b/i.test(
     message
   );
 }
@@ -85,7 +92,9 @@ export function loadStoredSettings(): StoredSettings {
 
   const rawModel = localStorage.getItem(STORAGE_KEYS.GEMINI_MODEL);
   const geminiModel: GeminiModelId =
-    rawModel === 'gemini-3.5-flash' || rawModel === 'gemini-3.5-flash-lite'
+    rawModel === 'gemini-3-flash' ||
+    rawModel === 'gemini-3.5-flash' ||
+    rawModel === 'gemini-3.5-flash-lite'
       ? rawModel
       : DEFAULT_GEMINI_MODEL;
 
@@ -368,16 +377,17 @@ async function postGeminiWithFallback(
     }
 
     const overload = isGeminiOverloadError(res.status, msg);
-    if (overload) {
-      sawOnlyOverload = true;
-      // Immediately retry with the next fallback model in chain
+    const unavailable = isGeminiModelUnavailableError(res.status, msg);
+    if (overload || unavailable) {
+      if (overload) sawOnlyOverload = true;
+      // Immediately retry with the next fallback model in chain (`gemini-3.5-flash-lite`)
       if (i < models.length - 1) {
         continue;
       }
-      return { ...res, modelUsed: modelId, allBusy: true };
+      return { ...res, modelUsed: modelId, allBusy: overload };
     }
 
-    // Non-overload error (e.g., invalid key / bad request) stops chain immediately
+    // Non-recoverable error (e.g., invalid API key) stops chain immediately
     return { ...res, modelUsed: modelId, allBusy: false };
   }
 
@@ -406,8 +416,7 @@ export async function validateApiKey(
 
   try {
     if (provider === 'gemini') {
-      const url = `${GEMINI_API_BASE}/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(trimmedKey)}`;
-      const res = await postGeminiJson(url, {
+      const res = await postGeminiWithFallback(trimmedKey, geminiModel, {
         contents: [{ parts: [{ text: 'Reply OK' }] }],
       });
 
@@ -426,7 +435,7 @@ export async function validateApiKey(
         };
       }
 
-      return { ok: true, message: `Verified with ${geminiModel}.` };
+      return { ok: true, message: `Verified with ${res.modelUsed}.` };
     }
 
     const response = await fetch(OPENROUTER_API_URL, {

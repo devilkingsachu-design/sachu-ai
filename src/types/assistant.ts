@@ -1,6 +1,6 @@
 export type AIProvider = 'gemini' | 'openrouter';
 
-export type GeminiModelId = 'gemini-3.5-flash-lite' | 'gemini-3.5-flash';
+export type GeminiModelId = 'gemini-3-flash' | 'gemini-3.5-flash-lite' | 'gemini-3.5-flash';
 
 export type UserHonorific = 'sir' | "ma'am";
 
@@ -315,6 +315,7 @@ export interface AndroidBridgeAPI {
   sendSms?: (number: string, body: string) => string;
   getContactsJson?: () => string;
   callContact?: (numberOrName: string) => string;
+  sendWhatsAppText?: (contactName: string, message: string) => string;
   sendWhatsAppVoiceNote?: (contactName: string, spokenMessage: string) => string;
   startAutonomousOrder?: (platform: string, query: string) => string;
   startTravelBooking?: (

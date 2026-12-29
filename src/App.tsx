@@ -41,6 +41,7 @@ import {
   OFFLINE_FALLBACK_MESSAGE,
   buildDailyBriefing,
   executeConfirmedAction,
+  generateOfflineContextualReply,
   isDeviceOnline,
   routeAutonomousCommand,
 } from './services/agentRouter';
@@ -55,6 +56,7 @@ import {
 import {
   extractAndRememberEntities,
   formatSessionEntitiesContext,
+  loadSessionEntities,
   saveSessionEntities,
 } from './services/sessionMemory';
 import { executeRoutineMacro } from './services/routines';
@@ -1022,10 +1024,6 @@ export default function App() {
           if (routed.autoReplyRequest) {
             const { target, senderName, appLabel, messageText } = routed.autoReplyRequest;
             const label = currentSettings.honorific === "ma'am" ? "Ma'am" : 'Sir';
-            if (!online) {
-              speakAndAppend(OFFLINE_FALLBACK_MESSAGE);
-              return;
-            }
             const lowerApp = appLabel.toLowerCase();
             const isEmail = lowerApp.includes('gmail') || lowerApp.includes('mail') || lowerApp.includes('outlook');
             const activeMode = routineModeRef.current;
@@ -1041,30 +1039,37 @@ export default function App() {
                     ? 'The user is currently in Sleep Mode (resting/asleep).'
                     : 'The user is currently in Normal Mode.';
 
-            const draftPrompt = [
-              `Draft ONLY the reply message text to send on ${appLabel} to ${senderName}.`,
-              `Incoming message: "${messageText || '(no body preview)'}"`,
-              modeContext,
-              toneRule,
-              'Use any relevant facts from your Long-Term Memory Vault automatically if helpful.',
-              'Write in first-person as the user (do NOT say "Sachu AI speaking").',
-              'Return ONLY the exact reply text with no quotes, no labels, and no extra commentary.',
-            ].join('\n');
+            let generatedReply = '';
+            if (online) {
+              const draftPrompt = [
+                `Draft ONLY the reply message text to send on ${appLabel} to ${senderName}.`,
+                `Incoming message: "${messageText || '(no body preview)'}"`,
+                modeContext,
+                toneRule,
+                'Use any relevant facts from your Long-Term Memory Vault automatically if helpful.',
+                'Write in first-person as the user (do NOT say "Sachu AI speaking").',
+                'Return ONLY the exact reply text with no quotes, no labels, and no extra commentary.',
+              ].join('\n');
 
-            const rawDraft = await sendAssistantMessage({
-              settings: currentSettings,
-              history: [],
-              prompt: draftPrompt,
-            });
-            const generatedReply = rawDraft
-              .trim()
-              .replace(/^["'“”]+|["'“”]+$/g, '')
-              .replace(/^(?:reply|message)\s*:\s*/i, '')
-              .trim();
+              try {
+                const rawDraft = await sendAssistantMessage({
+                  settings: currentSettings,
+                  history: [],
+                  prompt: draftPrompt,
+                });
+                generatedReply = rawDraft
+                  .trim()
+                  .replace(/^["'“”]+|["'“”]+$/g, '')
+                  .replace(/^(?:reply|message)\s*:\s*/i, '')
+                  .trim();
+              } catch {
+                // Never abort sending if cloud Gemini/OpenRouter fails or is rate-limited
+                generatedReply = '';
+              }
+            }
 
             if (!generatedReply) {
-              speakAndAppend(`I could not generate a reply for ${senderName}, ${label}.`);
-              return;
+              generatedReply = generateOfflineContextualReply(messageText, senderName, appLabel);
             }
 
             const rawResult = window.AndroidBridge?.replyToUniversalNotification?.(target, generatedReply);
@@ -1080,15 +1085,41 @@ export default function App() {
             if (parsedResult.ok === true) {
               const resolvedSender = (parsedResult.senderName || senderName).trim();
               const resolvedApp = (parsedResult.appLabel || appLabel).trim();
+              if (resolvedSender && resolvedSender !== 'Unknown sender') {
+                saveSessionEntities({ lastContactName: resolvedSender });
+              }
               speakAndAppend(
                 `I have replied to ${resolvedSender} on ${resolvedApp} saying: '${generatedReply}', ${label}.`
               );
-            } else {
-              speakAndAppend(
-                parsedResult.message ||
-                  `Unable to send the drafted reply to ${senderName} on ${appLabel}, ${label}.`
-              );
+              return;
             }
+
+            const fallbackContact =
+              target.trim() ||
+              (senderName && senderName !== 'Unknown sender' ? senderName : '') ||
+              loadSessionEntities().lastContactName?.trim() ||
+              '';
+            if (fallbackContact && window.AndroidBridge?.sendWhatsAppText) {
+              const waRaw = window.AndroidBridge.sendWhatsAppText(fallbackContact, generatedReply);
+              let waParsed: { ok?: boolean; message?: string } = {};
+              try {
+                waParsed = JSON.parse(waRaw) as typeof waParsed;
+              } catch {
+                waParsed = {};
+              }
+              if (waParsed.ok === true) {
+                saveSessionEntities({ lastContactName: fallbackContact });
+                speakAndAppend(
+                  `Sending '${generatedReply}' to ${fallbackContact} on WhatsApp, ${label}.`
+                );
+                return;
+              }
+            }
+
+            speakAndAppend(
+              parsedResult.message ||
+                `Unable to send the reply to ${senderName} on ${appLabel}, ${label}.`
+            );
             return;
           }
           if (routed.catchUpRequest) {

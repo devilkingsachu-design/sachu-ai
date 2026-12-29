@@ -59,9 +59,14 @@ class SachuAccessibilityService : AccessibilityService() {
         @Volatile
         var pendingWhatsAppAutoSendExpiryMs: Long = 0L
 
-        fun armWhatsAppAutoSend(timeoutMs: Long = 20_000L) {
+        @Volatile
+        var pendingWhatsAppAutoSendText: String = ""
+
+        fun armWhatsAppAutoSend(timeoutMs: Long = 20_000L, prefillText: String = "") {
             pendingWhatsAppAutoSend = true
             pendingWhatsAppAutoSendExpiryMs = System.currentTimeMillis() + timeoutMs
+            pendingWhatsAppAutoSendText = prefillText.trim()
+            instance?.scheduleWhatsAppAutoSendPoll()
         }
 
         private val SENSITIVE_KEYWORDS = listOf(
@@ -220,27 +225,74 @@ class SachuAccessibilityService : AccessibilityService() {
         if (pendingWhatsAppAutoSend) {
             if (System.currentTimeMillis() > pendingWhatsAppAutoSendExpiryMs) {
                 pendingWhatsAppAutoSend = false
+                pendingWhatsAppAutoSendText = ""
                 return
             }
             val eventPkg = event?.packageName?.toString().orEmpty()
             if (eventPkg == "com.whatsapp" || eventPkg == "com.whatsapp.w4b") {
                 val root = safeRoot() ?: return
-                val rootPkg = root.packageName?.toString().orEmpty()
-                if (rootPkg != "com.whatsapp" && rootPkg != "com.whatsapp.w4b") return
-                val sendBtn = findMatchingActionNode(
-                    root,
-                    terms = listOf("send"),
-                    idHints = listOf(":id/send", "send_button", "fab"),
-                    excludeTerms = listOf("voice", "emoji", "sticker", "search", "mic", "record")
-                )
-                if (sendBtn != null) {
-                    // Reset before clicking to prevent duplicate sends across rapid events
-                    pendingWhatsAppAutoSend = false
-                    pendingWhatsAppAutoSendExpiryMs = 0L
-                    clickNodeOrAncestor(sendBtn)
+                tryAutoClickWhatsAppSend(root)
+            }
+        }
+    }
+
+    private fun tryAutoClickWhatsAppSend(root: AccessibilityNodeInfo): Boolean {
+        val rootPkg = root.packageName?.toString().orEmpty()
+        if (rootPkg != "com.whatsapp" && rootPkg != "com.whatsapp.w4b") return false
+
+        val sendBtn = findMatchingActionNode(
+            root = root,
+            terms = listOf("send"),
+            idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "send_button", "fab"),
+            excludeTerms = listOf("voice", "emoji", "sticker", "search", "mic", "record")
+        )
+        if (sendBtn != null) {
+            pendingWhatsAppAutoSend = false
+            pendingWhatsAppAutoSendExpiryMs = 0L
+            pendingWhatsAppAutoSendText = ""
+            val clicked = clickNodeOrAncestor(sendBtn)
+            if (!clicked) {
+                sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            return true
+        }
+
+        val fallbackText = pendingWhatsAppAutoSendText
+        if (fallbackText.isNotEmpty()) {
+            val editNode = findEditableNode(root)
+            if (editNode != null) {
+                val existing = editNode.text?.toString()?.trim().orEmpty()
+                val hint = editNode.hintText?.toString()?.trim().orEmpty()
+                if (existing.isEmpty() || existing.equals(hint, ignoreCase = true)) {
+                    val args = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, fallbackText)
+                    }
+                    editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
                 }
             }
         }
+        return false
+    }
+
+    fun scheduleWhatsAppAutoSendPoll() {
+        ensureRunner().postDelayed(object : Runnable {
+            override fun run() {
+                if (!pendingWhatsAppAutoSend) return
+                if (!AndroidBridge.isMasterPowerOn(this@SachuAccessibilityService) ||
+                    AndroidBridge.isDeviceLocked(this@SachuAccessibilityService) ||
+                    System.currentTimeMillis() > pendingWhatsAppAutoSendExpiryMs
+                ) {
+                    pendingWhatsAppAutoSend = false
+                    pendingWhatsAppAutoSendText = ""
+                    return
+                }
+                val root = safeRoot()
+                if (root != null && tryAutoClickWhatsAppSend(root)) {
+                    return
+                }
+                ensureRunner().postDelayed(this, 350L)
+            }
+        }, 450L)
     }
 
     override fun onInterrupt() {
@@ -2715,7 +2767,7 @@ class SachuAccessibilityService : AccessibilityService() {
                 val sendBtn = findMatchingActionNode(
                     root = postPasteRoot,
                     terms = listOf("send", "reply"),
-                    idHints = listOf(":id/send", "send_button", "send_btn", "btn_send", "action_send"),
+                    idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "send_button", "send_btn", "btn_send", "action_send"),
                     excludeTerms = listOf("voice", "emoji", "sticker", "search", "forward", "reply all", "send file")
                 )
 

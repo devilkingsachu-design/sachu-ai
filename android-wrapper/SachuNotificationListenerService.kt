@@ -556,7 +556,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         val action = entry.replyAction
         val input = entry.remoteInput
         if (action?.actionIntent != null && input != null) {
-            return try {
+            val remoteResult = try {
                 val fillInIntent = Intent()
                 val bundle = Bundle()
                 bundle.putCharSequence(input.resultKey, cleanReply)
@@ -570,15 +570,11 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                     mode = "remote_input",
                     detail = "Sent direct reply to ${entry.senderName} on ${entry.appLabel}."
                 )
-            } catch (e: Exception) {
-                ReplyDispatchResult(
-                    ok = false,
-                    senderName = entry.senderName,
-                    appLabel = entry.appLabel,
-                    messageText = entry.messageText,
-                    mode = "remote_input",
-                    detail = e.message ?: "RemoteInput dispatch failed."
-                )
+            } catch (_: Exception) {
+                null
+            }
+            if (remoteResult != null) {
+                return remoteResult
             }
         }
 
@@ -587,6 +583,9 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         val accessibility = SachuAccessibilityService.instance
         if (contentIntent != null && accessibility != null) {
             return try {
+                if (entry.packageName == "com.whatsapp" || entry.packageName == "com.whatsapp.w4b") {
+                    SachuAccessibilityService.armWhatsAppAutoSend(15_000L, cleanReply)
+                }
                 contentIntent.send()
                 accessibility.pasteAndSendReplyInCurrentThreadAsync(cleanReply, entry.appLabel)
                 ReplyDispatchResult(

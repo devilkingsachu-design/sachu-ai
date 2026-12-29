@@ -68,12 +68,17 @@ export function buildSystemPrompt(honorific: 'sir' | "ma'am" = getStoredHonorifi
   return `${BRANDING.SYSTEM_PROMPT} Always address the user respectfully as "${label}" in your responses (matching a refined JARVIS/Sachu AI assistant style). When speaking on the user's behalf in phone call relays or third-person scripts, say "${label}" and use the pronoun "${pronoun}" (for example: "Hello, this is Sachu AI speaking. ${label} wanted me to inform you that ${pronoun} ...").`;
 }
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3-flash';
 
 export const GEMINI_MODELS = [
   {
+    id: 'gemini-3-flash',
+    label: 'Gemini 3 Flash (Primary - Auto Fallback)',
+    description: 'Primary fast multimodal model with automatic Gemini 3.5 Flash-Lite fallback.',
+  },
+  {
     id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash-Lite (Recommended - Fast & Active)',
+    label: 'Gemini 3.5 Flash-Lite (Fast & Active Fallback)',
     description: 'Active low-latency multimodal engine with minimal token footprint.',
   },
   {
