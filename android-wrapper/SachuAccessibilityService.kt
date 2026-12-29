@@ -8,6 +8,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.media.AudioDeviceInfo
@@ -23,12 +24,15 @@ import android.provider.MediaStore
 import android.telephony.PhoneStateListener
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
+import android.util.Base64
 import android.util.Log
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -1758,23 +1762,34 @@ class SachuAccessibilityService : AccessibilityService() {
             }
             startActivity(callIntent)
 
-            // Immediately force speakerphone ON via AudioManager (MODE_IN_COMMUNICATION + isSpeakerphoneOn)
+            // Immediately force speakerphone ON and mute OFF via AudioManager
             enableSpeakerphone(audioManager)
 
-            val timerRegex = Regex("\\b\\d{2}:\\d{2}\\b")
+            val pendingStateRegex = Regex("\\b(calling|dialing|ringing)\\b", RegexOption.IGNORE_CASE)
+            val exactTimerRegex = Regex("^\\d{1,2}:\\d{2}$")
             var clickedDialerSpeaker = false
-            val deadline = System.currentTimeMillis() + 25_000L
+            var clickedUnmute = false
+            val deadline = System.currentTimeMillis() + 35_000L
             while (System.currentTimeMillis() < deadline) {
-                if (isPlanCancelled(planId)) return false to "Call relay cancelled."
+                if (isPlanCancelled(planId)) {
+                    AndroidBridge.stopSpeakingFromService(this)
+                    return false to "Call relay cancelled."
+                }
                 if (endedEarly.get()) {
-                    return false to "Call to $displayName ended before the message could be delivered."
+                    AndroidBridge.stopSpeakingFromService(this)
+                    val honorificLabel = if (honorific.equals("Ma'am", true) || honorific.equals("maam", true)) "Ma'am" else "Sir"
+                    val unanswered = "Call went unanswered, $honorificLabel."
+                    AndroidBridge.speakFromService(this, unanswered)
+                    return false to unanswered
                 }
                 enableSpeakerphone(audioManager)
 
                 val root = safeRoot()
                 if (root != null) {
-                    val hasTimer = findNodeMatchingRegex(root, timerRegex)
-                    if (hasTimer) {
+                    val stillPending = findNodeMatchingRegex(root, pendingStateRegex)
+                    val hasActiveTimer = findNodeWithExactTrimmedRegex(root, exactTimerRegex)
+                    // STRICT GATE: Only confirm answered when Calling/Dialing/Ringing are gone AND active timer (00:01 / 0:01) is visible
+                    if (!stillPending && hasActiveTimer) {
                         answered.set(true)
                         break
                     }
@@ -1792,19 +1807,51 @@ class SachuAccessibilityService : AccessibilityService() {
                             clickedDialerSpeaker = true
                         }
                     }
+                    // Ensure dialer Mute is OFF if accidentally engaged
+                    if (!clickedUnmute) {
+                        val muteBtn = findMatchingActionNode(
+                            root,
+                            terms = listOf("mute"),
+                            idHints = listOf("muteButton", "mute"),
+                            excludeTerms = listOf("unmute", "speaker", "end", "hang")
+                        )
+                        if (muteBtn != null && isNodeOrAncestorSelected(muteBtn)) {
+                            clickedUnmute = clickNodeOrAncestor(muteBtn)
+                        }
+                    }
                 }
-                if (!sleepCancellable(500L, planId)) return false to "Call relay cancelled."
+                if (!sleepCancellable(500L, planId)) {
+                    AndroidBridge.stopSpeakingFromService(this)
+                    return false to "Call relay cancelled."
+                }
             }
 
             if (!answered.get()) {
-                val alert = "The call to $displayName was not answered within 25 seconds."
+                AndroidBridge.stopSpeakingFromService(this)
+                val honorificLabel = if (honorific.equals("Ma'am", true) || honorific.equals("maam", true)) "Ma'am" else "Sir"
+                val alert = "Call went unanswered, $honorificLabel."
                 AndroidBridge.speakFromService(this, alert)
                 return false to alert
             }
 
-            // Wait 1.5s after active timer appears, ensure speakerphone ON, and speak immediately at max volume
-            if (!sleepCancellable(1500L, planId)) return false to "Call relay cancelled."
+            // Wait 1.2s after active call timer (00:01/00:02) is strictly confirmed, verify Speakerphone ON & Mute OFF, then speak
+            if (!sleepCancellable(1200L, planId)) {
+                AndroidBridge.stopSpeakingFromService(this)
+                return false to "Call relay cancelled."
+            }
             enableSpeakerphone(audioManager)
+            val finalRoot = safeRoot()
+            if (finalRoot != null) {
+                val muteBtn = findMatchingActionNode(
+                    finalRoot,
+                    terms = listOf("mute"),
+                    idHints = listOf("muteButton", "mute"),
+                    excludeTerms = listOf("unmute", "speaker", "end", "hang")
+                )
+                if (muteBtn != null && isNodeOrAncestorSelected(muteBtn)) {
+                    clickNodeOrAncestor(muteBtn)
+                }
+            }
             AndroidBridge.speakRelayAtMaxVolume(this, cleanMsg)
             true to "Connected to $displayName on speakerphone and delivered your message."
         } catch (e: Exception) {
@@ -1827,6 +1874,19 @@ class SachuAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun findNodeWithExactTrimmedRegex(node: AccessibilityNodeInfo?, regex: Regex, depth: Int = 0): Boolean {
+        if (node == null || depth > 22 || !node.isVisibleToUser) return false
+        val txt = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        if ((txt.isNotEmpty() && regex.matches(txt)) || (desc.isNotEmpty() && regex.matches(desc))) {
+            return true
+        }
+        for (i in 0 until node.childCount) {
+            if (findNodeWithExactTrimmedRegex(node.getChild(i), regex, depth + 1)) return true
+        }
+        return false
+    }
+
     private fun isNodeOrAncestorSelected(node: AccessibilityNodeInfo?): Boolean {
         var cursor = node
         var depth = 0
@@ -1842,6 +1902,7 @@ class SachuAccessibilityService : AccessibilityService() {
         if (audioManager == null) return
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            audioManager.isMicrophoneMute = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val speaker = audioManager.availableCommunicationDevices
                     .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
@@ -1906,6 +1967,64 @@ class SachuAccessibilityService : AccessibilityService() {
             if (findNodeMatchingRegex(node.getChild(i), regex, depth + 1)) return true
         }
         return false
+    }
+
+    /**
+     * Captures the active screen's UI node hierarchy plus an optional downscaled JPEG screenshot
+     * (Android 11+ / API 30+) for Instant Screen Vision (`ANALYZE_CURRENT_SCREEN`).
+     */
+    fun captureScreenSnapshot(callback: (screenNodesJson: String, imageBase64: String?) -> Unit) {
+        val nodesJson = getScreenNodesJson()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            callback(nodesJson, null)
+            return
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val base64 = try {
+                            val hwBuffer = screenshot.hardwareBuffer
+                            val colorSpace = screenshot.colorSpace
+                            val wrapped = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
+                            val software = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                            hwBuffer.close()
+                            if (software != null) {
+                                val maxW = 720
+                                val scaled = if (software.width > maxW) {
+                                    val ratio = maxW.toFloat() / software.width.toFloat()
+                                    val targetH = (software.height * ratio).toInt().coerceAtLeast(1)
+                                    Bitmap.createScaledBitmap(software, maxW, targetH, true)
+                                } else {
+                                    software
+                                }
+                                val baos = ByteArrayOutputStream()
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 65, baos)
+                                if (scaled !== software) scaled.recycle()
+                                software.recycle()
+                                Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                            } else {
+                                null
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Screenshot encode failed: ${e.message}")
+                            null
+                        }
+                        callback(nodesJson, base64)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        Log.w(TAG, "takeScreenshot failed with errorCode=$errorCode")
+                        callback(nodesJson, null)
+                    }
+                }
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "takeScreenshot threw: ${e.message}")
+            callback(nodesJson, null)
+        }
     }
 
     /**

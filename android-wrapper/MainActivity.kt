@@ -380,6 +380,16 @@ class MainActivity : Activity() {
     }
 
     private fun captureWakeIntent(src: Intent?) {
+        if (src?.getBooleanExtra(FloatingHologramService.EXTRA_ANALYZE_SCREEN, false) == true) {
+            runOnUiThread {
+                if (this::webView.isInitialized) {
+                    webView.evaluateJavascript(
+                        "window.onActionPlanStatus && window.onActionPlanStatus({phase:'analyze_screen_request'});",
+                        null
+                    )
+                }
+            }
+        }
         if (src?.getBooleanExtra(WakeWordService.EXTRA_WAKE_TRIGGERED, false) == true) {
             pendingWakeTriggered = true
             pendingWakeIsLocked = src.getBooleanExtra(

@@ -8,6 +8,7 @@ import {
   getStoredHonorific,
   getVoiceIdForHonorific,
 } from '../config/branding';
+import { formatMemoryVaultForSystemPrompt } from './memoryVault';
 import type {
   AIProvider,
   ChatAttachment,
@@ -95,6 +96,13 @@ export function loadStoredSettings(): StoredSettings {
   const wakeWordEnabled =
     localStorage.getItem(STORAGE_KEYS.WAKE_WORD_ENABLED) === 'true';
 
+  const nativeWhisper = window.AndroidBridge?.getWhisperNotificationsEnabled?.();
+  const storedWhisper = localStorage.getItem(STORAGE_KEYS.WHISPER_NOTIFICATIONS);
+  const whisperNotificationsEnabled =
+    typeof nativeWhisper === 'boolean'
+      ? nativeWhisper
+      : storedWhisper === 'true';
+
   const nativeFitnessHud = window.AndroidBridge?.getWallpaperFitnessHud?.();
   const storedFitnessHud = localStorage.getItem(STORAGE_KEYS.WALLPAPER_FITNESS_HUD);
   const wallpaperFitnessHudEnabled =
@@ -111,6 +119,7 @@ export function loadStoredSettings(): StoredSettings {
     provider,
     geminiModel,
     wakeWordEnabled,
+    whisperNotificationsEnabled,
     wallpaperFitnessHudEnabled,
     honorific,
   };
@@ -144,6 +153,13 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
       next.wakeWordEnabled ? 'true' : 'false'
     );
     window.AndroidBridge?.setWakeWordEnabled?.(next.wakeWordEnabled);
+  }
+  if (next.whisperNotificationsEnabled !== undefined) {
+    localStorage.setItem(
+      STORAGE_KEYS.WHISPER_NOTIFICATIONS,
+      next.whisperNotificationsEnabled ? 'true' : 'false'
+    );
+    window.AndroidBridge?.setWhisperNotificationsEnabled?.(next.whisperNotificationsEnabled);
   }
   if (next.wallpaperFitnessHudEnabled !== undefined) {
     localStorage.setItem(
@@ -541,7 +557,7 @@ export async function sendAssistantMessage({
     });
     contents.push({ role: 'user', parts: userParts });
 
-    const systemPrompt = buildSystemPrompt(settings.honorific);
+    const systemPrompt = `${buildSystemPrompt(settings.honorific)}${formatMemoryVaultForSystemPrompt()}`;
     const res = await postGeminiWithFallback(apiKey, settings.geminiModel, {
       system_instruction: {
         parts: [{ text: systemPrompt }],
@@ -578,7 +594,12 @@ export async function sendAssistantMessage({
   const messages: Array<{
     role: 'system' | 'user' | 'assistant';
     content: string | Array<{ type: string; text?: string; image_url?: { url: string } }>;
-  }> = [{ role: 'system', content: buildSystemPrompt(settings.honorific) }];
+  }> = [
+    {
+      role: 'system',
+      content: `${buildSystemPrompt(settings.honorific)}${formatMemoryVaultForSystemPrompt()}`,
+    },
+  ];
 
   for (const msg of history.slice(-10)) {
     messages.push({

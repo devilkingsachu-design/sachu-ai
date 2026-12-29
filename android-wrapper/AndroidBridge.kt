@@ -45,6 +45,7 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
+import android.telephony.TelephonyManager
 import android.util.Base64
 import android.util.Log
 import android.webkit.JavascriptInterface
@@ -238,6 +239,15 @@ class AndroidBridge(
             val bridge = activeInstance?.get()
             if (bridge != null) {
                 bridge.speak(text)
+            }
+        }
+
+        fun stopSpeakingFromService(context: Context) {
+            val bridge = activeInstance?.get() ?: return
+            try {
+                bridge.stopSpeaking()
+            } catch (_: Exception) {
+                // ignore stop race
             }
         }
 
@@ -1863,6 +1873,16 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    fun setWhisperNotificationsEnabled(enable: Boolean) {
+        prefs.edit().putBoolean(SachuNotificationListenerService.KEY_WHISPER_NOTIFICATIONS, enable).apply()
+    }
+
+    @JavascriptInterface
+    fun getWhisperNotificationsEnabled(): Boolean {
+        return prefs.getBoolean(SachuNotificationListenerService.KEY_WHISPER_NOTIFICATIONS, false)
+    }
+
+    @JavascriptInterface
     fun setLiveWallpaper() {
         try {
             val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
@@ -2149,6 +2169,41 @@ class AndroidBridge(
                 put("error", "Accessibility Service is not enabled.")
             }.toString()
         return service.getScreenNodesJson()
+    }
+
+    /**
+     * Captures the active screen's UI node tree plus an optional Android 11+ screenshot
+     * and dispatches it to window.onActionPlanStatus({ phase: 'screen_vision_ready', ... }).
+     */
+    @JavascriptInterface
+    fun captureScreenSnapshotAsync(requestId: String) {
+        if (!isMasterPowerOn(context)) return
+        val service = SachuAccessibilityService.instance
+        if (service == null) {
+            emitActionPlanStatus(
+                JSONObject().apply {
+                    put("phase", "screen_vision_ready")
+                    put("requestId", requestId)
+                    put("ok", false)
+                    put("screenNodes", "{}")
+                    put("message", "Accessibility Service is not enabled.")
+                }
+            )
+            return
+        }
+        service.captureScreenSnapshot { nodesJson, imageBase64 ->
+            emitActionPlanStatus(
+                JSONObject().apply {
+                    put("phase", "screen_vision_ready")
+                    put("requestId", requestId)
+                    put("ok", true)
+                    put("screenNodes", nodesJson)
+                    if (!imageBase64.isNullOrBlank()) {
+                        put("imageBase64", imageBase64)
+                    }
+                }
+            )
+        }
     }
 
     /**
@@ -2801,6 +2856,111 @@ class AndroidBridge(
         }
     }
 
+    @JavascriptInterface
+    fun executeRoutine(mode: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        val normalized = mode.trim().lowercase(Locale.ROOT)
+        val executed = JSONArray()
+        var needsDndPermission = false
+        var needsWriteSettings = false
+
+        fun applyBrightness(pct: Int) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(context)) {
+                needsWriteSettings = true
+                return
+            }
+            val level = (pct.coerceIn(0, 100) * 255) / 100
+            Settings.System.putInt(
+                context.contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+            )
+            Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, level)
+            executed.put("brightness=$pct")
+        }
+
+        fun applyDnd(enable: Boolean) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !nm.isNotificationPolicyAccessGranted) {
+                needsDndPermission = true
+                launchSettingsIntent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                return
+            }
+            nm.setInterruptionFilter(
+                if (enable) NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                else NotificationManager.INTERRUPTION_FILTER_ALL
+            )
+            executed.put("dnd=${if (enable) "on" else "off"}")
+        }
+
+        fun applyMediaVolume(pct: Int) {
+            val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val target = (pct.coerceIn(0, 100) * maxVol) / 100
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+            executed.put("volume_media=$pct")
+        }
+
+        return try {
+            when (normalized) {
+                "gaming" -> {
+                    applyBrightness(100)
+                    applyDnd(true)
+                }
+                "sleep" -> {
+                    applyBrightness(5)
+                    applyDnd(true)
+                }
+                "focus", "work" -> {
+                    applyDnd(true)
+                    applyMediaVolume(0)
+                }
+                "normal", "default" -> {
+                    applyDnd(false)
+                }
+                else -> return statusJson(false, "Unknown routine mode '$mode'.")
+            }
+
+            JSONObject().apply {
+                put("ok", true)
+                put("mode", normalized)
+                put("actions", executed)
+                put("needsDndPermission", needsDndPermission)
+                put("needsWriteSettings", needsWriteSettings)
+                put(
+                    "message",
+                    when {
+                        needsDndPermission -> "Applied available settings; grant Do Not Disturb access to complete $normalized mode."
+                        needsWriteSettings -> "Applied available settings; grant Modify System Settings permission for brightness control."
+                        else -> "Executed $normalized routine."
+                    }
+                )
+            }.toString()
+        } catch (e: Exception) {
+            statusJson(false, e.message ?: "Failed to execute routine '$mode'.")
+        }
+    }
+
+    @JavascriptInterface
+    fun setMorningAlarm(hour: Int, minute: Int, label: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        return try {
+            val h = hour.coerceIn(0, 23)
+            val m = minute.coerceIn(0, 59)
+            val alarmIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(AlarmClock.EXTRA_HOUR, h)
+                putExtra(AlarmClock.EXTRA_MINUTES, m)
+                putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "Sachu Morning Alarm" })
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(alarmIntent)
+            statusJson(true, "Alarm set for %02d:%02d.".format(h, m))
+        } catch (e: Exception) {
+            statusJson(false, e.message ?: "Unable to set morning alarm.")
+        }
+    }
+
     @SuppressLint("MissingPermission")
     @JavascriptInterface
     fun getDeviceStatusJson(): String {
@@ -2834,14 +2994,30 @@ class AndroidBridge(
         }
 
         val networkType = try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && cm != null) {
                 val caps = cm.getNetworkCapabilities(cm.activeNetwork)
                 when {
                     caps == null -> "Offline"
-                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
-                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
+                        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                        val dataNet = if (hasPermission(Manifest.permission.READ_PHONE_STATE) && tm != null) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) tm.dataNetworkType
+                            else @Suppress("DEPRECATION") tm.networkType
+                        } else {
+                            TelephonyManager.NETWORK_TYPE_UNKNOWN
+                        }
+                        when (dataNet) {
+                            TelephonyManager.NETWORK_TYPE_NR -> "5G"
+                            TelephonyManager.NETWORK_TYPE_LTE -> "4G LTE"
+                            TelephonyManager.NETWORK_TYPE_HSPAP,
+                            TelephonyManager.NETWORK_TYPE_HSPA,
+                            TelephonyManager.NETWORK_TYPE_UMTS -> "3G"
+                            else -> "5G/Cellular"
+                        }
+                    }
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
                     else -> "Online"
                 }
             } else {
@@ -2851,11 +3027,18 @@ class AndroidBridge(
             "Online"
         }
 
+        val unreadPriorityCount = try {
+            SachuNotificationListenerService.getUnreadPriorityCount()
+        } catch (_: Exception) {
+            0
+        }
+
         return JSONObject().apply {
             put("batteryPct", batteryPct)
             put("charging", charging)
             if (freeStorageGb >= 0) put("freeStorageGb", freeStorageGb)
             put("networkType", networkType)
+            put("unreadPriorityCount", unreadPriorityCount)
             put("location", locationObj)
         }.toString()
     }

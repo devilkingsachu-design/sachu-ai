@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  Headphones,
   Loader2,
   Mic,
   Smartphone,
@@ -251,10 +252,10 @@ export function EvoHomeSettings({
                   <Mic className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" aria-hidden="true" />
                   <div>
                     <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
-                      ALWAYS-ON WAKE WORD
+                      ALWAYS-ON &quot;HEY SACHU&quot;
                     </h2>
                     <p className="mt-1 text-xs text-slate-400">
-                      Hands-free background listening for &quot;Hey Sachu&quot;
+                      Battery-safe background hotword loop (auto-pauses during calls and active voice chat)
                     </p>
                   </div>
                 </div>
@@ -262,11 +263,11 @@ export function EvoHomeSettings({
                   type="button"
                   role="switch"
                   aria-checked={settings.wakeWordEnabled}
-                  aria-label="Toggle Hey Sachu wake word"
+                  aria-label="Toggle Always-On Hey Sachu"
                   onClick={() => {
                     const next = !settings.wakeWordEnabled;
                     onUpdateSettings({ wakeWordEnabled: next });
-                    onNotice(next ? 'Wake word listening enabled ("Hey Sachu").' : 'Wake word listening paused.');
+                    onNotice(next ? 'Always-On "Hey Sachu" enabled.' : 'Always-On "Hey Sachu" paused.');
                   }}
                   className={`flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-1 ring-1 ring-inset transition-colors ${
                     settings.wakeWordEnabled
@@ -282,6 +283,50 @@ export function EvoHomeSettings({
                     }`}
                   />
                 </button>
+              </div>
+
+              <div className="border-t border-white/10 pt-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-start gap-2.5">
+                    <Headphones className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" aria-hidden="true" />
+                    <div>
+                      <h3 className="text-xs font-semibold tracking-[0.16em] text-white">
+                        WHISPER NOTIFICATIONS ON EARPHONES
+                      </h3>
+                      <p className="mt-1 text-xs text-slate-400">
+                        Quietly read incoming WhatsApp, SMS, and call alerts only when wired or Bluetooth earphones are connected.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings.whisperNotificationsEnabled}
+                    aria-label="Toggle Whisper Notifications on Earphones"
+                    onClick={() => {
+                      const next = !settings.whisperNotificationsEnabled;
+                      onUpdateSettings({ whisperNotificationsEnabled: next });
+                      onNotice(
+                        next
+                          ? 'Earphone notification whisperer enabled.'
+                          : 'Earphone notification whisperer disabled.'
+                      );
+                    }}
+                    className={`flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-1 ring-1 ring-inset transition-colors ${
+                      settings.whisperNotificationsEnabled
+                        ? 'bg-cyan-500/35 ring-cyan-300/70'
+                        : 'bg-black/60 ring-white/15'
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none block h-5 w-5 rounded-full transition-transform duration-200 ${
+                        settings.whisperNotificationsEnabled
+                          ? 'translate-x-5 bg-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.8)]'
+                          : 'translate-x-0 bg-slate-400'
+                      }`}
+                    />
+                  </button>
+                </div>
               </div>
 
               <div className="border-t border-white/10 pt-4">

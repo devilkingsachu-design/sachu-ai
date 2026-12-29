@@ -14,6 +14,7 @@ import {
   loadSessionEntities,
   saveSessionEntities,
 } from './sessionMemory';
+import { executeRoutineMacro } from './routines';
 import type {
   ActionPlan,
   ActionStep,
@@ -32,6 +33,9 @@ const ALLOWED_STEP_TYPES = new Set<ActionStepType>([
   'ORDER_FOOD_OR_PRODUCT',
   'UI_INTERACT',
   'READ_SCREEN_AND_DECIDE',
+  'ANALYZE_CURRENT_SCREEN',
+  'EXECUTE_ROUTINE',
+  'DAILY_BRIEFING',
   'open_app',
   'tap_search_and_type',
   'click_nth_result',
@@ -90,6 +94,9 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
               'ORDER_FOOD_OR_PRODUCT',
               'UI_INTERACT',
               'READ_SCREEN_AND_DECIDE',
+              'ANALYZE_CURRENT_SCREEN',
+              'EXECUTE_ROUTINE',
+              'DAILY_BRIEFING',
               'OPEN_CAMERA',
               'SWITCH_SELFIE',
               'CAPTURE_PHOTO',
@@ -129,6 +136,8 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
           ms: { type: 'INTEGER' },
           category: { type: 'STRING', enum: ['video', 'any'] },
           folder: { type: 'STRING' },
+          mode: { type: 'STRING', enum: ['gaming', 'sleep', 'focus', 'normal'] },
+          alarmTime: { type: 'STRING' },
         },
         required: ['action'],
       },
@@ -168,6 +177,12 @@ Otherwise, break ANY natural language request into an ordered "steps" array usin
 9. wait_ms — { "action": "wait_ms", "ms": 1500 }
 10. prepare_delete_recent_file — { "action": "prepare_delete_recent_file", "category": "video" | "any", "folder": "Download" }
    ALWAYS use prepare_delete_recent_file (never blind deletion) whenever asked to find/delete a recently downloaded movie/file.
+11. EXECUTE_ROUTINE — { "action": "EXECUTE_ROUTINE", "mode": "gaming" | "sleep" | "focus" | "normal", "alarmTime": "optional HH:MM" }
+   Use for Gaming Mode, Sleep Mode, Work/Focus Mode, or restoring Normal Mode.
+12. DAILY_BRIEFING — { "action": "DAILY_BRIEFING" }
+   Use for morning briefing, status report, or daily summary requests.
+13. ANALYZE_CURRENT_SCREEN — { "action": "ANALYZE_CURRENT_SCREEN", "goal": "question or request about the active screen" }
+   Use when the user asks "analyze my screen", "what's on my screen", "summarize this", or "help me reply to this".
 
 Tone for spokenSummary: calm, crisp, poised Ultron-style confirmation in one short sentence addressing "${label}" (e.g., "Understood, ${label}. Capturing a front-facing photo to your gallery and dispatching it to Mom on WhatsApp." or "Consider it done, ${label}. Calling Amma on speakerphone to deliver your message.").
 
@@ -955,6 +970,16 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
           `Synthesizing voice message for ${step.contactName}, ${formatHonorificLabel(getStoredHonorific())}.`,
       };
     }
+  }
+
+  // Handle single-step EXECUTE_ROUTINE directly via native routine macro runner
+  if (plan.steps.length === 1 && plan.steps[0].type === 'EXECUTE_ROUTINE') {
+    const step = plan.steps[0];
+    const mode = step.mode ?? 'normal';
+    const res = executeRoutineMacro(mode, { honorific: getStoredHonorific() });
+    return {
+      spokenReply: res.reply,
+    };
   }
 
   // Handle single-step ORDER_FOOD_OR_PRODUCT directly via AndroidBridge.startAutonomousOrder()

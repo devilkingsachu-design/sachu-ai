@@ -8,17 +8,21 @@ import {
   ArrowUp,
   Camera,
   FileText,
+  Gamepad2,
   Image as ImageIcon,
   Lock,
   Maximize2,
   Minimize2,
   Mic,
   MicOff,
+  Moon,
   PhoneCall,
   PhoneOff,
   Plus,
   Power,
+  Radio,
   Settings,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { BRANDING, getGreetingMessage } from './config/branding';
@@ -53,6 +57,7 @@ import {
   formatSessionEntitiesContext,
   saveSessionEntities,
 } from './services/sessionMemory';
+import { executeRoutineMacro } from './services/routines';
 import { ScreenWakeLockManager } from './audio/wakeLock';
 import type {
   AIProvider,
@@ -61,6 +66,7 @@ import type {
   ChatMessage,
   LockscreenTelemetry,
   PendingConfirmation,
+  RoutineMode,
   StoredSettings,
   UserHonorific,
 } from './types/assistant';
@@ -140,6 +146,7 @@ export default function App() {
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [sending, setSending] = useState(false);
   const [deviceLocked, setDeviceLocked] = useState(false);
+  const [routineMode, setRoutineMode] = useState<RoutineMode>('normal');
   const [masterPowerOn, setMasterPowerOn] = useState<boolean>(() => {
     try {
       if (typeof window !== 'undefined' && typeof window.AndroidBridge?.isMasterPowerOn === 'function') {
@@ -163,7 +170,12 @@ export default function App() {
 
   const toastTimerRef = useRef<number | null>(null);
   const liveCallTimerRef = useRef<number | null>(null);
+  const sleepWindDownTimerRef = useRef<number | null>(null);
   const pendingVoiceDeleteRef = useRef(false);
+  const pendingSleepAlarmRef = useRef(false);
+  const pendingScreenVisionRef = useRef<
+    Map<string, (snap: { screenNodes: string; imageBase64?: string }) => void>
+  >(new Map());
   const deviceLockedRef = useRef(deviceLocked);
   const masterPowerRef = useRef(masterPowerOn);
   const settingsRef = useRef(settings);
@@ -184,6 +196,10 @@ export default function App() {
         window.clearTimeout(liveCallTimerRef.current);
         liveCallTimerRef.current = null;
       }
+      if (sleepWindDownTimerRef.current) {
+        window.clearTimeout(sleepWindDownTimerRef.current);
+        sleepWindDownTimerRef.current = null;
+      }
       setLiveCallActive(false);
       liveCallRef.current = false;
       voiceEngineRef.current?.stopListening();
@@ -194,6 +210,8 @@ export default function App() {
       setAttachMenuOpen(false);
       setStatus('SYSTEM OFFLINE');
       statusRef.current = 'SYSTEM OFFLINE';
+    } else {
+      setRoutineMode((prev) => (prev === 'sleep' ? 'normal' : prev));
     }
   }, [masterPowerOn]);
 
@@ -416,6 +434,23 @@ export default function App() {
         return;
       }
 
+      if (payload.phase === 'screen_vision_ready' && payload.requestId) {
+        const resolver = pendingScreenVisionRef.current.get(payload.requestId);
+        if (resolver) {
+          pendingScreenVisionRef.current.delete(payload.requestId);
+          resolver({
+            screenNodes: payload.screenNodes ?? '{}',
+            imageBase64: payload.imageBase64,
+          });
+        }
+        return;
+      }
+
+      if (payload.phase === 'analyze_screen_request') {
+        void handleSendRef.current('Analyze my screen and summarize what is visible.', null, true);
+        return;
+      }
+
       if (payload.phase === 'entity_update') {
         saveSessionEntities({
           lastRestaurantName: payload.shopName,
@@ -505,12 +540,27 @@ export default function App() {
 
       deviceLockedRef.current = false;
       setDeviceLocked(false);
+      // Trigger 1.2s Power-On ignition animation if woken from dormant/powered-off state
+      if (!masterPowerRef.current) {
+        try {
+          window.AndroidBridge?.setMasterPower?.(true);
+        } catch {
+          // ignore outside APK
+        }
+        try {
+          localStorage.setItem('sachu_master_power_on', 'true');
+        } catch {
+          // ignore
+        }
+        masterPowerRef.current = true;
+        setMasterPowerOn(true);
+      }
       showNotice(`Yes, ${settingsRef.current.honorific}? Listening…`);
       window.setTimeout(() => {
-        if (!deviceLockedRef.current) {
+        if (!deviceLockedRef.current && masterPowerRef.current) {
           void handleToggleMicRef.current();
         }
-      }, 150);
+      }, 450);
     };
 
     window.onDeviceUnlocked = () => {
@@ -812,7 +862,26 @@ export default function App() {
       voiceEngine?.stopSpeaking();
       void wakeLockRef.current?.enable();
 
-      const speakAndAppend = (replyText: string) => {
+      const triggerSleepPowerDown = () => {
+        if (sleepWindDownTimerRef.current) {
+          window.clearTimeout(sleepWindDownTimerRef.current);
+          sleepWindDownTimerRef.current = null;
+        }
+        try {
+          window.AndroidBridge?.setMasterPower?.(false);
+        } catch {
+          // ignore outside APK
+        }
+        try {
+          localStorage.setItem('sachu_master_power_on', 'false');
+        } catch {
+          // ignore
+        }
+        setMasterPowerOn(false);
+        masterPowerRef.current = false;
+      };
+
+      const speakAndAppend = (replyText: string, powerDownAfter = false) => {
         const assistantMsg: ChatMessage = {
           id: `a-${Date.now()}`,
           role: 'assistant',
@@ -826,9 +895,18 @@ export default function App() {
           voiceEngine.speak(replyText, {
             onStart: () => setStatus('SPEAKING'),
             onEnd: () => {
+              if (powerDownAfter) {
+                triggerSleepPowerDown();
+                return;
+              }
               scheduleLiveCallRelisten();
             },
           });
+          if (powerDownAfter) {
+            sleepWindDownTimerRef.current = window.setTimeout(triggerSleepPowerDown, 9500);
+          }
+        } else if (powerDownAfter) {
+          sleepWindDownTimerRef.current = window.setTimeout(triggerSleepPowerDown, 600);
         } else {
           scheduleLiveCallRelisten();
         }
@@ -842,6 +920,7 @@ export default function App() {
           extractAndRememberEntities(rawText);
           const routed = await routeAutonomousCommand(rawText, {
             hasPendingVoiceDelete: pendingVoiceDeleteRef.current,
+            hasPendingSleepAlarm: pendingSleepAlarmRef.current,
           });
           if (routed.clearedVerbalDelete) {
             pendingVoiceDeleteRef.current = false;
@@ -851,6 +930,15 @@ export default function App() {
           }
           if (routed.awaitingVerbalDelete) {
             pendingVoiceDeleteRef.current = true;
+          }
+          if (routed.clearedSleepAlarmConfirm) {
+            pendingSleepAlarmRef.current = false;
+          }
+          if (routed.awaitingSleepAlarmConfirm) {
+            pendingSleepAlarmRef.current = true;
+          }
+          if (routed.routineMode) {
+            setRoutineMode(routed.routineMode);
           }
           if (routed.pendingConfirmation) {
             setPendingConfirmation(routed.pendingConfirmation);
@@ -876,7 +964,56 @@ export default function App() {
             return;
           }
           if (routed.handled && routed.reply) {
-            speakAndAppend(routed.reply);
+            speakAndAppend(routed.reply, Boolean(routed.triggerSleepWindDown));
+            return;
+          }
+          if (routed.analyzeScreenGoal) {
+            const bridge = window.AndroidBridge;
+            let screenNodes = '';
+            let screenshotAttachment: ChatAttachment | undefined;
+            if (bridge?.captureScreenSnapshotAsync) {
+              const reqId = `vision-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+              const snap = await new Promise<{ screenNodes: string; imageBase64?: string }>((resolve) => {
+                const timer = window.setTimeout(() => {
+                  pendingScreenVisionRef.current.delete(reqId);
+                  resolve({ screenNodes: bridge.getScreenNodesJson?.() ?? '{}' });
+                }, 2500);
+                pendingScreenVisionRef.current.set(reqId, (data) => {
+                  window.clearTimeout(timer);
+                  resolve(data);
+                });
+                bridge.captureScreenSnapshotAsync?.(reqId);
+              });
+              screenNodes = snap.screenNodes;
+              if (snap.imageBase64) {
+                screenshotAttachment = {
+                  kind: 'image',
+                  name: 'active-screen.jpg',
+                  mimeType: 'image/jpeg',
+                  dataUrl: `data:image/jpeg;base64,${snap.imageBase64}`,
+                };
+              }
+            } else if (bridge?.getScreenNodesJson) {
+              screenNodes = bridge.getScreenNodesJson();
+            }
+
+            if (!online) {
+              speakAndAppend(OFFLINE_FALLBACK_MESSAGE);
+              return;
+            }
+
+            const visionPrompt = screenNodes
+              ? `${routed.analyzeScreenGoal}\n\n[Active Android screen UI hierarchy]\n${screenNodes.slice(0, 12000)}\n\nRespond concisely in 1 to 3 spoken Ultron-style sentences with the answer or suggested reply.`
+              : `${routed.analyzeScreenGoal}\n\n(No live screen snapshot was returned — enable Accessibility Service inside the Android APK for instant screen reading.)`;
+
+            const visionReply = await sendAssistantMessage({
+              settings: currentSettings,
+              history: historySnapshot,
+              prompt: visionPrompt,
+              attachment: screenshotAttachment,
+            });
+            extractAndRememberEntities(visionReply);
+            speakAndAppend(visionReply);
             return;
           }
           deviceContext = routed.deviceContext;
@@ -1247,6 +1384,71 @@ export default function App() {
     handleToggleMicRef.current = handleToggleMic;
   }, [handleToggleMic]);
 
+  const handleQuickRoutine = useCallback(
+    (targetMode: Exclude<RoutineMode, 'normal'>) => {
+      if (!masterPowerRef.current) return;
+      const nextMode: RoutineMode = routineMode === targetMode ? 'normal' : targetMode;
+      const outcome = executeRoutineMacro(nextMode, {
+        honorific: settingsRef.current.honorific,
+      });
+      setRoutineMode(outcome.mode);
+      pendingSleepAlarmRef.current = outcome.awaitingSleepAlarmConfirm;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `routine-${Date.now()}`,
+          role: 'assistant',
+          text: outcome.reply,
+          timestamp: formatTimestamp(),
+        },
+      ]);
+      showNotice(
+        outcome.mode === 'normal'
+          ? 'Standard mode restored'
+          : `${outcome.mode.toUpperCase()} MODE ACTIVE`
+      );
+      const voiceEngine = voiceEngineRef.current;
+      if (!mutedRef.current && voiceEngine) {
+        voiceEngine.stopSpeaking();
+        setStatus('SPEAKING');
+        voiceEngine.speak(outcome.reply, {
+          onStart: () => setStatus('SPEAKING'),
+          onEnd: () => {
+            setStatus('READY');
+          },
+        });
+      }
+    },
+    [routineMode, showNotice]
+  );
+
+  const handleQuickBriefing = useCallback(async () => {
+    if (!masterPowerRef.current) return;
+    setStatus('THINKING');
+    showNotice('Compiling status briefing...');
+    const reply = await buildDailyBriefing();
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `brief-${Date.now()}`,
+        role: 'assistant',
+        text: reply,
+        timestamp: formatTimestamp(),
+      },
+    ]);
+    const voiceEngine = voiceEngineRef.current;
+    if (!mutedRef.current && voiceEngine) {
+      voiceEngine.stopSpeaking();
+      setStatus('SPEAKING');
+      voiceEngine.speak(reply, {
+        onStart: () => setStatus('SPEAKING'),
+        onEnd: () => setStatus('READY'),
+      });
+    } else {
+      setStatus('READY');
+    }
+  }, [showNotice]);
+
   const handleToggleMasterPower = useCallback(() => {
     const nextPower = !masterPowerRef.current;
     masterPowerRef.current = nextPower;
@@ -1357,16 +1559,32 @@ export default function App() {
         fontFamily: "'Outfit', system-ui, -apple-system, sans-serif",
       }}
     >
-      {/* Unified full-screen starfield + 3D Harmonic Particle Core canvas */}
+      {/* Unified full-screen starfield + 3D Harmonic Particle Core canvas (shaders untouched; routine glow applied via CSS layer only) */}
       <div
         ref={canvasHostRef}
         aria-label={`${BRANDING.APP_NAME} 3D harmonic particle sphere`}
-        className={`fixed inset-0 z-0 h-full w-full touch-none overflow-hidden transition-opacity duration-300 ${
+        className={`fixed inset-0 z-0 h-full w-full touch-none overflow-hidden transition-[opacity,filter] duration-700 ${
           isWallpaperMode
             ? `bg-[#050508] ${lockscreenActive ? 'opacity-100' : 'opacity-0'}`
-            : 'bg-black opacity-100'
+            : routineMode === 'gaming' && masterPowerOn
+              ? 'bg-black opacity-100 [filter:hue-rotate(155deg)_saturate(1.45)_contrast(1.08)]'
+              : routineMode === 'focus' && masterPowerOn
+                ? 'bg-black opacity-90 [filter:saturate(0.6)_brightness(0.76)] animate-pulse [animation-duration:4s]'
+                : 'bg-black opacity-100'
         }`}
       />
+      {!isWallpaperMode && masterPowerOn && routineMode === 'gaming' && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-[1] bg-[radial-gradient(circle_at_50%_28%,rgba(239,68,68,0.22)_0%,rgba(245,158,11,0.12)_28%,transparent_62%)] transition-opacity duration-700"
+        />
+      )}
+      {!isWallpaperMode && masterPowerOn && routineMode === 'focus' && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-[1] bg-[radial-gradient(circle_at_50%_28%,rgba(56,189,248,0.08)_0%,rgba(15,23,42,0.28)_55%,rgba(0,0,0,0.4)_100%)] transition-opacity duration-700"
+        />
+      )}
 
       {isWallpaperMode && lockscreenActive && (
         <LockscreenTelemetryHud telemetry={lockscreenTelemetry} />
@@ -1521,7 +1739,7 @@ export default function App() {
       {/* Transparent Floating Chat Layer (z-10) over full-screen starfield canvas (always visible) */}
       {(
         <>
-          <div className="pointer-events-none fixed inset-x-0 top-[34vh] bottom-[76px] z-10 flex flex-col items-center bg-transparent px-4 sm:px-6">
+          <div className="pointer-events-none fixed inset-x-0 top-[34vh] bottom-[108px] z-10 flex flex-col items-center bg-transparent px-4 sm:px-6">
             <div className="flex min-h-0 w-full max-w-2xl flex-1 flex-col gap-3 bg-transparent">
               {/* Scrollable message container with fade mask applied ONLY to this wrapper */}
               <div
@@ -1700,8 +1918,56 @@ export default function App() {
             </div>
           </div>
 
-          {/* Bottom Input Pill floating transparently over the bottom starfield */}
-          <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex justify-center bg-transparent px-4 pb-3 sm:px-6">
+          {/* Bottom Routine & Briefing Quick-Chips + Input Pill */}
+          <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2 bg-transparent px-4 pb-3 sm:px-6">
+            {masterPowerOn && (
+              <div className="pointer-events-auto flex w-full max-w-2xl items-center justify-center gap-1.5 overflow-x-auto pb-0.5">
+                <button
+                  type="button"
+                  onClick={() => handleQuickRoutine('gaming')}
+                  className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-[10.5px] font-medium tracking-[0.1em] uppercase transition-colors ${
+                    routineMode === 'gaming'
+                      ? 'border-amber-400/75 bg-rose-500/25 text-amber-200 shadow-[0_0_16px_rgba(244,63,94,0.35)]'
+                      : 'border-white/12 bg-[#0B0F16]/80 text-slate-300 hover:border-rose-400/45 hover:text-amber-100'
+                  }`}
+                >
+                  <Gamepad2 className="h-3 w-3" aria-hidden="true" />
+                  <span>Gaming</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleQuickRoutine('focus')}
+                  className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-[10.5px] font-medium tracking-[0.1em] uppercase transition-colors ${
+                    routineMode === 'focus'
+                      ? 'border-cyan-300/60 bg-slate-600/35 text-cyan-100 shadow-[0_0_12px_rgba(34,211,238,0.2)]'
+                      : 'border-white/12 bg-[#0B0F16]/80 text-slate-300 hover:border-cyan-300/40 hover:text-cyan-100'
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3" aria-hidden="true" />
+                  <span>Focus</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleQuickRoutine('sleep')}
+                  className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-[10.5px] font-medium tracking-[0.1em] uppercase transition-colors ${
+                    routineMode === 'sleep'
+                      ? 'border-indigo-300/60 bg-indigo-500/25 text-indigo-100'
+                      : 'border-white/12 bg-[#0B0F16]/80 text-slate-300 hover:border-indigo-300/40 hover:text-indigo-100'
+                  }`}
+                >
+                  <Moon className="h-3 w-3" aria-hidden="true" />
+                  <span>Sleep</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleQuickBriefing()}
+                  className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-cyan-300/25 bg-[#0B0F16]/80 px-3 py-1 text-[10.5px] font-medium tracking-[0.1em] uppercase text-cyan-100 transition-colors hover:border-cyan-300/60 hover:bg-cyan-500/15"
+                >
+                  <Radio className="h-3 w-3" aria-hidden="true" />
+                  <span>Briefing</span>
+                </button>
+              </div>
+            )}
             <form
               onSubmit={(e) => {
                 e.preventDefault();

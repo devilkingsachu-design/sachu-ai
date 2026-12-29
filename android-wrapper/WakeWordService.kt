@@ -28,6 +28,9 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import java.util.Locale
@@ -158,6 +161,12 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     private var ttsReady = false
     private var pendingAlertSpeech: String? = null
     private var batteryReceiverRegistered = false
+    private var telephonyCallbackRef: Any? = null
+    @Suppress("DEPRECATION")
+    private var legacyCallListener: PhoneStateListener? = null
+
+    @Volatile
+    private var isPausedForPhoneCall = false
 
     @Volatile
     private var stopRequested = false
@@ -229,6 +238,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         acquireCpuWakeLock()
         initTtsIfNeeded()
         registerBatteryReceiver()
+        registerCallStateListener()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -280,6 +290,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         mainHandler.removeCallbacksAndMessages(null)
         destroyRecognizer()
         unregisterBatteryReceiver()
+        unregisterCallStateListener()
         shutdownTts()
         releaseCpuWakeLock()
         if (!stopRequested && isMasterPowerOn(this) && isWakeWordEnabledInPrefs()) {
@@ -333,6 +344,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         mainHandler.removeCallbacksAndMessages(null)
         destroyRecognizer()
         unregisterBatteryReceiver()
+        unregisterCallStateListener()
         shutdownTts()
         releaseCpuWakeLock()
         stopForegroundCompat()
@@ -371,6 +383,87 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             // ignore
         }
         batteryReceiverRegistered = false
+    }
+
+    private fun isPhoneCallActive(): Boolean {
+        if (isPausedForPhoneCall) return true
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+            am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_RINGTONE
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun handleCallStateChange(state: Int) {
+        when (state) {
+            TelephonyManager.CALL_STATE_RINGING,
+            TelephonyManager.CALL_STATE_OFFHOOK -> {
+                if (!isPausedForPhoneCall) {
+                    isPausedForPhoneCall = true
+                    mainHandler.removeCallbacks(restartRunnable)
+                    destroyRecognizer()
+                    Log.i(TAG, "Phone call active (state=$state) — pausing WakeWordService mic loop.")
+                }
+            }
+            TelephonyManager.CALL_STATE_IDLE -> {
+                if (isPausedForPhoneCall) {
+                    isPausedForPhoneCall = false
+                    Log.i(TAG, "Phone call ended — resuming WakeWordService mic loop.")
+                    scheduleNextCycle(900L)
+                }
+            }
+        }
+    }
+
+    private fun registerCallStateListener() {
+        if (telephonyCallbackRef != null || legacyCallListener != null) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                    override fun onCallStateChanged(state: Int) {
+                        handleCallStateChange(state)
+                    }
+                }
+                tm.registerTelephonyCallback(mainExecutor, cb)
+                telephonyCallbackRef = cb
+            } else {
+                @Suppress("DEPRECATION")
+                val listener = object : PhoneStateListener() {
+                    @Deprecated("Deprecated in Java")
+                    override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                        handleCallStateChange(state)
+                    }
+                }
+                @Suppress("DEPRECATION")
+                tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+                legacyCallListener = listener
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Call state listener registration failed: ${e.message}")
+        }
+    }
+
+    private fun unregisterCallStateListener() {
+        val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && telephonyCallbackRef is TelephonyCallback) {
+                tm.unregisterTelephonyCallback(telephonyCallbackRef as TelephonyCallback)
+            } else if (legacyCallListener != null) {
+                @Suppress("DEPRECATION")
+                tm.listen(legacyCallListener, PhoneStateListener.LISTEN_NONE)
+            }
+        } catch (_: Exception) {
+            // ignore cleanup race
+        }
+        telephonyCallbackRef = null
+        legacyCallListener = null
     }
 
     private fun initTtsIfNeeded() {
@@ -613,7 +706,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun startListeningCycle(preferOffline: Boolean) {
-        if (stopRequested || isPausedForActiveMic || !isMasterPowerOn(this)) return
+        if (stopRequested || isPausedForActiveMic || isPhoneCallActive() || !isMasterPowerOn(this)) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -716,9 +809,9 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         val isLocked = keyguard?.isKeyguardLocked == true
         Log.i(TAG, "Wake word detected! isLocked=$isLocked")
 
-        if (isLocked) {
-            wakeScreenBriefly()
-        } else {
+        // Always wake the screen via WakeLock and bring Sachu AI to the foreground
+        wakeScreenBriefly()
+        if (!isLocked) {
             isPausedForActiveMic = true
         }
 

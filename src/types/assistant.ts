@@ -4,6 +4,8 @@ export type GeminiModelId = 'gemini-3.5-flash-lite' | 'gemini-3.5-flash';
 
 export type UserHonorific = 'sir' | "ma'am";
 
+export type RoutineMode = 'normal' | 'gaming' | 'sleep' | 'focus';
+
 export type AssistantStatus =
   | 'READY'
   | 'LISTENING'
@@ -36,6 +38,7 @@ export interface StoredSettings {
   provider: AIProvider;
   geminiModel: GeminiModelId;
   wakeWordEnabled: boolean;
+  whisperNotificationsEnabled: boolean;
   wallpaperFitnessHudEnabled: boolean;
   honorific: UserHonorific;
 }
@@ -99,6 +102,7 @@ export interface DeviceStatus {
   charging: boolean;
   freeStorageGb?: number;
   networkType?: string;
+  unreadPriorityCount?: number;
   location?: { lat?: number; lng?: number };
 }
 
@@ -127,7 +131,10 @@ export type ActionStepType =
   | 'SEND_WHATSAPP_VOICE_NOTE'
   | 'ORDER_FOOD_OR_PRODUCT'
   | 'UI_INTERACT'
-  | 'READ_SCREEN_AND_DECIDE';
+  | 'READ_SCREEN_AND_DECIDE'
+  | 'ANALYZE_CURRENT_SCREEN'
+  | 'EXECUTE_ROUTINE'
+  | 'DAILY_BRIEFING';
 
 export interface ActionStep {
   type: ActionStepType;
@@ -155,6 +162,8 @@ export interface ActionStep {
   ms?: number;
   category?: 'video' | 'any';
   folder?: string;
+  mode?: RoutineMode;
+  alarmTime?: string;
 }
 
 export interface ActionPlan {
@@ -180,7 +189,15 @@ export interface PrepareDeleteResult {
 }
 
 export interface ActionPlanStatusEvent {
-  phase?: 'step_done' | 'step_failed' | 'plan_complete' | 'cancelled' | 'screen_decide_request' | 'entity_update';
+  phase?:
+    | 'step_done'
+    | 'step_failed'
+    | 'plan_complete'
+    | 'cancelled'
+    | 'screen_decide_request'
+    | 'entity_update'
+    | 'analyze_screen_request'
+    | 'screen_vision_ready';
   step?: number;
   total?: number;
   type?: string;
@@ -189,7 +206,9 @@ export interface ActionPlanStatusEvent {
   message?: string;
   speak?: string;
   goal?: string;
+  requestId?: string;
   screenNodes?: string;
+  imageBase64?: string;
   shopName?: string;
   itemQuery?: string;
   distance?: string;
@@ -231,6 +250,8 @@ export interface AndroidBridgeAPI {
   getWallpaperFitnessHud?: () => boolean;
   getFitnessTelemetry?: () => string;
   setWakeWordEnabled?: (enable: boolean) => void;
+  setWhisperNotificationsEnabled?: (enable: boolean) => void;
+  getWhisperNotificationsEnabled?: () => boolean;
   openAccessibilitySettings?: () => void;
   openNotificationAccessSettings?: () => void;
   openAllFilesAccessSettings?: () => void;
@@ -246,6 +267,7 @@ export interface AndroidBridgeAPI {
   executeSequence?: (stepsJson: string) => string;
   executeAutonomousTask?: (taskPlanJson: string) => string;
   getScreenNodesJson?: () => string;
+  captureScreenSnapshotAsync?: (requestId: string) => void;
   performDynamicAction?: (actionJson: string) => string;
   prepareDeleteRecentFile?: (category: string) => string;
   confirmDeletePendingFile?: () => string;
@@ -284,6 +306,8 @@ export interface AndroidBridgeAPI {
 
   // System, hardware, clipboard & navigation
   setSystemSetting?: (type: string, value: string) => string;
+  executeRoutine?: (mode: string) => string;
+  setMorningAlarm?: (hour: number, minute: number, label: string) => string;
   getDeviceStatusJson?: () => string;
   navigateTo?: (place: string) => string;
   getClipboardText?: () => string;

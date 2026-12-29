@@ -17,6 +17,21 @@ import {
   resolvePlaceFromMemory,
   saveSessionEntities,
 } from './sessionMemory';
+import {
+  addMemoryFact,
+  buildMemoryForgetReply,
+  buildMemoryLoggedReply,
+  buildMemoryRecallReply,
+  forgetMemoryTopic,
+  parseMemoryVaultCommand,
+  queryMemoryVault,
+} from './memoryVault';
+import {
+  executeRoutineMacro,
+  parseAlarmTimeFromText,
+  parseRoutineCommand,
+} from './routines';
+import { formatHonorificLabel } from '../config/branding';
 import type {
   ActionPlan,
   CalendarEventItem,
@@ -24,6 +39,7 @@ import type {
   InstalledAppItem,
   NotificationItem,
   PendingConfirmation,
+  RoutineMode,
   SmsMessage,
   UnwantedFileItem,
 } from '../types/assistant';
@@ -38,12 +54,23 @@ export interface AgentRouteResult {
   awaitingVerbalDelete?: boolean;
   /** True when a pending verbal deletion was resolved (confirmed or cancelled). */
   clearedVerbalDelete?: boolean;
+  /** Routine mode activated by EXECUTE_ROUTINE (updates hologram visual state). */
+  routineMode?: RoutineMode;
+  /** True when Sleep Mode should trigger the 1.0s hologram wind-down after speaking. */
+  triggerSleepWindDown?: boolean;
+  /** True when waiting for the user to confirm or skip a morning alarm time during Sleep Mode. */
+  awaitingSleepAlarmConfirm?: boolean;
+  /** True when a pending sleep alarm prompt was resolved. */
+  clearedSleepAlarmConfirm?: boolean;
+  /** Question/goal to pass to Instant Screen Vision (ANALYZE_CURRENT_SCREEN). */
+  analyzeScreenGoal?: string;
   /** Optional extra context to feed into the LLM if the user asked an open-ended question referencing device data. */
   deviceContext?: string;
 }
 
 export interface RouteCommandOptions {
   hasPendingVoiceDelete?: boolean;
+  hasPendingSleepAlarm?: boolean;
 }
 
 export const OFFLINE_FALLBACK_MESSAGE =
@@ -104,80 +131,154 @@ async function getBrowserBatterySummary(): Promise<string> {
   }
 }
 
+const ONGUR_COORDS = {
+  lat: 12.226,
+  lon: 79.882,
+  label: 'Ongur, Tamil Nadu',
+};
+
+function weatherCodeToText(code: number): string {
+  if (code === 0) return 'clear skies';
+  if (code <= 2) return 'partly cloudy';
+  if (code === 3) return 'overcast';
+  if (code <= 49) return 'hazy mist';
+  if (code <= 59) return 'light drizzle';
+  if (code <= 69) return 'rain';
+  if (code <= 79) return 'showers';
+  if (code <= 84) return 'passing rain showers';
+  if (code >= 95) return 'thunderstorm activity';
+  return 'variable skies';
+}
+
+async function fetchOngurWeatherSummary(): Promise<string> {
+  if (!isDeviceOnline()) return '';
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3500);
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${ONGUR_COORDS.lat}&longitude=${ONGUR_COORDS.lon}&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m`;
+    const response = await fetch(url, { signal: controller.signal });
+    clearTimeout(timeoutId);
+    if (!response.ok) return '';
+    const data = (await response.json()) as {
+      current?: {
+        temperature_2m?: number;
+        relative_humidity_2m?: number;
+        weather_code?: number;
+      };
+    };
+    const temp = data.current?.temperature_2m;
+    const humidity = data.current?.relative_humidity_2m;
+    const code = data.current?.weather_code;
+    if (typeof temp !== 'number') return '';
+    const cond = typeof code === 'number' ? weatherCodeToText(code) : 'steady conditions';
+    const humText = typeof humidity === 'number' ? `, humidity ${Math.round(humidity)} percent` : '';
+    return `In ${ONGUR_COORDS.label}: ${Math.round(temp)} degrees Celsius, ${cond}${humText}.`;
+  } catch {
+    return '';
+  }
+}
+
 /**
- * Generates a spoken & readable Daily Briefing combining battery, location/weather context,
- * unread notifications/emails, recent SMS, and today's calendar schedule.
+ * Generates a sharp ~15-second Ultron-style spoken status & morning briefing combining
+ * current time/date, battery, charging, Wi-Fi/5G network telemetry, unread priority
+ * notifications, and live weather for Ongur, Tamil Nadu.
  */
 export async function buildDailyBriefing(): Promise<string> {
-  const bridge = window.AndroidBridge;
-  const hour = new Date().getHours();
-  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
-  const honorific = getStoredHonorific();
-  const parts: string[] = [`${greeting}, ${honorific}. Here is your daily briefing.`];
+  const bridge = typeof window !== 'undefined' ? window.AndroidBridge : undefined;
+  const now = new Date();
+  const hour = now.getHours();
+  const label = formatHonorificLabel(getStoredHonorific());
+  const timeStr = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const dateStr = now.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' });
+  const opening =
+    hour < 12
+      ? `Morning status, ${label}.`
+      : hour < 18
+        ? `Status report, ${label}.`
+        : `Evening briefing, ${label}.`;
 
-  // Battery & location context
+  const parts: string[] = [`${opening} It is ${timeStr}, ${dateStr}.`];
+
+  const weatherPromise = fetchOngurWeatherSummary();
+
+  // Battery, charging & network telemetry
+  let priorityCountFromStatus = -1;
   if (bridge?.getDeviceStatusJson) {
     const status = safeParseJson<DeviceStatus>(bridge.getDeviceStatusJson(), {
       batteryPct: -1,
       charging: false,
     });
-    if (status.batteryPct >= 0) {
-      parts.push(
-        `Battery is at ${status.batteryPct}%${status.charging ? ' and charging' : ''}.`
-      );
+    if (typeof status.unreadPriorityCount === 'number') {
+      priorityCountFromStatus = status.unreadPriorityCount;
     }
-    if (status.location?.lat !== undefined && status.location?.lng !== undefined) {
-      parts.push(
-        `Current coordinates are ${status.location.lat.toFixed(2)}, ${status.location.lng.toFixed(2)}.`
-      );
+    const telemetryBits: string[] = [];
+    if (status.batteryPct >= 0) {
+      telemetryBits.push(`Power at ${status.batteryPct} percent${status.charging ? ', charging' : ''}`);
+    }
+    if (status.networkType) {
+      telemetryBits.push(`network on ${status.networkType}`);
+    }
+    if (telemetryBits.length > 0) {
+      parts.push(`${telemetryBits.join(', ')}.`);
     }
   } else {
     const webBattery = await getBrowserBatterySummary();
-    if (webBattery) parts.push(webBattery);
+    if (webBattery) {
+      parts.push(webBattery);
+    } else {
+      parts.push(`Network ${isDeviceOnline() ? 'online' : 'offline'}.`);
+    }
   }
 
-  // Unread notifications & emails
+  // Live weather in Ongur, Tamil Nadu
+  const weather = await weatherPromise;
+  if (weather) {
+    parts.push(weather);
+  }
+
+  // Unread priority notifications
   if (bridge?.getRecentNotifications) {
     const items = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
-    if (items.length > 0) {
-      const apps = Array.from(new Set(items.slice(0, 6).map((n) => n.app))).join(', ');
-      parts.push(`You have ${items.length} recent notification${items.length === 1 ? '' : 's'} from ${apps}.`);
-      const latest = items[0];
-      parts.push(`Latest: ${latest.app} from ${latest.title || 'Unknown'} — ${latest.text.slice(0, 90)}.`);
+    const priorityItems = items.filter((n) => {
+      const cat = (n.category || '').toLowerCase();
+      const pkg = (n.packageName || '').toLowerCase();
+      return (
+        cat === 'msg' ||
+        cat === 'email' ||
+        cat === 'call' ||
+        pkg.includes('whatsapp') ||
+        pkg.includes('telegram') ||
+        pkg.includes('gm') ||
+        pkg.includes('messaging')
+      );
+    });
+    const count =
+      priorityCountFromStatus >= 0
+        ? priorityCountFromStatus
+        : priorityItems.length;
+    if (count > 0 && priorityItems.length > 0) {
+      const top = priorityItems[0];
+      parts.push(
+        `${count} priority alert${count === 1 ? '' : 's'} waiting; latest from ${top.title || top.app} on ${top.app}.`
+      );
+    } else if (items.length > 0) {
+      parts.push(`${items.length} notification${items.length === 1 ? '' : 's'} queued, none critical.`);
     } else {
-      parts.push('No unread notifications waiting.');
+      parts.push('Zero priority alerts.');
     }
   }
 
-  // Recent SMS
-  if (bridge?.getRecentSms) {
-    const sms = safeParseJson<SmsMessage[]>(bridge.getRecentSms(3), []);
-    if (sms.length > 0) {
-      parts.push(`Recent SMS from ${sms[0].sender}: "${sms[0].body.slice(0, 80)}".`);
-    }
-  }
-
-  // Today's calendar events
+  // Next calendar event (kept ultra-brief for 15-second pacing)
   if (bridge?.getUpcomingEventsJson) {
     const events = safeParseJson<CalendarEventItem[]>(bridge.getUpcomingEventsJson(1), []);
     if (events.length > 0) {
-      const summary = events
-        .slice(0, 3)
-        .map((ev) => {
-          const time = new Date(ev.start).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-          return `${ev.title} at ${time}`;
-        })
-        .join('; ');
-      parts.push(`Today's schedule: ${summary}.`);
-    } else {
-      parts.push('Your calendar is clear for the next 24 hours.');
+      const ev = events[0];
+      const evTime = new Date(ev.start).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      parts.push(`Next up: ${ev.title} at ${evTime}.`);
     }
   }
 
-  if (!bridge) {
-    parts.push('Install the Android APK and grant the Permission Hub entries to include live emails, messages, location, and calendar events.');
-  }
-
+  parts.push('All systems nominal.');
   return parts.join(' ');
 }
 
@@ -285,6 +386,90 @@ export async function routeAutonomousCommand(
       handled: true,
       honorificChanged: "ma'am",
       reply: "Understood, Ma'am. Switching to my female voice profile.",
+    };
+  }
+
+  // 0a0. Sleep Mode morning alarm follow-up confirmation
+  if (options.hasPendingSleepAlarm) {
+    const label = formatHonorificLabel(getStoredHonorific());
+    if (/^(no|no alarm|skip|cancel|none|not needed|nah)\b/i.test(normalizedConfirm)) {
+      return {
+        handled: true,
+        clearedSleepAlarmConfirm: true,
+        routineMode: 'sleep',
+        triggerSleepWindDown: true,
+        reply: `Understood, ${label}. No morning alarm set. Initiating wind-down.`,
+      };
+    }
+    const alarm = parseAlarmTimeFromText(input) ?? parseAlarmTimeFromText(`alarm ${input}`);
+    if (alarm) {
+      if (bridge?.setMorningAlarm) {
+        bridge.setMorningAlarm(alarm.hour, alarm.minute, 'Sachu Morning Alarm');
+      } else if (bridge?.setSystemSetting) {
+        bridge.setSystemSetting('alarm', alarm.formatted);
+      }
+      return {
+        handled: true,
+        clearedSleepAlarmConfirm: true,
+        routineMode: 'sleep',
+        triggerSleepWindDown: true,
+        reply: `Alarm queued for ${alarm.formatted}, ${label}. Initiating sleep wind-down.`,
+      };
+    }
+  }
+
+  // 0a1. Persistent Long-Term Memory Vault ("remember ...", "what do you remember about ...", "forget ...")
+  const memoryCmd = parseMemoryVaultCommand(input);
+  if (memoryCmd) {
+    const honorific = getStoredHonorific();
+    if (memoryCmd.kind === 'remember') {
+      addMemoryFact(memoryCmd.fact);
+      return {
+        handled: true,
+        reply: buildMemoryLoggedReply(honorific),
+      };
+    }
+    if (memoryCmd.kind === 'recall') {
+      const matches = queryMemoryVault(memoryCmd.topic);
+      return {
+        handled: true,
+        reply: buildMemoryRecallReply(memoryCmd.topic, matches, honorific),
+      };
+    }
+    if (memoryCmd.kind === 'forget') {
+      const { removed } = forgetMemoryTopic(memoryCmd.topic);
+      return {
+        handled: true,
+        reply: buildMemoryForgetReply(memoryCmd.topic, removed.length, honorific),
+      };
+    }
+  }
+
+  // 0a1b. Smart One-Command Routine Macros (Gaming / Sleep / Work-Focus / Normal)
+  const routineCmd = parseRoutineCommand(input);
+  if (routineCmd) {
+    const outcome = executeRoutineMacro(routineCmd.mode, {
+      alarmTime: routineCmd.alarmTime,
+      honorific: getStoredHonorific(),
+    });
+    return {
+      handled: true,
+      reply: outcome.reply,
+      routineMode: outcome.mode,
+      triggerSleepWindDown: outcome.triggerSleepWindDown,
+      awaitingSleepAlarmConfirm: outcome.awaitingSleepAlarmConfirm,
+    };
+  }
+
+  // 0a1c. Instant Screen Vision (ANALYZE_CURRENT_SCREEN)
+  if (
+    /\b(analyze my screen|analyse my screen|what'?s on my screen|what is on my screen|read my screen|scan my screen|summarize this|summarise this|summarize my screen|help me reply to this|draft a reply to this)\b/i.test(
+      input
+    )
+  ) {
+    return {
+      handled: false,
+      analyzeScreenGoal: input,
     };
   }
 
@@ -509,12 +694,13 @@ export async function routeAutonomousCommand(
     };
   }
 
-  // 1. Daily / Morning Briefing (English + Tamil/Tanglish)
+  // 1. Daily / Morning Briefing & Status Report (English + Tamil/Tanglish)
   if (
     lower.includes('daily briefing') ||
     lower.includes('morning briefing') ||
+    lower.includes('status report') ||
     lower === 'brief me' ||
-    lower === 'status report' ||
+    lower === 'briefing' ||
     lower.includes('briefing sollunga') ||
     lower.includes('briefing sollu')
   ) {

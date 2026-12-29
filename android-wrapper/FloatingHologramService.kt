@@ -39,6 +39,7 @@ class FloatingHologramService : Service() {
         const val ACTION_UPDATE_CAPTION = "com.sachu.assistant.action.UPDATE_HOLOGRAM_CAPTION"
         const val ACTION_HIDE = "com.sachu.assistant.action.HIDE_HOLOGRAM"
         const val EXTRA_CAPTION = "extra_caption"
+        const val EXTRA_ANALYZE_SCREEN = "EXTRA_ANALYZE_SCREEN"
 
         const val CAPTION_SCANNING = "SACHU SCANNING"
         const val CAPTION_AWAITING_CONFIRM = "AWAITING CONFIRM"
@@ -149,8 +150,23 @@ class FloatingHologramService : Service() {
                 gravity = Gravity.CENTER_HORIZONTAL
                 setBackgroundColor(Color.TRANSPARENT)
                 alpha = 0f
-                isClickable = false
+                isClickable = true
                 isFocusable = false
+                setOnClickListener {
+                    val launchIntent = Intent(this@FloatingHologramService, MainActivity::class.java).apply {
+                        addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        )
+                        putExtra(EXTRA_ANALYZE_SCREEN, true)
+                    }
+                    try {
+                        startActivity(launchIntent)
+                    } catch (_: Exception) {
+                        // ignore if activity launch is blocked
+                    }
+                }
             }
 
             val orbSize = dp(64)
@@ -194,7 +210,6 @@ class FloatingHologramService : Service() {
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 windowType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {

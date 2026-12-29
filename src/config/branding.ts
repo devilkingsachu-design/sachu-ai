@@ -29,6 +29,7 @@ export const STORAGE_KEYS = {
   PRIMARY_PROVIDER: 'sachu_primary_provider',
   GEMINI_MODEL: 'sachu_gemini_model',
   WAKE_WORD_ENABLED: 'sachu_wake_word_enabled',
+  WHISPER_NOTIFICATIONS: 'sachu_whisper_notifications',
   WALLPAPER_FITNESS_HUD: 'sachu_wallpaper_fitness_hud',
   MANUAL_STEPS: 'sachu_manual_steps',
 } as const;
