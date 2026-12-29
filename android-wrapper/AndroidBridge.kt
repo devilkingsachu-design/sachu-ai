@@ -1103,7 +1103,7 @@ class AndroidBridge(
             null
         } ?: return null
 
-        val rawDigits = resolvedNumber.replace(Regex("[^0-9]"), "")
+        val rawDigits = resolvedNumber?.replace(Regex("[^0-9]"), "").orEmpty()
         val cleanDigits = when {
             rawDigits.length == 10 -> "91$rawDigits"
             rawDigits.length == 11 && rawDigits.startsWith("0") -> "91${rawDigits.drop(1)}"
