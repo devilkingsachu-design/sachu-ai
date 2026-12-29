@@ -57,6 +57,11 @@ export interface PermissionStatus {
   modifyAudioSettings?: boolean;
   readPhoneState?: boolean;
   overlay?: boolean;
+  fineLocation?: boolean;
+  coarseLocation?: boolean;
+  backgroundLocation?: boolean;
+  exactAlarm?: boolean;
+  postNotifications?: boolean;
 }
 
 export interface NotificationItem {
@@ -68,6 +73,7 @@ export interface NotificationItem {
   timestamp: number;
   category: string;
   canReply: boolean;
+  hasRemoteInput?: boolean;
 }
 
 export interface SmsMessage {
@@ -134,7 +140,9 @@ export type ActionStepType =
   | 'READ_SCREEN_AND_DECIDE'
   | 'ANALYZE_CURRENT_SCREEN'
   | 'EXECUTE_ROUTINE'
-  | 'DAILY_BRIEFING';
+  | 'DAILY_BRIEFING'
+  | 'SET_SMART_REMINDER'
+  | 'BOOK_TRAVEL_OR_RIDE';
 
 export interface ActionStep {
   type: ActionStepType;
@@ -164,6 +172,17 @@ export interface ActionStep {
   folder?: string;
   mode?: RoutineMode;
   alarmTime?: string;
+  reminderKind?: 'time' | 'location';
+  reminderTask?: string;
+  triggerAtMs?: number;
+  placeQuery?: string;
+  locationMode?: 'arrive' | 'leave';
+  travelMode?: 'bus' | 'train' | 'cab' | 'bike';
+  origin?: string;
+  destination?: string;
+  travelDate?: string;
+  preferredPackage?: string;
+  passengerJson?: string;
 }
 
 export interface ActionPlan {
@@ -259,6 +278,9 @@ export interface AndroidBridgeAPI {
   requestIgnoreBatteryOptimizations?: () => void;
   openOverlaySettings?: () => void;
   requestAllRuntimePermissions?: () => void;
+  requestBackgroundLocationPermission?: () => void;
+  openExactAlarmSettings?: () => void;
+  openAppNotificationSettings?: () => void;
 
   // Accessibility UI pilot & autonomous multi-step agent
   performSystemAction?: (action: string) => boolean;
@@ -286,12 +308,23 @@ export interface AndroidBridgeAPI {
   // Communication, contacts & calendar
   getRecentNotifications?: () => string;
   replyToNotification?: (key: string, text: string) => string;
+  getLastIncomingNotificationJson?: () => string;
+  replyToUniversalNotification?: (targetSenderOrApp: string, replyText: string) => string;
+  getCatchUpSummaryJson?: () => string;
   getRecentSms?: (limit: number) => string;
   sendSms?: (number: string, body: string) => string;
   getContactsJson?: () => string;
   callContact?: (numberOrName: string) => string;
   sendWhatsAppVoiceNote?: (contactName: string, spokenMessage: string) => string;
   startAutonomousOrder?: (platform: string, query: string) => string;
+  startTravelBooking?: (
+    mode: string,
+    origin: string,
+    destination: string,
+    travelDate: string,
+    preferredPackage: string,
+    passengerJson: string
+  ) => string;
   stopViewingHologram?: () => string;
   respondToPendingOrder?: (answer: string) => string;
   controlCall?: (action: string) => string;
@@ -304,10 +337,13 @@ export interface AndroidBridgeAPI {
   launchApp?: (packageName: string) => boolean;
   uninstallApp?: (packageName: string) => boolean;
 
-  // System, hardware, clipboard & navigation
+  // System, hardware, clipboard, reminders & navigation
   setSystemSetting?: (type: string, value: string) => string;
   executeRoutine?: (mode: string) => string;
   setMorningAlarm?: (hour: number, minute: number, label: string) => string;
+  scheduleTimeReminder?: (id: string, task: string, triggerAtMs: number) => string;
+  scheduleLocationReminder?: (id: string, task: string, placeQuery: string, mode: string) => string;
+  cancelSmartReminder?: (id: string) => string;
   getDeviceStatusJson?: () => string;
   navigateTo?: (place: string) => string;
   getClipboardText?: () => string;

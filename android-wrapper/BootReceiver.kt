@@ -23,5 +23,8 @@ class BootReceiver : BroadcastReceiver() {
         if (wakeEnabled) {
             WakeWordService.startService(context)
         }
+
+        ReminderReceiver.rescheduleAllFromPrefs(context)
+        LocationReminderService.startIfNeeded(context)
     }
 }

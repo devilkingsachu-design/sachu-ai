@@ -58,6 +58,7 @@ import {
   saveSessionEntities,
 } from './services/sessionMemory';
 import { executeRoutineMacro } from './services/routines';
+import { buildOfflineCatchUpBriefing } from './services/reminders';
 import { ScreenWakeLockManager } from './audio/wakeLock';
 import type {
   AIProvider,
@@ -173,6 +174,7 @@ export default function App() {
   const sleepWindDownTimerRef = useRef<number | null>(null);
   const pendingVoiceDeleteRef = useRef(false);
   const pendingSleepAlarmRef = useRef(false);
+  const routineModeRef = useRef<RoutineMode>('normal');
   const pendingScreenVisionRef = useRef<
     Map<string, (snap: { screenNodes: string; imageBase64?: string }) => void>
   >(new Map());
@@ -938,6 +940,7 @@ export default function App() {
             pendingSleepAlarmRef.current = true;
           }
           if (routed.routineMode) {
+            routineModeRef.current = routed.routineMode;
             setRoutineMode(routed.routineMode);
           }
           if (routed.pendingConfirmation) {
@@ -1014,6 +1017,116 @@ export default function App() {
             });
             extractAndRememberEntities(visionReply);
             speakAndAppend(visionReply);
+            return;
+          }
+          if (routed.autoReplyRequest) {
+            const { target, senderName, appLabel, messageText } = routed.autoReplyRequest;
+            const label = currentSettings.honorific === "ma'am" ? "Ma'am" : 'Sir';
+            if (!online) {
+              speakAndAppend(OFFLINE_FALLBACK_MESSAGE);
+              return;
+            }
+            const lowerApp = appLabel.toLowerCase();
+            const isEmail = lowerApp.includes('gmail') || lowerApp.includes('mail') || lowerApp.includes('outlook');
+            const activeMode = routineModeRef.current;
+            const toneRule = isEmail
+              ? 'Write a polite, clear, professional email reply (1-2 short sentences).'
+              : 'Write a natural, casual, concise chat reply (1 short sentence, sounding like the user personally typing).';
+            const modeContext =
+              activeMode === 'gaming'
+                ? 'The user is currently in Gaming Mode (busy playing).'
+                : activeMode === 'focus'
+                  ? 'The user is currently in Work/Focus Mode (occupied with deep work).'
+                  : activeMode === 'sleep'
+                    ? 'The user is currently in Sleep Mode (resting/asleep).'
+                    : 'The user is currently in Normal Mode.';
+
+            const draftPrompt = [
+              `Draft ONLY the reply message text to send on ${appLabel} to ${senderName}.`,
+              `Incoming message: "${messageText || '(no body preview)'}"`,
+              modeContext,
+              toneRule,
+              'Use any relevant facts from your Long-Term Memory Vault automatically if helpful.',
+              'Write in first-person as the user (do NOT say "Sachu AI speaking").',
+              'Return ONLY the exact reply text with no quotes, no labels, and no extra commentary.',
+            ].join('\n');
+
+            const rawDraft = await sendAssistantMessage({
+              settings: currentSettings,
+              history: [],
+              prompt: draftPrompt,
+            });
+            const generatedReply = rawDraft
+              .trim()
+              .replace(/^["'“”]+|["'“”]+$/g, '')
+              .replace(/^(?:reply|message)\s*:\s*/i, '')
+              .trim();
+
+            if (!generatedReply) {
+              speakAndAppend(`I could not generate a reply for ${senderName}, ${label}.`);
+              return;
+            }
+
+            const rawResult = window.AndroidBridge?.replyToUniversalNotification?.(target, generatedReply);
+            let parsedResult: { ok?: boolean; senderName?: string; appLabel?: string; message?: string } = {};
+            if (rawResult) {
+              try {
+                parsedResult = JSON.parse(rawResult) as typeof parsedResult;
+              } catch {
+                parsedResult = {};
+              }
+            }
+
+            if (parsedResult.ok === true) {
+              const resolvedSender = (parsedResult.senderName || senderName).trim();
+              const resolvedApp = (parsedResult.appLabel || appLabel).trim();
+              speakAndAppend(
+                `I have replied to ${resolvedSender} on ${resolvedApp} saying: '${generatedReply}', ${label}.`
+              );
+            } else {
+              speakAndAppend(
+                parsedResult.message ||
+                  `Unable to send the drafted reply to ${senderName} on ${appLabel}, ${label}.`
+              );
+            }
+            return;
+          }
+          if (routed.catchUpRequest) {
+            const payload = routed.catchUpRequest;
+            const label = currentSettings.honorific === "ma'am" ? "Ma'am" : 'Sir';
+            if (!online) {
+              speakAndAppend(buildOfflineCatchUpBriefing(payload, currentSettings.honorific));
+              return;
+            }
+            const catchUpPrompt = [
+              `Deliver a crisp, priority-ranked 15-second Ultron-style spoken catch-up briefing for ${label}.`,
+              'Rules:',
+              '1. Highlight MISSED CALLS first (name, app if not regular Phone, and count).',
+              '2. Then summarize unread messages grouped by sender and app with counts (e.g., "3 messages from Dr Kishore on WhatsApp").',
+              '3. Prioritize human/urgent conversations and completely skip any remaining spam, promotional, or automated alerts.',
+              `4. Keep total speech tight (~35-55 words, plain prose only, no bullets/markdown/emojis) and end by asking: "Would you like me to call anyone back or reply to any of these, ${label}?"`,
+              '',
+              '[Live Android Catch-Up JSON]',
+              JSON.stringify(payload),
+            ].join('\n');
+
+            try {
+              const catchUpReply = await sendAssistantMessage({
+                settings: currentSettings,
+                history: [],
+                prompt: catchUpPrompt,
+              });
+              const cleanReply = catchUpReply.trim();
+              const hasQuestion = /call anyone back|reply to any of these/i.test(cleanReply);
+              const finalBriefing = cleanReply
+                ? hasQuestion
+                  ? cleanReply
+                  : `${cleanReply} Would you like me to call anyone back or reply to any of these, ${label}?`
+                : buildOfflineCatchUpBriefing(payload, currentSettings.honorific);
+              speakAndAppend(finalBriefing);
+            } catch {
+              speakAndAppend(buildOfflineCatchUpBriefing(payload, currentSettings.honorific));
+            }
             return;
           }
           deviceContext = routed.deviceContext;
@@ -1391,6 +1504,7 @@ export default function App() {
       const outcome = executeRoutineMacro(nextMode, {
         honorific: settingsRef.current.honorific,
       });
+      routineModeRef.current = outcome.mode;
       setRoutineMode(outcome.mode);
       pendingSleepAlarmRef.current = outcome.awaitingSleepAlarmConfirm;
       setMessages((prev) => [

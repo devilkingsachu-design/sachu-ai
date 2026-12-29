@@ -11,6 +11,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -49,6 +52,7 @@
     <uses-permission android:name="android.permission.WRITE_CALENDAR" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
 
     <!-- Optional hardware features -->
     <uses-feature android:name="android.software.live_wallpaper" android:required="false" />
@@ -106,11 +110,17 @@
             android:foregroundServiceType="microphone"
             android:stopWithTask="false" />
 
-        <!-- Translucent touch-passthrough mini hologram overlay blended over external apps -->
+        <!-- Subtle touch-passthrough mini hologram overlay + continuous voice foreground service -->
         <service
             android:name=".FloatingHologramService"
             android:enabled="true"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="microphone|specialUse"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Persistent AI co-pilot overlay, TTS playback, and hands-free voice automation while operating external apps." />
+        </service>
 
         <!-- Quantum Core Interactive Live Wallpaper -->
         <service
@@ -154,7 +164,15 @@
             </intent-filter>
         </service>
 
-        <!-- Restore background wake-word assistant after device reboot -->
+        <!-- Lightweight 60-second location reminder monitor foreground service -->
+        <service
+            android:name=".LocationReminderService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="location"
+            android:stopWithTask="false" />
+
+        <!-- Restore background wake-word assistant and smart reminders after device reboot -->
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"
@@ -163,6 +181,12 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <!-- Exact AlarmManager receiver for Smart Time Reminders -->
+        <receiver
+            android:name=".ReminderReceiver"
+            android:enabled="true"
+            android:exported="false" />
 
         <!-- FileProvider for securely sharing synthesized WhatsApp voice note audio files -->
         <provider

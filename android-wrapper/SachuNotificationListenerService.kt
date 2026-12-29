@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.app.RemoteInput
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
@@ -16,6 +17,12 @@ import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
+import android.Manifest
+import android.content.pm.PackageManager
+import android.provider.CallLog
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -23,9 +30,14 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Notification & Mail listener allowing Sachu AI to read recent WhatsApp, Gmail,
- * Telegram, SMS, and call notifications, send inline RemoteInput replies, and
- * whisper incoming priority alerts quietly when wired/Bluetooth earphones are connected.
+ * Universal Notification Listener for ALL communication, social, and email apps
+ * (WhatsApp, Instagram, Gmail, Snapchat, Telegram, Messages/SMS, etc.):
+ * - Caches any RemoteInput reply action keyed by "${appLabel.lowercase()}:${senderName.lowercase()}"
+ *   plus a rolling `lastIncomingNotification` pointer.
+ * - Falls back to opening the notification's `contentIntent` and invoking SachuAccessibilityService
+ *   to paste & send when a notification lacks RemoteInput.
+ * - Whispers incoming messages when wired/Bluetooth earphones are connected and automatically
+ *   triggers `startVoiceListening()` in UtteranceProgressListener.onDone.
  */
 class SachuNotificationListenerService : NotificationListenerService(), TextToSpeech.OnInitListener {
 
@@ -37,12 +49,30 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         val text: String,
         val timestamp: Long,
         val category: String,
-        val canReply: Boolean
+        val canReply: Boolean,
+        val hasRemoteInput: Boolean
     )
 
-    private data class ReplyAction(
-        val pendingIntent: PendingIntent,
-        val remoteInput: RemoteInput
+    data class CachedReplyEntry(
+        val key: String,
+        val senderName: String,
+        val appLabel: String,
+        val packageName: String,
+        val messageText: String,
+        val category: String,
+        val timestamp: Long,
+        val replyAction: Notification.Action?,
+        val remoteInput: RemoteInput?,
+        val contentIntent: PendingIntent?
+    )
+
+    data class ReplyDispatchResult(
+        val ok: Boolean,
+        val senderName: String,
+        val appLabel: String,
+        val messageText: String,
+        val mode: String,
+        val detail: String
     )
 
     companion object {
@@ -50,26 +80,76 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         var instance: SachuNotificationListenerService? = null
             private set
 
-        private const val MAX_ITEMS = 40
+        @Volatile
+        var lastIncomingNotification: CachedReplyEntry? = null
+            private set
+
+        private const val MAX_ITEMS = 60
         private const val PREFS_NAME = "sachu_prefs"
         const val KEY_WHISPER_NOTIFICATIONS = "whisper_notifications_enabled"
+        private const val UTTERANCE_WHISPER_REPLY_PREFIX = "sachu_whisper_reply_"
+        private const val UTTERANCE_WHISPER_ALERT_PREFIX = "sachu_whisper_alert_"
+
         private val recentItems = CopyOnWriteArrayList<CapturedNotification>()
-        private val replyActions = ConcurrentHashMap<String, ReplyAction>()
+        private val replyEntriesByKey = ConcurrentHashMap<String, CachedReplyEntry>()
+        private val replyEntriesByAppSender = ConcurrentHashMap<String, CachedReplyEntry>()
         private val whisperCooldowns = ConcurrentHashMap<String, Long>()
 
-        private val WATCHED_PACKAGES = mapOf(
-            "com.whatsapp" to "WhatsApp",
-            "com.whatsapp.w4b" to "WhatsApp Business",
-            "com.google.android.gm" to "Gmail",
-            "org.telegram.messenger" to "Telegram",
-            "com.google.android.apps.messaging" to "Messages",
-            "com.samsung.android.messaging" to "Messages",
-            "com.android.mms" to "SMS"
+        private val IGNORED_PACKAGES = setOf(
+            "android",
+            "com.android.systemui",
+            "com.google.android.gms",
+            "com.google.android.gsf",
+            "com.android.vending",
+            "com.android.providers.downloads"
+        )
+
+        private val IGNORED_CATEGORIES = setOf(
+            Notification.CATEGORY_TRANSPORT,
+            Notification.CATEGORY_SERVICE,
+            Notification.CATEGORY_PROGRESS,
+            Notification.CATEGORY_SYSTEM,
+            Notification.CATEGORY_RECOMMENDATION,
+            Notification.CATEGORY_STATUS,
+            Notification.CATEGORY_ALARM,
+            Notification.CATEGORY_STOPWATCH
+        )
+
+        private val NOISE_TEXT_REGEX = Regex(
+            "\\b(sending file|sending message|uploading|downloading|syncing|backing up|checking for new messages|waiting for network|preparing|extracting|copying)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val PROMO_SPAM_REGEX = Regex(
+            "\\b(unsubscribe|%\\s*off|flat\\s*\\d+%|cashback|promo\\s*code|coupon|limited\\s*time\\s*offer|flash\\s*sale|shop\\s*now|buy\\s*now|win\\s*a\\s*prize|claim\\s*your|special\\s*offer|deal\\s*of\\s*the\\s*day)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val MISSED_CALL_REGEX = Regex(
+            "\\b(missed\\s+(?:voice\\s+|video\\s+|audio\\s+)?call|missed\\s+call\\s+from|you\\s+missed\\s+a\\s+call)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val MALE_VOICE_HINTS = listOf(
+            "en-in-x-end", "en-in-x-ene", "en-gb-x-gbb", "en-gb-x-gbd",
+            "en-us-x-iom", "en-us-x-iol", "male", "man"
+        )
+        private val FEMALE_VOICE_HINTS = listOf(
+            "en-in-x-ena", "en-in-x-enc", "en-gb-x-gba", "en-gb-x-gbc",
+            "en-us-x-iog", "en-us-x-sfg", "female", "woman"
+        )
+
+        private val GENERIC_TARGET_TOKENS = setOf(
+            "", "him", "her", "them", "last", "latest", "recent", "reply", "it", "this", "message", "sender"
         )
 
         fun getUnreadPriorityCount(): Int {
             return recentItems.count { item ->
-                WATCHED_PACKAGES.containsKey(item.packageName) ||
+                item.hasRemoteInput ||
+                    item.category == Notification.CATEGORY_MESSAGE ||
+                    item.category == Notification.CATEGORY_EMAIL ||
+                    item.category == Notification.CATEGORY_CALL ||
+                    item.category == Notification.CATEGORY_SOCIAL ||
                     item.category == "msg" ||
                     item.category == "email" ||
                     item.category == "call"
@@ -80,7 +160,10 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     private val mainHandler = Handler(Looper.getMainLooper())
     private var whisperTts: TextToSpeech? = null
     private var whisperTtsReady = false
+    private var cachedMaleVoice: Voice? = null
+    private var cachedFemaleVoice: Voice? = null
     private var pendingWhisperText: String? = null
+    private var pendingWhisperTriggersMic = false
 
     private fun isMasterPowerOn(): Boolean {
         return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
@@ -136,7 +219,8 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         if (status == TextToSpeech.SUCCESS) {
             whisperTtsReady = true
             whisperTts?.let { engine ->
-                val targetLocale = if (engine.isLanguageAvailable(Locale.UK) >= TextToSpeech.LANG_AVAILABLE) Locale.UK else Locale.US
+                val targetLocale =
+                    if (engine.isLanguageAvailable(Locale.UK) >= TextToSpeech.LANG_AVAILABLE) Locale.UK else Locale.US
                 engine.setLanguage(targetLocale)
                 val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
@@ -144,63 +228,103 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                     .build()
                 engine.setAudioAttributes(attrs)
                 engine.setSpeechRate(0.96f)
+
+                try {
+                    val engVoices = engine.voices?.filter {
+                        it.locale.language == "en" && !it.isNetworkConnectionRequired
+                    }.orEmpty()
+                    cachedMaleVoice = engVoices.firstOrNull { v ->
+                        val name = v.name.lowercase(Locale.ROOT)
+                        MALE_VOICE_HINTS.any { hint -> name.contains(hint) }
+                    }
+                    cachedFemaleVoice = engVoices.firstOrNull { v ->
+                        val name = v.name.lowercase(Locale.ROOT)
+                        FEMALE_VOICE_HINTS.any { hint -> name.contains(hint) }
+                    }
+                } catch (_: Exception) {
+                    // ignore voice enumeration errors
+                }
+
+                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId != null && utteranceId.startsWith(UTTERANCE_WHISPER_REPLY_PREFIX)) {
+                            mainHandler.post {
+                                startVoiceListening()
+                            }
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {}
+                })
             }
+
             val queued = pendingWhisperText
+            val shouldMic = pendingWhisperTriggersMic
             pendingWhisperText = null
+            pendingWhisperTriggersMic = false
             if (!queued.isNullOrBlank()) {
-                speakWhisperInternal(queued)
+                speakWhisperInternal(queued, shouldMic)
             }
         } else {
             whisperTtsReady = false
         }
     }
 
-    private fun maybeWhisperNotification(item: CapturedNotification) {
+    private fun startVoiceListening() {
+        if (!isMasterPowerOn()) return
+        AndroidBridge.startVoiceListeningFromService(this)
+    }
+
+    private fun maybeWhisperNotification(entry: CachedReplyEntry) {
         if (!isMasterPowerOn() || !isWhisperEnabled()) return
         if (!areEarphonesConnected()) return
 
-        val isPriority = WATCHED_PACKAGES.containsKey(item.packageName) ||
-            item.category == Notification.CATEGORY_MESSAGE ||
-            item.category == Notification.CATEGORY_EMAIL ||
-            item.category == Notification.CATEGORY_CALL ||
-            item.category == "msg" ||
-            item.category == "email" ||
-            item.category == "call"
-        if (!isPriority) return
-
-        val dedupKey = "${item.packageName}:${item.title}:${item.text.take(40)}"
+        val dedupKey = "${entry.packageName}:${entry.senderName}:${entry.messageText.take(40)}"
         val now = System.currentTimeMillis()
         val last = whisperCooldowns[dedupKey] ?: 0L
         if (now - last < 5000L) return
         whisperCooldowns[dedupKey] = now
 
         val honorific = getHonorificLabel()
-        val sender = item.title.ifBlank { item.appLabel }
-        val snippet = item.text.take(120)
-        val spoken = if (item.category == Notification.CATEGORY_CALL || item.category == "call") {
-            "$honorific, incoming call from $sender."
+        val isCall = entry.category == Notification.CATEGORY_CALL || entry.category == "call"
+        val snippet = entry.messageText.take(140)
+        val spoken = if (isCall) {
+            "$honorific, incoming call from ${entry.senderName}."
         } else {
-            "$honorific, ${item.appLabel} message from $sender: $snippet. Shall I reply?"
+            "$honorific, new ${entry.appLabel} message from ${entry.senderName}: $snippet. What should I reply?"
         }
 
         mainHandler.post {
             if (!isWhisperEnabled() || !areEarphonesConnected()) return@post
             if (!whisperTtsReady || whisperTts == null) {
                 pendingWhisperText = spoken
+                pendingWhisperTriggersMic = !isCall
                 initWhisperTtsIfNeeded()
                 return@post
             }
-            speakWhisperInternal(spoken)
+            speakWhisperInternal(spoken, triggerMicAfter = !isCall)
         }
     }
 
-    private fun speakWhisperInternal(text: String) {
+    private fun speakWhisperInternal(text: String, triggerMicAfter: Boolean) {
         val engine = whisperTts ?: return
         try {
-            val params = Bundle().apply {
-                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 0.55f)
+            val isFemale = getHonorificLabel() == "Ma'am"
+            val chosen = if (isFemale) cachedFemaleVoice else cachedMaleVoice
+            if (chosen != null) {
+                engine.voice = chosen
+                engine.setPitch(if (isFemale) 1.08f else 0.72f)
+            } else {
+                engine.setPitch(if (isFemale) 1.08f else 0.72f)
             }
-            engine.speak(text, TextToSpeech.QUEUE_ADD, params, "sachu_whisper_${System.currentTimeMillis()}")
+
+            val prefix = if (triggerMicAfter) UTTERANCE_WHISPER_REPLY_PREFIX else UTTERANCE_WHISPER_ALERT_PREFIX
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 0.72f)
+            }
+            engine.speak(text, TextToSpeech.QUEUE_ADD, params, "$prefix${System.currentTimeMillis()}")
         } catch (_: Exception) {
             // ignore speak error
         }
@@ -209,6 +333,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         pendingWhisperText = null
+        pendingWhisperTriggersMic = false
         whisperTtsReady = false
         try {
             whisperTts?.stop()
@@ -224,9 +349,8 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         super.onListenerConnected()
         instance = this
         if (!isMasterPowerOn()) return
-        // Seed list from currently active notifications
         try {
-            activeNotifications?.forEach { captureNotification(it) }
+            activeNotifications?.forEach { captureNotification(it, seedOnly = true) }
         } catch (_: Exception) {
             // Ignore transient binder errors
         }
@@ -242,81 +366,268 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (!isMasterPowerOn()) return
         sbn ?: return
-        val captured = captureNotification(sbn)
-        if (captured != null) {
-            maybeWhisperNotification(captured)
+        val entry = captureNotification(sbn, seedOnly = false)
+        if (entry != null) {
+            maybeWhisperNotification(entry)
         }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         sbn ?: return
-        replyActions.remove(sbn.key)
+        replyEntriesByKey.remove(sbn.key)
     }
 
-    private fun captureNotification(sbn: StatusBarNotification): CapturedNotification? {
+    private fun isCommunicationOrSocialApp(pkg: String, hasRemoteInput: Boolean, category: String): Boolean {
+        if (hasRemoteInput) return true
+        if (category == Notification.CATEGORY_MESSAGE ||
+            category == Notification.CATEGORY_EMAIL ||
+            category == Notification.CATEGORY_SOCIAL ||
+            category == Notification.CATEGORY_CALL
+        ) {
+            return true
+        }
+        // Check well-known package hints or non-system user apps
+        val lp = pkg.lowercase(Locale.ROOT)
+        if (lp.contains("whatsapp") || lp.contains("instagram") || lp.contains("snapchat") ||
+            lp.contains("telegram") || lp.contains("messenger") || lp.contains("discord") ||
+            lp.contains("slack") || lp.contains("teams") || lp.contains("signal") ||
+            lp.contains("mail") || lp.contains("gm") || lp.contains("outlook") ||
+            lp.contains("mms") || lp.contains("sms") || lp.contains("messaging") ||
+            lp.contains("twitter") || lp.contains("linkedin") || lp.contains("reddit")
+        ) {
+            return true
+        }
+        return try {
+            val info = packageManager.getApplicationInfo(pkg, 0)
+            (info.flags and ApplicationInfo.FLAG_SYSTEM) == 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun captureNotification(sbn: StatusBarNotification, seedOnly: Boolean): CachedReplyEntry? {
         val pkg = sbn.packageName ?: return null
-        if (pkg == packageName) return null
+        if (pkg == packageName || IGNORED_PACKAGES.contains(pkg)) return null
 
         val notification = sbn.notification ?: return null
+
+        // Skip ongoing, foreground service, and progress notifications ("Sending file...", media players)
+        if (sbn.isOngoing) return null
+        if ((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0) return null
+        if ((notification.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) return null
+
+        val category = notification.category.orEmpty()
+        if (IGNORED_CATEGORIES.contains(category)) return null
+
         val extras = notification.extras ?: return null
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val text = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+        if (extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0) > 0) return null
+
+        val rawConvTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
+        val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val senderName = rawTitle.ifBlank { rawConvTitle }
+        val messageText = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
             ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
 
-        if (title.isEmpty() && text.isEmpty()) return null
+        if (senderName.isEmpty() && messageText.isEmpty()) return null
+        if (NOISE_TEXT_REGEX.containsMatchIn(messageText)) return null
 
-        val appLabel = WATCHED_PACKAGES[pkg] ?: try {
+        val extracted = extractReplyAction(notification)
+        val hasRemoteInput = extracted != null
+
+        if (!isCommunicationOrSocialApp(pkg, hasRemoteInput, category)) return null
+
+        val appLabel = try {
             val info = packageManager.getApplicationInfo(pkg, 0)
-            packageManager.getApplicationLabel(info).toString()
+            packageManager.getApplicationLabel(info).toString().trim().ifBlank { pkg }
         } catch (_: PackageManager.NameNotFoundException) {
             pkg
         }
 
-        val replyAction = extractReplyAction(notification)
-        if (replyAction != null) {
-            replyActions[sbn.key] = replyAction
+        val resolvedSender = senderName.ifBlank { appLabel }
+        val entry = CachedReplyEntry(
+            key = sbn.key,
+            senderName = resolvedSender,
+            appLabel = appLabel,
+            packageName = pkg,
+            messageText = messageText,
+            category = category.ifBlank { if (hasRemoteInput) "msg" else "other" },
+            timestamp = sbn.postTime,
+            replyAction = extracted?.first,
+            remoteInput = extracted?.second,
+            contentIntent = notification.contentIntent
+        )
+
+        val mapKey = "${appLabel.lowercase(Locale.ROOT)}:${resolvedSender.lowercase(Locale.ROOT)}"
+        replyEntriesByKey[sbn.key] = entry
+        replyEntriesByAppSender[mapKey] = entry
+
+        if (!seedOnly || lastIncomingNotification == null) {
+            lastIncomingNotification = entry
         }
 
         val item = CapturedNotification(
             key = sbn.key,
             packageName = pkg,
             appLabel = appLabel,
-            title = title,
-            text = text,
+            title = resolvedSender,
+            text = messageText,
             timestamp = sbn.postTime,
-            category = notification.category ?: if (WATCHED_PACKAGES.containsKey(pkg)) "msg" else "other",
-            canReply = replyAction != null
+            category = entry.category,
+            canReply = hasRemoteInput || entry.contentIntent != null,
+            hasRemoteInput = hasRemoteInput
         )
 
         recentItems.removeAll { it.key == sbn.key }
         recentItems.add(0, item)
         while (recentItems.size > MAX_ITEMS) {
             val removed = recentItems.removeAt(recentItems.lastIndex)
-            replyActions.remove(removed.key)
+            replyEntriesByKey.remove(removed.key)
         }
-        return item
+        return entry
     }
 
-    private fun extractReplyAction(notification: Notification): ReplyAction? {
+    private fun extractReplyAction(notification: Notification): Pair<Notification.Action, RemoteInput>? {
         val actions = notification.actions ?: return null
         for (action in actions) {
-            val inputs = action.remoteInputs ?: continue
-            val input = inputs.firstOrNull { it.allowFreeFormInput } ?: inputs.firstOrNull()
-            if (input != null && action.actionIntent != null) {
-                return ReplyAction(action.actionIntent, input)
+            val inputs = action.remoteInputs
+            if (inputs != null && inputs.isNotEmpty() && action.actionIntent != null) {
+                val input = inputs.firstOrNull { it.allowFreeFormInput } ?: inputs[0]
+                return action to input
             }
         }
         return null
     }
 
+    private fun resolveTargetEntry(targetSenderOrApp: String?): CachedReplyEntry? {
+        val cleaned = targetSenderOrApp?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (GENERIC_TARGET_TOKENS.contains(cleaned)) {
+            return lastIncomingNotification
+        }
+
+        // 1. Exact composite match ("app:sender")
+        replyEntriesByAppSender[cleaned]?.let { return it }
+
+        // 2. Match newest entry by sender name or app label
+        val candidates = (replyEntriesByKey.values + replyEntriesByAppSender.values)
+            .distinctBy { it.key }
+            .sortedByDescending { it.timestamp }
+
+        candidates.firstOrNull {
+            it.senderName.equals(cleaned, ignoreCase = true) ||
+                it.appLabel.equals(cleaned, ignoreCase = true)
+        }?.let { return it }
+
+        candidates.firstOrNull {
+            it.senderName.lowercase(Locale.ROOT).contains(cleaned) ||
+                it.appLabel.lowercase(Locale.ROOT).contains(cleaned) ||
+                cleaned.contains(it.appLabel.lowercase(Locale.ROOT)) ||
+                cleaned.contains(it.senderName.lowercase(Locale.ROOT))
+        }?.let { return it }
+
+        return lastIncomingNotification
+    }
+
+    fun getLastIncomingNotificationJson(): String {
+        val entry = lastIncomingNotification ?: return "{}"
+        return JSONObject().apply {
+            put("key", entry.key)
+            put("senderName", entry.senderName)
+            put("appLabel", entry.appLabel)
+            put("packageName", entry.packageName)
+            put("messageText", entry.messageText)
+            put("category", entry.category)
+            put("timestamp", entry.timestamp)
+            put("hasRemoteInput", entry.remoteInput != null)
+            put("canReply", entry.remoteInput != null || entry.contentIntent != null)
+        }.toString()
+    }
+
+    fun replyToUniversalNotification(targetSenderOrApp: String?, replyText: String): ReplyDispatchResult {
+        if (!isMasterPowerOn()) {
+            return ReplyDispatchResult(false, "", "", "", "none", AndroidBridge.POWER_OFF_ERROR_MESSAGE)
+        }
+        val cleanReply = replyText.trim()
+        if (cleanReply.isEmpty()) {
+            return ReplyDispatchResult(false, "", "", "", "none", "Reply text is empty.")
+        }
+        val entry = resolveTargetEntry(targetSenderOrApp)
+            ?: return ReplyDispatchResult(false, "", "", "", "none", "No incoming notification cached to reply to.")
+
+        // Primary path: direct background RemoteInput reply without opening the app
+        val action = entry.replyAction
+        val input = entry.remoteInput
+        if (action?.actionIntent != null && input != null) {
+            return try {
+                val fillInIntent = Intent()
+                val bundle = Bundle()
+                bundle.putCharSequence(input.resultKey, cleanReply)
+                RemoteInput.addResultsToIntent(arrayOf(input), fillInIntent, bundle)
+                action.actionIntent.send(this, 0, fillInIntent)
+                ReplyDispatchResult(
+                    ok = true,
+                    senderName = entry.senderName,
+                    appLabel = entry.appLabel,
+                    messageText = entry.messageText,
+                    mode = "remote_input",
+                    detail = "Sent direct reply to ${entry.senderName} on ${entry.appLabel}."
+                )
+            } catch (e: Exception) {
+                ReplyDispatchResult(
+                    ok = false,
+                    senderName = entry.senderName,
+                    appLabel = entry.appLabel,
+                    messageText = entry.messageText,
+                    mode = "remote_input",
+                    detail = e.message ?: "RemoteInput dispatch failed."
+                )
+            }
+        }
+
+        // Fallback path: open the exact thread via contentIntent and paste+send via SachuAccessibilityService
+        val contentIntent = entry.contentIntent
+        val accessibility = SachuAccessibilityService.instance
+        if (contentIntent != null && accessibility != null) {
+            return try {
+                contentIntent.send()
+                accessibility.pasteAndSendReplyInCurrentThreadAsync(cleanReply, entry.appLabel)
+                ReplyDispatchResult(
+                    ok = true,
+                    senderName = entry.senderName,
+                    appLabel = entry.appLabel,
+                    messageText = entry.messageText,
+                    mode = "accessibility_fallback",
+                    detail = "Opened ${entry.appLabel} thread for ${entry.senderName} and dispatched reply."
+                )
+            } catch (e: Exception) {
+                ReplyDispatchResult(
+                    ok = false,
+                    senderName = entry.senderName,
+                    appLabel = entry.appLabel,
+                    messageText = entry.messageText,
+                    mode = "accessibility_fallback",
+                    detail = e.message ?: "Fallback thread reply failed."
+                )
+            }
+        }
+
+        return ReplyDispatchResult(
+            ok = false,
+            senderName = entry.senderName,
+            appLabel = entry.appLabel,
+            messageText = entry.messageText,
+            mode = "none",
+            detail = "No reply action available for ${entry.senderName} on ${entry.appLabel}. Enable Accessibility Service for fallback replies."
+        )
+    }
+
     fun getNotificationsJson(filterApp: String? = null): String {
         if (!isMasterPowerOn()) return "[]"
         val array = JSONArray()
-        val normalized = filterApp?.trim()?.lowercase().orEmpty()
+        val normalized = filterApp?.trim()?.lowercase(Locale.ROOT).orEmpty()
         for (item in recentItems) {
             if (normalized.isNotEmpty() &&
-                !item.appLabel.lowercase().contains(normalized) &&
-                !item.packageName.lowercase().contains(normalized)
+                !item.appLabel.lowercase(Locale.ROOT).contains(normalized) &&
+                !item.packageName.lowercase(Locale.ROOT).contains(normalized)
             ) {
                 continue
             }
@@ -330,6 +641,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                     put("timestamp", item.timestamp)
                     put("category", item.category)
                     put("canReply", item.canReply)
+                    put("hasRemoteInput", item.hasRemoteInput)
                 }
             )
         }
@@ -338,17 +650,13 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
     fun getLatestMessagesJson(limit: Int = 6): String {
         if (!isMasterPowerOn()) return "[]"
-        val messagingPackages = setOf(
-            "com.whatsapp",
-            "com.whatsapp.w4b",
-            "com.google.android.gm",
-            "org.telegram.messenger",
-            "com.google.android.apps.messaging",
-            "com.samsung.android.messaging",
-            "com.android.mms"
-        )
         val prioritized = recentItems.filter {
-            messagingPackages.contains(it.packageName) || it.category == "msg" || it.category == "email"
+            it.hasRemoteInput ||
+                it.category == Notification.CATEGORY_MESSAGE ||
+                it.category == Notification.CATEGORY_EMAIL ||
+                it.category == Notification.CATEGORY_SOCIAL ||
+                it.category == "msg" ||
+                it.category == "email"
         }
         val sourceList = if (prioritized.isNotEmpty()) prioritized else recentItems
         val array = JSONArray()
@@ -370,18 +678,217 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
     fun replyToNotification(key: String, replyText: String): Boolean {
         if (!isMasterPowerOn()) return false
-        val action = replyActions[key] ?: return false
+        val entry = replyEntriesByKey[key] ?: return false
+        val action = entry.replyAction ?: return false
+        val input = entry.remoteInput ?: return false
         val trimmed = replyText.trim()
         if (trimmed.isEmpty()) return false
         return try {
             val fillInIntent = Intent()
             val bundle = Bundle()
-            bundle.putCharSequence(action.remoteInput.resultKey, trimmed)
-            RemoteInput.addResultsToIntent(arrayOf(action.remoteInput), fillInIntent, bundle)
-            action.pendingIntent.send(this, 0, fillInIntent)
+            bundle.putCharSequence(input.resultKey, trimmed)
+            RemoteInput.addResultsToIntent(arrayOf(input), fillInIntent, bundle)
+            action.actionIntent.send(this, 0, fillInIntent)
             true
         } catch (_: Exception) {
             false
         }
+    }
+
+    /**
+     * Collects missed calls (Android CallLog MISSED_TYPE + missed-call notifications from WhatsApp/dialers)
+     * and unread messages grouped by sender & app with message counts, filtering out promotional spam.
+     */
+    fun getCatchUpSummaryJson(context: Context): String {
+        if (!isMasterPowerOn()) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("missedCallCount", 0)
+                put("unreadMessageCount", 0)
+                put("missedCalls", JSONArray())
+                put("groupedMessages", JSONArray())
+            }.toString()
+        }
+
+        val now = System.currentTimeMillis()
+        val lookbackCutoff = now - 24L * 60L * 60L * 1000L
+
+        data class MissedCallAgg(
+            val caller: String,
+            val app: String,
+            var count: Int,
+            var latestTimestamp: Long
+        )
+
+        data class MessageGroupAgg(
+            val sender: String,
+            val app: String,
+            val packageName: String,
+            val category: String,
+            var count: Int,
+            var latestText: String,
+            var latestTimestamp: Long,
+            var canReply: Boolean
+        )
+
+        val missedCallsMap = LinkedHashMap<String, MissedCallAgg>()
+        val groupedMsgsMap = LinkedHashMap<String, MessageGroupAgg>()
+
+        // 1. Read cellular missed calls from Android CallLog (past 24 hours)
+        if (ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_CALL_LOG
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                val cursor = context.contentResolver.query(
+                    CallLog.Calls.CONTENT_URI,
+                    arrayOf(
+                        CallLog.Calls.CACHED_NAME,
+                        CallLog.Calls.NUMBER,
+                        CallLog.Calls.DATE,
+                        CallLog.Calls.TYPE,
+                        CallLog.Calls.IS_READ
+                    ),
+                    "${CallLog.Calls.TYPE} = ? AND ${CallLog.Calls.DATE} >= ?",
+                    arrayOf(CallLog.Calls.MISSED_TYPE.toString(), lookbackCutoff.toString()),
+                    "${CallLog.Calls.DATE} DESC"
+                )
+                cursor?.use {
+                    var seen = 0
+                    while (it.moveToNext() && seen < 20) {
+                        seen++
+                        val isRead = it.getInt(4)
+                        val cachedName = it.getString(0)?.trim().orEmpty()
+                        val number = it.getString(1)?.trim().orEmpty()
+                        val ts = it.getLong(2)
+                        val caller = cachedName.ifBlank { number.ifBlank { "Unknown caller" } }
+                        // Prefer unread missed calls, or missed calls from the last 12 hours
+                        if (isRead == 0 || (now - ts) <= 12L * 60L * 60L * 1000L) {
+                            val key = "phone:${caller.lowercase(Locale.ROOT)}"
+                            val existing = missedCallsMap[key]
+                            if (existing == null) {
+                                missedCallsMap[key] = MissedCallAgg(caller, "Phone", 1, ts)
+                            } else {
+                                existing.count += 1
+                                if (ts > existing.latestTimestamp) existing.latestTimestamp = ts
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Ignore CallLog access issues
+            }
+        }
+
+        // 2. Inspect captured notifications: separate missed calls (WhatsApp/Instagram/Dialer) from unread messages
+        val snapshot = recentItems.toList()
+        for (item in snapshot) {
+            val title = item.title.trim()
+            val text = item.text.trim()
+            val app = item.appLabel.trim().ifBlank { item.packageName }
+            val combined = "$title $text"
+
+            val isMissedCallNotif = item.category == Notification.CATEGORY_CALL ||
+                item.category == "call" ||
+                MISSED_CALL_REGEX.containsMatchIn(combined)
+
+            if (isMissedCallNotif && MISSED_CALL_REGEX.containsMatchIn(combined)) {
+                val caller = title.ifBlank { app }
+                val key = "${app.lowercase(Locale.ROOT)}:${caller.lowercase(Locale.ROOT)}"
+                val existing = missedCallsMap[key]
+                if (existing == null) {
+                    missedCallsMap[key] = MissedCallAgg(caller, app, 1, item.timestamp)
+                } else {
+                    existing.count += 1
+                    if (item.timestamp > existing.latestTimestamp) existing.latestTimestamp = item.timestamp
+                }
+                continue
+            }
+
+            // Skip obvious promotional/spam alerts unless it has a direct chat RemoteInput
+            if (!item.hasRemoteInput &&
+                (item.category == Notification.CATEGORY_PROMO || PROMO_SPAM_REGEX.containsMatchIn(combined))
+            ) {
+                continue
+            }
+
+            val isMessageLike = item.hasRemoteInput ||
+                item.category == Notification.CATEGORY_MESSAGE ||
+                item.category == Notification.CATEGORY_EMAIL ||
+                item.category == Notification.CATEGORY_SOCIAL ||
+                item.category == "msg" ||
+                item.category == "email"
+            if (!isMessageLike) continue
+
+            val sender = title.ifBlank { app }
+            val groupKey = "${app.lowercase(Locale.ROOT)}:${sender.lowercase(Locale.ROOT)}"
+            val existing = groupedMsgsMap[groupKey]
+            if (existing == null) {
+                groupedMsgsMap[groupKey] = MessageGroupAgg(
+                    sender = sender,
+                    app = app,
+                    packageName = item.packageName,
+                    category = item.category,
+                    count = 1,
+                    latestText = text.take(140),
+                    latestTimestamp = item.timestamp,
+                    canReply = item.canReply
+                )
+            } else {
+                existing.count += 1
+                if (item.timestamp > existing.latestTimestamp) {
+                    existing.latestTimestamp = item.timestamp
+                    if (text.isNotEmpty()) existing.latestText = text.take(140)
+                }
+                existing.canReply = existing.canReply || item.canReply
+            }
+        }
+
+        val missedArray = JSONArray()
+        var totalMissedCalls = 0
+        missedCallsMap.values
+            .sortedByDescending { it.latestTimestamp }
+            .take(10)
+            .forEach { call ->
+                totalMissedCalls += call.count
+                missedArray.put(
+                    JSONObject().apply {
+                        put("caller", call.caller)
+                        put("app", call.app)
+                        put("count", call.count)
+                        put("timestamp", call.latestTimestamp)
+                    }
+                )
+            }
+
+        val groupedArray = JSONArray()
+        var totalUnreadMsgs = 0
+        groupedMsgsMap.values
+            .sortedByDescending { it.latestTimestamp }
+            .take(15)
+            .forEach { grp ->
+                totalUnreadMsgs += grp.count
+                groupedArray.put(
+                    JSONObject().apply {
+                        put("sender", grp.sender)
+                        put("app", grp.app)
+                        put("packageName", grp.packageName)
+                        put("category", grp.category)
+                        put("count", grp.count)
+                        put("latestText", grp.latestText)
+                        put("timestamp", grp.latestTimestamp)
+                        put("canReply", grp.canReply)
+                    }
+                )
+            }
+
+        return JSONObject().apply {
+            put("ok", true)
+            put("missedCallCount", totalMissedCalls)
+            put("unreadMessageCount", totalUnreadMsgs)
+            put("missedCalls", missedArray)
+            put("groupedMessages", groupedArray)
+        }.toString()
     }
 }

@@ -394,30 +394,73 @@ export function PermissionHub({ onNotice }: PermissionHubProps) {
         <div className="mt-2.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
           {(
             [
-              { key: 'callPhone', label: 'CALL_PHONE (Speakerphone relay)' },
-              { key: 'readContacts', label: 'READ_CONTACTS (Contact lookup)' },
-              { key: 'camera', label: 'CAMERA (Direct gallery capture)' },
-              { key: 'modifyAudioSettings', label: 'MODIFY_AUDIO_SETTINGS (Speakerphone)' },
-              { key: 'readPhoneState', label: 'READ_PHONE_STATE (Call answer detection)' },
-              { key: 'overlay', label: 'SYSTEM_ALERT_WINDOW (Hologram overlay)' },
+              {
+                key: 'callPhone',
+                label: 'CALL_PHONE (Speakerphone relay)',
+                grant: () => window.AndroidBridge?.requestAllRuntimePermissions?.(),
+              },
+              {
+                key: 'readContacts',
+                label: 'READ_CONTACTS (Contact lookup)',
+                grant: () => window.AndroidBridge?.requestAllRuntimePermissions?.(),
+              },
+              {
+                key: 'camera',
+                label: 'CAMERA (Direct gallery capture)',
+                grant: () => window.AndroidBridge?.requestAllRuntimePermissions?.(),
+              },
+              {
+                key: 'modifyAudioSettings',
+                label: 'MODIFY_AUDIO_SETTINGS (Speakerphone)',
+                grant: () => window.AndroidBridge?.requestAllRuntimePermissions?.(),
+              },
+              {
+                key: 'readPhoneState',
+                label: 'READ_PHONE_STATE (Call answer detection)',
+                grant: () => window.AndroidBridge?.requestAllRuntimePermissions?.(),
+              },
+              {
+                key: 'overlay',
+                label: 'SYSTEM_ALERT_WINDOW (Hologram overlay)',
+                grant: () => window.AndroidBridge?.openOverlaySettings?.(),
+              },
+              {
+                key: 'fineLocation',
+                label: 'ACCESS_FINE_LOCATION (GPS reminders)',
+                grant: () => window.AndroidBridge?.requestAllRuntimePermissions?.(),
+              },
+              {
+                key: 'backgroundLocation',
+                label: 'ACCESS_BACKGROUND_LOCATION (Geofencing)',
+                grant: () => window.AndroidBridge?.requestBackgroundLocationPermission?.(),
+              },
+              {
+                key: 'exactAlarm',
+                label: 'SCHEDULE_EXACT_ALARM (Timed reminders)',
+                grant: () => window.AndroidBridge?.openExactAlarmSettings?.(),
+              },
+              {
+                key: 'postNotifications',
+                label: 'POST_NOTIFICATIONS (Reminder alerts)',
+                grant: () => window.AndroidBridge?.openAppNotificationSettings?.(),
+              },
             ] as const
           ).map((perm) => {
             const ok = Boolean(status[perm.key]);
-            const isOverlay = perm.key === 'overlay';
             return (
               <div
                 key={perm.key}
                 className="flex items-center justify-between gap-2 rounded-lg border border-white/8 bg-black/45 px-2.5 py-1.5"
               >
                 <span className="truncate text-[10.5px] text-slate-300">{perm.label}</span>
-                {isOverlay && !ok ? (
+                {!ok && hasBridge ? (
                   <button
                     type="button"
                     onClick={() =>
                       invoke(
-                        typeof window.AndroidBridge?.openOverlaySettings === 'function',
-                        () => window.AndroidBridge?.openOverlaySettings?.(),
-                        'Install the Android APK to grant Display Over Other Apps permission.'
+                        true,
+                        perm.grant,
+                        `Install the Android APK to grant ${perm.key}.`
                       )
                     }
                     className="shrink-0 cursor-pointer rounded-full border border-cyan-400/40 bg-cyan-500/15 px-1.5 py-0.5 text-[8.5px] font-semibold tracking-[0.1em] text-cyan-200 hover:bg-cyan-500/25"

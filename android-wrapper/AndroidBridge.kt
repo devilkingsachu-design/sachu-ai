@@ -2,6 +2,7 @@ package com.sachu.assistant
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.WallpaperManager
@@ -17,6 +18,7 @@ import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.hardware.camera2.CameraManager
+import android.location.Geocoder
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -34,6 +36,7 @@ import android.os.PowerManager
 import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.Settings
 import android.provider.Telephony
@@ -235,10 +238,17 @@ class AndroidBridge(
         private var activeInstance: WeakReference<AndroidBridge>? = null
 
         fun speakFromService(context: Context, text: String) {
-            if (!isMasterPowerOn(context)) return
-            val bridge = activeInstance?.get()
-            if (bridge != null) {
+            trySpeakFromService(context, text)
+        }
+
+        fun trySpeakFromService(context: Context, text: String): Boolean {
+            if (!isMasterPowerOn(context)) return false
+            val bridge = activeInstance?.get() ?: return false
+            return try {
                 bridge.speak(text)
+                true
+            } catch (_: Exception) {
+                false
             }
         }
 
@@ -248,6 +258,18 @@ class AndroidBridge(
                 bridge.stopSpeaking()
             } catch (_: Exception) {
                 // ignore stop race
+            }
+        }
+
+        fun startVoiceListeningFromService(context: Context) {
+            if (!isMasterPowerOn(context)) return
+            val bridge = activeInstance?.get() ?: return
+            bridge.mainHandler.post {
+                try {
+                    bridge.startNativeListening()
+                } catch (_: Exception) {
+                    // ignore mic start race
+                }
             }
         }
 
@@ -1797,6 +1819,15 @@ class AndroidBridge(
             (notificationManager?.isNotificationPolicyAccessGranted == true)
         val runtimeGranted = (context as? MainActivity)?.hasAllCoreRuntimePermissions() ?: false
         val overlayGranted = FloatingHologramService.canDrawOverlays(context)
+        val fineLocGranted = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+        val coarseLocGranted = hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+        val backgroundLocGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            hasPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        val postNotifsGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        val exactAlarmGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            (alarmManager?.canScheduleExactAlarms() == true)
 
         return JSONObject().apply {
             put("accessibility", isAccessibilityServiceEnabled())
@@ -1812,6 +1843,11 @@ class AndroidBridge(
             put("modifyAudioSettings", hasPermission(Manifest.permission.MODIFY_AUDIO_SETTINGS))
             put("readPhoneState", hasPermission(Manifest.permission.READ_PHONE_STATE))
             put("overlay", overlayGranted)
+            put("fineLocation", fineLocGranted)
+            put("coarseLocation", coarseLocGranted)
+            put("backgroundLocation", backgroundLocGranted)
+            put("exactAlarm", exactAlarmGranted)
+            put("postNotifications", postNotifsGranted)
         }.toString()
     }
 
@@ -1990,6 +2026,35 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    fun startTravelBooking(
+        mode: String,
+        origin: String,
+        destination: String,
+        travelDate: String,
+        preferredPackage: String,
+        passengerJson: String
+    ): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        if (isDeviceLocked(context)) return statusJson(false, LOCKED_ERROR_MESSAGE)
+        val cleanDest = destination.trim()
+        if (cleanDest.isEmpty()) {
+            return statusJson(false, "Please specify your destination to search for rides or tickets.")
+        }
+        val service = SachuAccessibilityService.instance
+            ?: return statusJson(false, "Enable Sachu AI in Accessibility settings to operate travel apps.")
+
+        val (ok, msg) = service.startTravelBookingAsync(
+            mode = mode.trim().ifEmpty { "bus" },
+            origin = origin.trim(),
+            destination = cleanDest,
+            travelDate = travelDate.trim(),
+            preferredPackage = preferredPackage.trim(),
+            passengerJson = passengerJson.ifBlank { "{}" }
+        )
+        return statusJson(ok, msg)
+    }
+
+    @JavascriptInterface
     fun stopViewingHologram(): String {
         awaitingOrderVoiceConfirmation = false
         orderConfirmRetryCount = 0
@@ -2043,6 +2108,42 @@ class AndroidBridge(
         } catch (e: Exception) {
             Log.e("SachuBridge", "requestAllRuntimePermissions failed: ${e.message}")
         }
+    }
+
+    @JavascriptInterface
+    fun requestBackgroundLocationPermission() {
+        try {
+            (context as? MainActivity)?.requestBackgroundLocationPermission()
+        } catch (e: Exception) {
+            Log.e("SachuBridge", "requestBackgroundLocationPermission failed: ${e.message}")
+        }
+    }
+
+    @JavascriptInterface
+    fun openExactAlarmSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            openPackageSettings(
+                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+            )
+        }
+    }
+
+    @JavascriptInterface
+    fun openAppNotificationSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) {
+                // fallback below
+            }
+        }
+        openPackageSettings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
     }
 
     // --- 3. Accessibility UI Pilot ---
@@ -2352,6 +2453,200 @@ class AndroidBridge(
             ?: return statusJson(false, "Notification Listener is not enabled.")
         val ok = service.replyToNotification(key, text)
         return statusJson(ok, if (ok) "Reply sent." else "Unable to send reply for that notification.")
+    }
+
+    @JavascriptInterface
+    fun getLastIncomingNotificationJson(): String {
+        if (!isMasterPowerOn(context)) return "{}"
+        val service = SachuNotificationListenerService.instance ?: return "{}"
+        return service.getLastIncomingNotificationJson()
+    }
+
+    @JavascriptInterface
+    fun replyToUniversalNotification(targetSenderOrApp: String?, replyText: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        val service = SachuNotificationListenerService.instance
+            ?: return statusJson(false, "Notification Listener is not enabled.")
+        val result = service.replyToUniversalNotification(targetSenderOrApp, replyText)
+        return JSONObject().apply {
+            put("ok", result.ok)
+            put("senderName", result.senderName)
+            put("appLabel", result.appLabel)
+            put("messageText", result.messageText)
+            put("mode", result.mode)
+            put("message", result.detail)
+        }.toString()
+    }
+
+    @JavascriptInterface
+    fun getCatchUpSummaryJson(): String {
+        if (!isMasterPowerOn(context)) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("message", POWER_OFF_ERROR_MESSAGE)
+                put("missedCallCount", 0)
+                put("unreadMessageCount", 0)
+                put("missedCalls", JSONArray())
+                put("groupedMessages", JSONArray())
+            }.toString()
+        }
+        val service = SachuNotificationListenerService.instance
+        if (service != null) {
+            return service.getCatchUpSummaryJson(context)
+        }
+        // Fallback when Notification Listener isn't bound yet: still read CallLog missed calls if permitted
+        val missedArray = JSONArray()
+        var missedCount = 0
+        if (hasPermission(Manifest.permission.READ_CALL_LOG)) {
+            val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+            try {
+                val cursor = context.contentResolver.query(
+                    CallLog.Calls.CONTENT_URI,
+                    arrayOf(CallLog.Calls.CACHED_NAME, CallLog.Calls.NUMBER, CallLog.Calls.DATE, CallLog.Calls.IS_READ),
+                    "${CallLog.Calls.TYPE} = ? AND ${CallLog.Calls.DATE} >= ?",
+                    arrayOf(CallLog.Calls.MISSED_TYPE.toString(), cutoff.toString()),
+                    "${CallLog.Calls.DATE} DESC"
+                )
+                cursor?.use {
+                    while (it.moveToNext() && missedCount < 10) {
+                        val name = it.getString(0)?.trim().orEmpty()
+                        val num = it.getString(1)?.trim().orEmpty()
+                        val ts = it.getLong(2)
+                        missedCount++
+                        missedArray.put(
+                            JSONObject().apply {
+                                put("caller", name.ifBlank { num.ifBlank { "Unknown caller" } })
+                                put("app", "Phone")
+                                put("count", 1)
+                                put("timestamp", ts)
+                            }
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // ignore
+            }
+        }
+        return JSONObject().apply {
+            put("ok", true)
+            put("listenerConnected", false)
+            put("missedCallCount", missedCount)
+            put("unreadMessageCount", 0)
+            put("missedCalls", missedArray)
+            put("groupedMessages", JSONArray())
+        }.toString()
+    }
+
+    @JavascriptInterface
+    fun scheduleTimeReminder(id: String, task: String, triggerAtMs: Double): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        val ts = triggerAtMs.toLong()
+        val (ok, msg) = ReminderReceiver.scheduleTimeReminder(context, id, task, ts)
+        return JSONObject().apply {
+            put("ok", ok)
+            put("id", id)
+            put("kind", "time")
+            put("triggerAtMs", ts)
+            put("message", msg)
+        }.toString()
+    }
+
+    @SuppressLint("MissingPermission")
+    @JavascriptInterface
+    fun scheduleLocationReminder(id: String, task: String, placeQuery: String, mode: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        val cleanTask = task.trim()
+        if (cleanTask.isEmpty()) return statusJson(false, "Reminder task cannot be empty.")
+
+        if (!LocationReminderService.hasLocationPermission(context)) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("needsPermission", true)
+                put("message", "Grant Location permission in Settings so I can monitor location reminders.")
+            }.toString()
+        }
+
+        val normalizedMode = if (mode.trim().equals("leave", ignoreCase = true)) "leave" else "arrive"
+        val cleanPlace = placeQuery.trim()
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+
+        var resolvedLat: Double? = null
+        var resolvedLng: Double? = null
+        var resolvedLabel = cleanPlace
+
+        if (normalizedMode == "leave" &&
+            (cleanPlace.isEmpty() || cleanPlace.equals("here", ignoreCase = true) ||
+                cleanPlace.equals("current location", ignoreCase = true))
+        ) {
+            val currentLoc = LocationReminderService.getBestLastKnownLocation(lm)
+            if (currentLoc != null) {
+                resolvedLat = currentLoc.latitude
+                resolvedLng = currentLoc.longitude
+                resolvedLabel = "your current location"
+            } else {
+                return statusJson(false, "Unable to read your current GPS coordinates yet. Try again outdoors or enable GPS.")
+            }
+        } else {
+            val queryToGeocode = cleanPlace.ifBlank { "current location" }
+            try {
+                val geocoder = Geocoder(context, Locale.getDefault())
+                @Suppress("DEPRECATION")
+                val matches = geocoder.getFromLocationName(queryToGeocode, 1)
+                val first = matches?.firstOrNull()
+                if (first != null) {
+                    resolvedLat = first.latitude
+                    resolvedLng = first.longitude
+                    resolvedLabel = listOfNotNull(
+                        first.featureName?.takeIf { !it.equals(first.locality, ignoreCase = true) },
+                        first.locality,
+                        first.adminArea
+                    ).firstOrNull()?.ifBlank { cleanPlace } ?: cleanPlace
+                }
+            } catch (e: Exception) {
+                Log.w("SachuBridge", "Geocoder lookup failed for $cleanPlace: ${e.message}")
+            }
+        }
+
+        if (resolvedLat == null || resolvedLng == null) {
+            return statusJson(
+                false,
+                "Could not resolve coordinates for \"$cleanPlace\". Try a more specific city, town, or landmark name."
+            )
+        }
+
+        val cleanId = id.ifBlank { "loc_${System.currentTimeMillis()}" }
+        LocationReminderService.addGeofenceReminder(
+            context = context,
+            id = cleanId,
+            task = cleanTask,
+            placeName = resolvedLabel,
+            lat = resolvedLat,
+            lng = resolvedLng,
+            mode = normalizedMode,
+            radiusMeters = LocationReminderService.DEFAULT_RADIUS_METERS
+        )
+
+        return JSONObject().apply {
+            put("ok", true)
+            put("id", cleanId)
+            put("kind", "location")
+            put("locationMode", normalizedMode)
+            put("placeLabel", resolvedLabel)
+            put("lat", resolvedLat)
+            put("lng", resolvedLng)
+            put("radiusMeters", LocationReminderService.DEFAULT_RADIUS_METERS.toDouble())
+            put("message", "Location reminder armed for $resolvedLabel (${normalizedMode}, 250m radius).")
+        }.toString()
+    }
+
+    @JavascriptInterface
+    fun cancelSmartReminder(id: String): String {
+        val removedTime = ReminderReceiver.cancelTimeReminder(context, id)
+        val removedLoc = LocationReminderService.removeGeofenceReminder(context, id)
+        return statusJson(
+            removedTime || removedLoc,
+            if (removedTime || removedLoc) "Reminder cancelled." else "Reminder not found."
+        )
     }
 
     @JavascriptInterface

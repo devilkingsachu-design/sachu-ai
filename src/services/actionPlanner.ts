@@ -15,6 +15,14 @@ import {
   saveSessionEntities,
 } from './sessionMemory';
 import { executeRoutineMacro } from './routines';
+import {
+  executeSmartReminder,
+  parseSmartReminderCommand,
+} from './reminders';
+import {
+  buildTravelBookingPlan,
+  parseTravelCommand,
+} from './travelParser';
 import type {
   ActionPlan,
   ActionStep,
@@ -36,6 +44,8 @@ const ALLOWED_STEP_TYPES = new Set<ActionStepType>([
   'ANALYZE_CURRENT_SCREEN',
   'EXECUTE_ROUTINE',
   'DAILY_BRIEFING',
+  'SET_SMART_REMINDER',
+  'BOOK_TRAVEL_OR_RIDE',
   'open_app',
   'tap_search_and_type',
   'click_nth_result',
@@ -97,6 +107,8 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
               'ANALYZE_CURRENT_SCREEN',
               'EXECUTE_ROUTINE',
               'DAILY_BRIEFING',
+              'SET_SMART_REMINDER',
+              'BOOK_TRAVEL_OR_RIDE',
               'OPEN_CAMERA',
               'SWITCH_SELFIE',
               'CAPTURE_PHOTO',
@@ -138,6 +150,17 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
           folder: { type: 'STRING' },
           mode: { type: 'STRING', enum: ['gaming', 'sleep', 'focus', 'normal'] },
           alarmTime: { type: 'STRING' },
+          reminderKind: { type: 'STRING', enum: ['time', 'location'] },
+          reminderTask: { type: 'STRING' },
+          triggerAtMs: { type: 'NUMBER' },
+          placeQuery: { type: 'STRING' },
+          locationMode: { type: 'STRING', enum: ['arrive', 'leave'] },
+          travelMode: { type: 'STRING', enum: ['bus', 'train', 'cab', 'bike'] },
+          origin: { type: 'STRING' },
+          destination: { type: 'STRING' },
+          travelDate: { type: 'STRING' },
+          preferredPackage: { type: 'STRING' },
+          passengerJson: { type: 'STRING' },
         },
         required: ['action'],
       },
@@ -183,6 +206,10 @@ Otherwise, break ANY natural language request into an ordered "steps" array usin
    Use for morning briefing, status report, or daily summary requests.
 13. ANALYZE_CURRENT_SCREEN — { "action": "ANALYZE_CURRENT_SCREEN", "goal": "question or request about the active screen" }
    Use when the user asks "analyze my screen", "what's on my screen", "summarize this", or "help me reply to this".
+14. SET_SMART_REMINDER — { "action": "SET_SMART_REMINDER", "reminderKind": "time" | "location", "reminderTask": "...", "triggerAtMs": 1735490000000, "placeQuery": "Ongur", "locationMode": "arrive" | "leave" }
+   Use whenever the user asks to be reminded at a time/delay or when reaching/leaving a location.
+15. BOOK_TRAVEL_OR_RIDE — { "action": "BOOK_TRAVEL_OR_RIDE", "travelMode": "bus" | "train" | "cab" | "bike", "origin": "optional source city", "destination": "target city or drop", "travelDate": "Today/Tomorrow/Weekday" }
+   Use for Bus (redBus/AbhiBus), Train (ixigo/IRCTC), or Cab/Bike (Uber/Rapido) booking commands.
 
 Tone for spokenSummary: calm, crisp, poised Ultron-style confirmation in one short sentence addressing "${label}" (e.g., "Understood, ${label}. Capturing a front-facing photo to your gallery and dispatching it to Mom on WhatsApp." or "Consider it done, ${label}. Calling Amma on speakerphone to deliver your message.").
 
@@ -456,6 +483,41 @@ function normalizeStep(raw: Record<string, unknown>): ActionStep | null {
       const folder = typeof raw.folder === 'string' && raw.folder.trim() ? raw.folder.trim() : 'Download';
       return { type: 'prepare_delete_recent_file', category, folder };
     }
+    case 'SET_SMART_REMINDER': {
+      const reminderKind = String(raw.reminderKind ?? 'time').toLowerCase() === 'location' ? 'location' : 'time';
+      const reminderTask = String(raw.reminderTask ?? raw.text ?? '').trim();
+      if (!reminderTask) return null;
+      return {
+        type: 'SET_SMART_REMINDER',
+        action: 'SET_SMART_REMINDER',
+        reminderKind,
+        reminderTask,
+        ...(typeof raw.triggerAtMs === 'number' ? { triggerAtMs: raw.triggerAtMs } : {}),
+        ...(typeof raw.placeQuery === 'string' && raw.placeQuery.trim()
+          ? { placeQuery: raw.placeQuery.trim() }
+          : {}),
+        locationMode: String(raw.locationMode ?? 'arrive').toLowerCase() === 'leave' ? 'leave' : 'arrive',
+      };
+    }
+    case 'BOOK_TRAVEL_OR_RIDE': {
+      const modeRaw = String(raw.travelMode ?? 'bus').toLowerCase();
+      const travelMode: 'bus' | 'train' | 'cab' | 'bike' =
+        modeRaw === 'train' || modeRaw === 'cab' || modeRaw === 'bike' ? modeRaw : 'bus';
+      const destination = String(raw.destination ?? raw.query ?? '').trim();
+      if (!destination) return null;
+      return {
+        type: 'BOOK_TRAVEL_OR_RIDE',
+        action: 'BOOK_TRAVEL_OR_RIDE',
+        travelMode,
+        origin: String(raw.origin ?? '').trim(),
+        destination,
+        travelDate: String(raw.travelDate ?? 'Today').trim(),
+        ...(typeof raw.preferredPackage === 'string' && raw.preferredPackage.trim()
+          ? { preferredPackage: raw.preferredPackage.trim() }
+          : {}),
+        ...(typeof raw.passengerJson === 'string' ? { passengerJson: raw.passengerJson } : {}),
+      };
+    }
     default:
       return null;
   }
@@ -483,6 +545,11 @@ export async function planCommandWithAI(
   const parsedOrder = parseOrderCommand(clean);
   if (parsedOrder) {
     return buildOrderActionPlan(parsedOrder, settings.honorific);
+  }
+
+  const parsedTravel = parseTravelCommand(clean);
+  if (parsedTravel) {
+    return buildTravelBookingPlan(parsedTravel, settings.honorific);
   }
 
   const parsedRelay = parseCallAndRelayCommand(clean, settings.honorific);
@@ -623,6 +690,47 @@ export function parseOfflineActionPlan(rawInput: string): ActionPlan | null {
     return buildCallRelayActionPlan(parsedCall, getStoredHonorific());
   }
 
+  // 1a3. Smart Time & Location Reminders ("Remind me at 8 PM to call Mom", "Remind me when I reach Ongur...")
+  const parsedReminder = parseSmartReminderCommand(input);
+  if (parsedReminder) {
+    const label = formatHonorificLabel(getStoredHonorific());
+    if (parsedReminder.kind === 'time') {
+      return {
+        isActionPlan: true,
+        spokenSummary: `Reminder locked for ${parsedReminder.displayTime}, ${label}.`,
+        steps: [
+          {
+            type: 'SET_SMART_REMINDER',
+            action: 'SET_SMART_REMINDER',
+            reminderKind: 'time',
+            reminderTask: parsedReminder.task,
+            triggerAtMs: parsedReminder.triggerAtMs,
+          },
+        ],
+      };
+    }
+    return {
+      isActionPlan: true,
+      spokenSummary: `Reminder locked ${parsedReminder.locationMode === 'leave' ? `when you leave ${parsedReminder.placeQuery}` : `when you reach ${parsedReminder.placeQuery}`}, ${label}.`,
+      steps: [
+        {
+          type: 'SET_SMART_REMINDER',
+          action: 'SET_SMART_REMINDER',
+          reminderKind: 'location',
+          reminderTask: parsedReminder.task,
+          placeQuery: parsedReminder.placeQuery,
+          locationMode: parsedReminder.locationMode,
+        },
+      ],
+    };
+  }
+
+  // 1a4. Travel & Ride Booking Agent (Bus / Train / Cab / Bike)
+  const parsedTravel = parseTravelCommand(input);
+  if (parsedTravel) {
+    return buildTravelBookingPlan(parsedTravel, getStoredHonorific());
+  }
+
   // 1b. Offline camera -> direct gallery capture (+ optional WhatsApp share)
   const mentionsCamera = /\b(camera|selfie|front camera|back camera|rear camera|photo|picture|pic|snap)\b/.test(lower);
   const mentionsSelfie = /\b(selfie|front camera|flip(?:\s+camera)?|switch(?:\s+to)?\s+(?:front|selfie))\b/.test(lower);
@@ -709,7 +817,7 @@ export function parseOfflineActionPlan(rawInput: string): ActionPlan | null {
 export function looksLikeActionCommand(text: string): boolean {
   const lower = text.toLowerCase();
   return (
-    /\b(open|launch|search|find|play|skip|forward|rewind|seek|scroll|click|tap|press|type|delete|remove|download|downloaded|movie|video|youtube|chrome|whatsapp|instagram|spotify|telegram|gmail|settings|maps|camera|selfie|photo|picture|pic|snap|capture|shutter|flip|send|voice|note|message|order|buy|purchase|swiggy|zomato|amazon|flipkart|stop viewing|call|ring|dial|phone|inform|tell|gallery|back|home|screen)\b/.test(
+    /\b(open|launch|search|find|play|skip|forward|rewind|seek|scroll|click|tap|press|type|delete|remove|download|downloaded|movie|video|youtube|chrome|whatsapp|instagram|spotify|telegram|gmail|settings|maps|camera|selfie|photo|picture|pic|snap|capture|shutter|flip|send|voice|note|message|order|buy|purchase|swiggy|zomato|amazon|flipkart|book|bus|train|cab|taxi|uber|rapido|redbus|abhibus|ixigo|irctc|stop viewing|call|ring|dial|phone|inform|tell|gallery|back|home|screen|remind|reminder|catch me up|what did i miss)\b/.test(
       lower
     ) ||
     /\b(thedu|odura|podu|pannu|click pannu|delete pannu|play pannu|open pannu|photo edu|selfie edu|anuppu|call pannu|sollu)\b/.test(lower)
@@ -982,6 +1090,42 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
     };
   }
 
+  // Handle single-step SET_SMART_REMINDER directly via ReminderReceiver / LocationReminderService + localStorage
+  if (plan.steps.length === 1 && plan.steps[0].type === 'SET_SMART_REMINDER') {
+    const step = plan.steps[0];
+    const task = (step.reminderTask ?? step.text ?? '').trim();
+    if (task) {
+      if (step.reminderKind === 'location') {
+        const res = executeSmartReminder(
+          {
+            kind: 'location',
+            task,
+            placeQuery: step.placeQuery ?? 'current location',
+            locationMode: step.locationMode === 'leave' ? 'leave' : 'arrive',
+          },
+          getStoredHonorific()
+        );
+        return { spokenReply: res.reply };
+      }
+      if (typeof step.triggerAtMs === 'number' && step.triggerAtMs > Date.now()) {
+        const displayTime = new Date(step.triggerAtMs).toLocaleTimeString([], {
+          hour: 'numeric',
+          minute: '2-digit',
+        });
+        const res = executeSmartReminder(
+          {
+            kind: 'time',
+            task,
+            triggerAtMs: step.triggerAtMs,
+            displayTime,
+          },
+          getStoredHonorific()
+        );
+        return { spokenReply: res.reply };
+      }
+    }
+  }
+
   // Handle single-step ORDER_FOOD_OR_PRODUCT directly via AndroidBridge.startAutonomousOrder()
   if (plan.steps.length === 1 && plan.steps[0].type === 'ORDER_FOOD_OR_PRODUCT') {
     const step = plan.steps[0];
@@ -1002,6 +1146,37 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
         spokenReply:
           plan.spokenSummary ||
           `Launching ${targetPlatform} to scan nearby options for ${step.itemQuery}, ${formatHonorificLabel(getStoredHonorific())}.`,
+      };
+    }
+  }
+
+  // Handle single-step BOOK_TRAVEL_OR_RIDE directly via AndroidBridge.startTravelBooking()
+  if (plan.steps.length === 1 && plan.steps[0].type === 'BOOK_TRAVEL_OR_RIDE') {
+    const step = plan.steps[0];
+    if (bridge.startTravelBooking && step.destination) {
+      const mode = step.travelMode ?? 'bus';
+      const rawTravel = bridge.startTravelBooking(
+        mode,
+        step.origin ?? '',
+        step.destination,
+        step.travelDate ?? 'Today',
+        step.preferredPackage ?? '',
+        step.passengerJson ?? '{}'
+      );
+      if (rawTravel && rawTravel.trim().startsWith('LOCKED:')) {
+        return { spokenReply: rawTravel.trim() };
+      }
+      const parsedTravel = safeParse<{ ok?: boolean; message?: string }>(rawTravel, { ok: true });
+      if (parsedTravel.ok === false) {
+        return {
+          spokenReply:
+            parsedTravel.message || `Could not open the ${mode} booking app for ${step.destination}.`,
+        };
+      }
+      return {
+        spokenReply:
+          plan.spokenSummary ||
+          `Launching ${mode} booking for ${step.destination}, ${formatHonorificLabel(getStoredHonorific())}.`,
       };
     }
   }

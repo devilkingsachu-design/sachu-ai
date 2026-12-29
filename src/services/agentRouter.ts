@@ -11,6 +11,10 @@ import {
   parseOrderCommand,
 } from './orderParser';
 import {
+  buildTravelBookingPlan,
+  parseTravelCommand,
+} from './travelParser';
+import {
   formatSessionEntitiesContext,
   loadSessionEntities,
   parseMapFollowUpCommand,
@@ -31,6 +35,13 @@ import {
   parseAlarmTimeFromText,
   parseRoutineCommand,
 } from './routines';
+import {
+  buildOfflineCatchUpBriefing,
+  executeSmartReminder,
+  parseSmartReminderCommand,
+  type CatchUpMessageGroup,
+  type CatchUpSummaryPayload,
+} from './reminders';
 import { formatHonorificLabel } from '../config/branding';
 import type {
   ActionPlan,
@@ -64,6 +75,15 @@ export interface AgentRouteResult {
   clearedSleepAlarmConfirm?: boolean;
   /** Question/goal to pass to Instant Screen Vision (ANALYZE_CURRENT_SCREEN). */
   analyzeScreenGoal?: string;
+  /** Autonomous context-aware notification reply request to draft via AI and send. */
+  autoReplyRequest?: {
+    target: string;
+    senderName: string;
+    appLabel: string;
+    messageText: string;
+  };
+  /** Grouped missed call & notification catch-up payload for Gemini 15s priority summary. */
+  catchUpRequest?: CatchUpSummaryPayload;
   /** Optional extra context to feed into the LLM if the user asked an open-ended question referencing device data. */
   deviceContext?: string;
 }
@@ -115,6 +135,201 @@ function parseActionStatus(raw: string | undefined, fallbackError: string): { ok
     return { ok: parsed.ok, message: parsed.message || parsed.error || (parsed.ok ? 'Done.' : fallbackError) };
   }
   return { ok: false, message: fallbackError };
+}
+
+interface UniversalReplyBridgeResult {
+  ok?: boolean;
+  senderName?: string;
+  appLabel?: string;
+  messageText?: string;
+  mode?: string;
+  message?: string;
+  error?: string;
+}
+
+interface LastIncomingNotification {
+  key?: string;
+  packageName?: string;
+  appLabel?: string;
+  app?: string;
+  senderName?: string;
+  title?: string;
+  messageText?: string;
+  text?: string;
+}
+
+function cleanDictatedReplyText(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:that|saying|with)\s+/i, '')
+    .replace(/^["'“”]+|["'“”]+$/g, '')
+    .trim();
+}
+
+/**
+ * Matches autonomous AI auto-reply commands such as:
+ * "Reply yourself", "You reply", "Handle it", "Reply for me",
+ * "Auto reply", "Reply to Instagram yourself", "Handle Mom".
+ */
+export function parseAutonomousAutoReplyCommand(rawInput: string): { target: string } | null {
+  const cleaned = rawInput
+    .trim()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/[.!?]+$/g, '')
+    .trim();
+  if (!cleaned) return null;
+
+  if (
+    /^(?:you\s+reply|reply\s+(?:it\s+)?yourself|reply\s+for\s+me|auto[\s-]*reply|handle\s+(?:it|this|that)|you\s+handle\s+(?:it|this|that)|respond\s+yourself|answer\s+(?:it\s+)?yourself|you\s+respond|take\s+care\s+of\s+(?:it|this))$/i.test(
+      cleaned
+    )
+  ) {
+    return { target: '' };
+  }
+
+  const targeted =
+    cleaned.match(/^(?:reply|respond)\s+to\s+(.+?)\s+(?:yourself|for\s+me)$/i) ||
+    cleaned.match(/^(?:handle|auto[\s-]*reply\s+to)\s+(?:the\s+)?(.+?)(?:\s+(?:message|email|mail|chat|dm|notification))?$/i);
+  if (targeted) {
+    const target = targeted[1].trim();
+    if (target && !/^(?:it|this|that)$/i.test(target)) {
+      return { target };
+    }
+    return { target: '' };
+  }
+
+  return null;
+}
+
+/**
+ * Matches natural dictated replies to recent notifications across all apps:
+ * "Tell him I will come after 10 minutes", "Reply to Instagram that I'm busy",
+ * "Reply that I'm busy", "Say okay".
+ * Keeps the text strictly natural first-person (never adds "Sachu AI speaking").
+ * Excludes phone calls, SMS commands, WhatsApp voice notes, and questions like "tell me".
+ */
+export function parseDictatedReplyCommand(
+  rawInput: string
+): { target: string; replyText: string } | null {
+  const cleaned = rawInput
+    .trim()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .trim();
+  if (!cleaned) return null;
+
+  // Never hijack phone call commands or SMS commands
+  if (/^(?:call|dial|phone|ring|send\s+sms|sms|text)\b/i.test(cleaned)) {
+    return null;
+  }
+
+  // Never hijack "tell me ..." or "tell a joke/story" or "say what/how/why/something"
+  if (
+    /^(?:tell\s+me\b|tell\s+(?:a|an)\s+(?:joke|story|fact|quote)\b|say\s+(?:what|how|why|when|where|who|something\s+about|hello\s+to\s+yourself)\b)/i.test(
+      cleaned
+    )
+  ) {
+    return null;
+  }
+
+  // "Reply to [App/Sender] (that|saying|with|:) [message]"
+  const replyToMatch = cleaned.match(
+    /^reply\s+(?:back\s+)?to\s+(.+?)\s+(?:that|saying|with|:)\s+(.+)$/i
+  );
+  if (replyToMatch) {
+    const target = replyToMatch[1].trim();
+    const replyText = cleanDictatedReplyText(replyToMatch[2]);
+    if (target && replyText) return { target, replyText };
+  }
+
+  // "Tell (him|her|them) [that] [message]"
+  const tellPronounMatch = cleaned.match(/^tell\s+(?:him|her|them)(?:\s+that)?\s+(.+)$/i);
+  if (tellPronounMatch) {
+    const replyText = cleanDictatedReplyText(tellPronounMatch[1]);
+    if (replyText) return { target: '', replyText };
+  }
+
+  // "Tell [Target] that [message]" (when not WhatsApp voice note, which is handled earlier in 0a2)
+  const tellNamedMatch = cleaned.match(/^tell\s+([a-zA-Z0-9._\s]{1,28}?)\s+that\s+(.+)$/i);
+  if (tellNamedMatch) {
+    const target = tellNamedMatch[1].trim();
+    const replyText = cleanDictatedReplyText(tellNamedMatch[2]);
+    if (
+      target &&
+      replyText &&
+      !/^(?:me|us|everyone|everybody|a\s+joke|a\s+story|the\s+time)$/i.test(target)
+    ) {
+      return { target, replyText };
+    }
+  }
+
+  // "Reply (that|saying|with|:) [message]" or "Reply [message]" (skipping "reply yourself")
+  const genericReplyMatch = cleaned.match(/^reply(?:\s+back)?(?:\s+(?:that|saying|with)|:)\s+(.+)$/i);
+  if (genericReplyMatch) {
+    const replyText = cleanDictatedReplyText(genericReplyMatch[1]);
+    if (replyText && !/^(?:yourself|for\s+me)$/i.test(replyText)) {
+      return { target: '', replyText };
+    }
+  }
+
+  // "Say [short/natural reply]"
+  const sayMatch = cleaned.match(/^say\s+(.+)$/i);
+  if (sayMatch) {
+    const replyText = cleanDictatedReplyText(sayMatch[1]);
+    if (replyText) return { target: '', replyText };
+  }
+
+  return null;
+}
+
+/**
+ * Matches missed-call & notification catch-up queries such as:
+ * "what did I miss", "catch me up", "summarize notifications", "missed calls and messages".
+ */
+export function parseCatchUpCommand(rawInput: string): boolean {
+  const cleaned = rawInput
+    .trim()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .toLowerCase();
+  if (!cleaned) return false;
+  return /\b(what\s+did\s+i\s+miss|anything\s+i\s+missed|catch\s+me\s+up|catch\s+up(?:\s+summary|\s+briefing)?|summari[sz]e\s+(?:my\s+)?notifications?|summary\s+of\s+(?:my\s+)?notifications?|missed\s+calls?\s+and\s+messages?)\b/i.test(
+    cleaned
+  );
+}
+
+function buildFallbackCatchUpFromNotifications(items: NotificationItem[]): CatchUpSummaryPayload {
+  const map = new Map<string, CatchUpMessageGroup>();
+  for (const item of items) {
+    const sender = (item.title || item.app || 'Unknown').trim();
+    const app = (item.app || item.packageName || 'App').trim();
+    const key = `${app.toLowerCase()}:${sender.toLowerCase()}`;
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, {
+        sender,
+        app,
+        packageName: item.packageName,
+        category: item.category,
+        count: 1,
+        latestText: (item.text || '').slice(0, 140),
+        timestamp: item.timestamp || Date.now(),
+        canReply: item.canReply,
+      });
+    } else {
+      existing.count += 1;
+      if ((item.timestamp || 0) > existing.timestamp) {
+        existing.timestamp = item.timestamp || Date.now();
+        if (item.text) existing.latestText = item.text.slice(0, 140);
+      }
+    }
+  }
+  const groupedMessages = Array.from(map.values()).slice(0, 15);
+  return {
+    ok: true,
+    missedCallCount: 0,
+    unreadMessageCount: groupedMessages.reduce((acc, g) => acc + g.count, 0),
+    missedCalls: [],
+    groupedMessages,
+  };
 }
 
 async function getBrowserBatterySummary(): Promise<string> {
@@ -538,6 +753,140 @@ export async function routeAutonomousCommand(
     };
   }
 
+  // 0a2b. Autonomous AI Auto-Reply ("Reply yourself", "You reply", "Handle it")
+  const autoReplyCmd = parseAutonomousAutoReplyCommand(input);
+  if (autoReplyCmd) {
+    const label = formatHonorificLabel(getStoredHonorific());
+    let latest: LastIncomingNotification = {};
+    if (bridge?.getLastIncomingNotificationJson) {
+      latest = safeParseJson<LastIncomingNotification>(bridge.getLastIncomingNotificationJson(), {});
+    }
+    if ((!latest.senderName && !latest.appLabel && !latest.messageText) && bridge?.getRecentNotifications) {
+      const items = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
+      const targetLower = autoReplyCmd.target.toLowerCase();
+      const hit =
+        (targetLower
+          ? items.find(
+              (n) =>
+                (n.title || '').toLowerCase().includes(targetLower) ||
+                (n.app || '').toLowerCase().includes(targetLower)
+            )
+          : undefined) ?? items[0];
+      if (hit) {
+        latest = {
+          key: hit.key,
+          packageName: hit.packageName,
+          appLabel: hit.app,
+          senderName: hit.title,
+          messageText: hit.text,
+        };
+      }
+    }
+
+    const senderName = (latest.senderName || latest.title || '').trim();
+    const appLabel = (latest.appLabel || latest.app || '').trim();
+    const messageText = (latest.messageText || latest.text || '').trim();
+
+    if (!bridge?.replyToUniversalNotification) {
+      return {
+        handled: true,
+        reply: `Universal auto-reply runs natively inside the Android APK with Notification Listener enabled, ${label}.`,
+      };
+    }
+
+    if (!senderName && !appLabel && !messageText) {
+      return {
+        handled: true,
+        reply: `No incoming notification is queued to reply to right now, ${label}.`,
+      };
+    }
+
+    return {
+      handled: false,
+      autoReplyRequest: {
+        target: autoReplyCmd.target,
+        senderName: senderName || 'Unknown sender',
+        appLabel: appLabel || 'App',
+        messageText,
+      },
+    };
+  }
+
+  // 0a2c. Natural Dictated Reply ("Tell him I will come after 10 minutes", "Reply to Instagram that I'm busy", "Say okay")
+  const dictatedReply = parseDictatedReplyCommand(input);
+  if (dictatedReply) {
+    const label = formatHonorificLabel(getStoredHonorific());
+    if (!bridge?.replyToUniversalNotification) {
+      return {
+        handled: true,
+        reply: `Notification replies run natively inside the Android APK with Notification Listener enabled, ${label}.`,
+      };
+    }
+    const rawRes = bridge.replyToUniversalNotification(dictatedReply.target, dictatedReply.replyText);
+    const parsed = safeParseJson<UniversalReplyBridgeResult>(rawRes, {});
+    if (parsed.ok === true) {
+      const sender = (parsed.senderName || dictatedReply.target || 'them').trim();
+      const app = (parsed.appLabel || 'the app').trim();
+      return {
+        handled: true,
+        reply: `Replied to ${sender} on ${app}, ${label}.`,
+      };
+    }
+    return {
+      handled: true,
+      reply: parsed.message || parsed.error || `Unable to send that reply, ${label}.`,
+    };
+  }
+
+  // 0a2d. Smart Time & Location Reminders (`SET_SMART_REMINDER`)
+  const parsedReminder = parseSmartReminderCommand(input);
+  if (parsedReminder) {
+    const res = executeSmartReminder(parsedReminder, getStoredHonorific());
+    return {
+      handled: true,
+      reply: res.reply,
+    };
+  }
+
+  // 0a2e. Grouped Call & Notification Catch-Up Summary ("What did I miss?" / "Catch me up" / "Summarize notifications")
+  if (parseCatchUpCommand(input)) {
+    const honorific = getStoredHonorific();
+    const label = formatHonorificLabel(honorific);
+    let payload: CatchUpSummaryPayload | null = null;
+    if (bridge?.getCatchUpSummaryJson) {
+      payload = safeParseJson<CatchUpSummaryPayload | null>(bridge.getCatchUpSummaryJson(), null);
+    } else if (bridge?.getRecentNotifications) {
+      const items = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
+      payload = buildFallbackCatchUpFromNotifications(items);
+    }
+
+    if (!payload) {
+      return {
+        handled: true,
+        reply: `Call log and notification catch-up summaries run natively inside the Android APK, ${label}.`,
+      };
+    }
+
+    if ((payload.missedCallCount ?? 0) === 0 && (payload.unreadMessageCount ?? 0) === 0) {
+      return {
+        handled: true,
+        reply: `You have zero missed calls and zero unread alerts right now, ${label}.`,
+      };
+    }
+
+    if (!isDeviceOnline()) {
+      return {
+        handled: true,
+        reply: buildOfflineCatchUpBriefing(payload, honorific),
+      };
+    }
+
+    return {
+      handled: false,
+      catchUpRequest: payload,
+    };
+  }
+
   // 0a3. Dismiss translucent floating hologram overlay ("Sachu, stop viewing")
   if (isStopViewingCommand(input)) {
     const label = getStoredHonorific() === "ma'am" ? "Ma'am" : 'Sir';
@@ -557,6 +906,15 @@ export async function routeAutonomousCommand(
     return {
       handled: true,
       relayPlan: buildOrderActionPlan(parsedOrder, getStoredHonorific()),
+    };
+  }
+
+  // 0a4b. Bus, Train & Cab/Bike Booking Agent (`BOOK_TRAVEL_OR_RIDE`)
+  const parsedTravel = parseTravelCommand(input);
+  if (parsedTravel) {
+    return {
+      handled: true,
+      relayPlan: buildTravelBookingPlan(parsedTravel, getStoredHonorific()),
     };
   }
 

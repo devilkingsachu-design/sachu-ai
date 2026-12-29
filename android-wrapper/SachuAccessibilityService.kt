@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.location.Geocoder
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
@@ -97,7 +98,16 @@ class SachuAccessibilityService : AccessibilityService() {
             "x" to "com.twitter.android",
             "facebook" to "com.facebook.katana",
             "netflix" to "com.netflix.mediaclient",
-            "amazon" to "in.amazon.mShop.android.shopping"
+            "amazon" to "in.amazon.mShop.android.shopping",
+            "redbus" to "in.redbus.android",
+            "abhibus" to "com.app.abhibus",
+            "ixigo" to "com.ixigo.train.ixitrain",
+            "irctc" to "cris.org.in.prs.ima",
+            "uber" to "com.ubercab",
+            "rapido" to "com.rapido.passenger",
+            "swiggy" to "in.swiggy.android",
+            "zomato" to "com.application.zomato",
+            "flipkart" to "com.flipkart.android"
         )
 
         private val IGNORED_RESULT_LABELS = setOf(
@@ -134,6 +144,21 @@ class SachuAccessibilityService : AccessibilityService() {
         val price: String
     )
 
+    private enum class TravelState {
+        IDLE,
+        SCANNING,
+        AWAITING_TRAVEL_CONFIRMATION,
+        BOOKING_PROCEEDING
+    }
+
+    private data class ScrapedTravelOption(
+        val name: String,
+        val departureTime: String,
+        val availability: String,
+        val fare: String,
+        val clickTarget: String
+    )
+
     private var runnerThread: HandlerThread? = null
     private var runnerHandler: Handler? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -161,6 +186,24 @@ class SachuAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var orderConfirmationExpiryMs: Long = 0L
+
+    @Volatile
+    private var travelState: TravelState = TravelState.IDLE
+
+    @Volatile
+    private var pendingTravelAppLabel: String = ""
+
+    @Volatile
+    private var pendingTravelMode: String = ""
+
+    @Volatile
+    private var pendingTravelPassengerJson: String = "{}"
+
+    @Volatile
+    private var travelConfirmationExpiryMs: Long = 0L
+
+    @Volatile
+    private var pendingTravelOptions: List<ScrapedTravelOption> = emptyList()
 
     @Volatile
     private var lastStatusCallback: ((JSONObject) -> Unit)? = null
@@ -482,6 +525,13 @@ class SachuAccessibilityService : AccessibilityService() {
         }
 
         return submitted to if (submitted) "Searched for '$cleanQuery'." else "Typed '$cleanQuery', but could not submit search."
+    }
+
+    /**
+     * Public convenience wrapper to click the N-th visible option/result immediately or after render.
+     */
+    fun clickNthOption(indexOneBased: Int): Pair<Boolean, String> {
+        return clickNthResult(indexOneBased, activePlanId)
     }
 
     /**
@@ -1207,6 +1257,23 @@ class SachuAccessibilityService : AccessibilityService() {
                 val (ok, msg) = startAutonomousOrderAsync(platform, itemQuery)
                 Triple(ok, msg, null)
             }
+            "book_travel_or_ride" -> {
+                val mode = step.optString("travelMode", "bus")
+                val origin = step.optString("origin")
+                val destination = step.optString("destination")
+                val travelDate = step.optString("travelDate", "Today")
+                val preferredPkg = step.optString("preferredPackage")
+                val passengerJson = step.optString("passengerJson", "{}")
+                val (ok, msg) = startTravelBookingAsync(
+                    mode = mode,
+                    origin = origin,
+                    destination = destination,
+                    travelDate = travelDate,
+                    preferredPackage = preferredPkg,
+                    passengerJson = passengerJson
+                )
+                Triple(ok, msg, null)
+            }
             "ui_interact" -> {
                 val resJson = performDynamicAction(step.toString())
                 val parsed = try { JSONObject(resJson) } catch (_: Exception) { JSONObject() }
@@ -1599,8 +1666,528 @@ class SachuAccessibilityService : AccessibilityService() {
         orderConfirmationExpiryMs = 0L
         pendingOrderPlatform = ""
         pendingOrderQuery = ""
+        travelState = TravelState.IDLE
+        travelConfirmationExpiryMs = 0L
+        pendingTravelOptions = emptyList()
+        pendingTravelAppLabel = ""
+        pendingTravelMode = ""
         cancelActivePlan()
         FloatingHologramService.hide(this)
+    }
+
+    // --- Travel & Ride Booking Agent (`BOOK_TRAVEL_OR_RIDE`) ---
+
+    fun isAwaitingTravelConfirmation(): Boolean {
+        return travelState == TravelState.AWAITING_TRAVEL_CONFIRMATION &&
+            System.currentTimeMillis() <= travelConfirmationExpiryMs
+    }
+
+    private fun isPackageInstalled(pkg: String): Boolean {
+        if (pkg.isBlank()) return false
+        return try {
+            packageManager.getLaunchIntentForPackage(pkg) != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun resolveTravelTarget(mode: String, preferredPackage: String): Triple<String, String, String> {
+        val m = mode.trim().lowercase(Locale.ROOT)
+        val candidates: List<Triple<String, String, String>> = when (m) {
+            "train" -> listOf(
+                Triple("train", "ixigo", "com.ixigo.train.ixitrain"),
+                Triple("train", "IRCTC", "cris.org.in.prs.ima")
+            )
+            "bike" -> listOf(
+                Triple("bike", "Rapido", "com.rapido.passenger"),
+                Triple("cab", "Uber", "com.ubercab")
+            )
+            "cab" -> listOf(
+                Triple("cab", "Uber", "com.ubercab"),
+                Triple("bike", "Rapido", "com.rapido.passenger")
+            )
+            else -> listOf(
+                Triple("bus", "redBus", "in.redbus.android"),
+                Triple("bus", "AbhiBus", "com.app.abhibus")
+            )
+        }
+        val prefClean = preferredPackage.trim()
+        if (prefClean.isNotEmpty() && isPackageInstalled(prefClean)) {
+            candidates.firstOrNull { it.third == prefClean }?.let { return it }
+            return Triple(m, candidates.first().second, prefClean)
+        }
+        candidates.firstOrNull { isPackageInstalled(it.third) }?.let { return it }
+        return candidates.first()
+    }
+
+    private fun resolveOriginWithGps(rawOrigin: String): String {
+        val trimmed = rawOrigin.trim()
+        if (trimmed.isNotEmpty()) return trimmed
+        if (!LocationReminderService.hasLocationPermission(this)) return ""
+        return try {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
+            val loc = LocationReminderService.getBestLastKnownLocation(lm) ?: return ""
+            val geocoder = Geocoder(this, Locale.getDefault())
+            @Suppress("DEPRECATION")
+            val addrs = geocoder.getFromLocation(loc.latitude, loc.longitude, 1)
+            val first = addrs?.firstOrNull()
+            first?.locality?.ifBlank { first.subAdminArea ?: first.adminArea }
+                ?: first?.subAdminArea
+                ?: first?.adminArea
+                ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /**
+     * Launches redBus/AbhiBus/ixigo/IRCTC/Uber/Rapido with the subtle continuous floating hologram,
+     * fills From, To, and Date via Accessibility, taps Search, waits 3.5s, reads the top 2-3 options,
+     * and speaks via FloatingHologramService (auto-opening SpeechRecognizer 400ms after onDone).
+     */
+    fun startTravelBookingAsync(
+        mode: String,
+        origin: String,
+        destination: String,
+        travelDate: String,
+        preferredPackage: String = "",
+        passengerJson: String = "{}"
+    ): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        }
+        val cleanDest = destination.trim()
+        if (cleanDest.isEmpty()) {
+            return false to "Destination city or drop location is required."
+        }
+
+        val (canonicalMode, appLabel, pkg) = resolveTravelTarget(mode, preferredPackage)
+        val honorific = AndroidBridge.getActiveHonorificLabel(this)
+
+        cancelActivePlan()
+        val planId = activePlanId
+        travelState = TravelState.SCANNING
+        pendingTravelMode = canonicalMode
+        pendingTravelAppLabel = appLabel
+        pendingTravelPassengerJson = passengerJson.ifBlank { "{}" }
+        pendingTravelOptions = emptyList()
+
+        FloatingHologramService.show(
+            context = this,
+            caption = "SCANNING $appLabel",
+            state = FloatingHologramService.OverlayState.SCANNING,
+            listenContinuously = true
+        )
+
+        ensureRunner().post {
+            val resolvedOrigin = resolveOriginWithGps(origin)
+            val (opened, openMsg, resolvedPkg) = resolveAndOpenApp(appLabel, pkg)
+            if (!opened) {
+                travelState = TravelState.IDLE
+                FloatingHologramService.speakAndListen(
+                    this,
+                    "$honorific, I could not open $appLabel. $openMsg",
+                    listenAfter = false
+                )
+                return@post
+            }
+
+            if (!waitForPackageWindow(resolvedPkg ?: pkg, 6000L, planId)) {
+                travelState = TravelState.IDLE
+                FloatingHologramService.hide(this)
+                return@post
+            }
+
+            if (!sleepCancellable(1200L, planId)) return@post
+
+            // Fill From (Origin) if provided or resolved via GPS
+            if (resolvedOrigin.isNotEmpty() && canonicalMode != "cab" && canonicalMode != "bike") {
+                fillTravelFieldAndPickSuggestion(
+                    terms = listOf("from", "source", "origin", "boarding", "leaving from", "enter from"),
+                    idHints = listOf("from", "source", "origin", "src"),
+                    value = resolvedOrigin,
+                    planId = planId
+                )
+            } else if (resolvedOrigin.isNotEmpty()) {
+                fillTravelFieldAndPickSuggestion(
+                    terms = listOf("pickup", "from", "current location", "enter pickup"),
+                    idHints = listOf("pickup", "origin", "source"),
+                    value = resolvedOrigin,
+                    planId = planId
+                )
+            }
+
+            if (isPlanCancelled(planId)) return@post
+
+            // Fill To (Destination / Drop)
+            fillTravelFieldAndPickSuggestion(
+                terms = listOf("to", "destination", "where to", "where are you going", "drop", "going to", "enter destination", "search destination"),
+                idHints = listOf("to", "dest", "destination", "drop"),
+                value = cleanDest,
+                planId = planId
+            )
+
+            if (isPlanCancelled(planId)) return@post
+
+            // Fill / Select Travel Date for Bus / Train
+            if ((canonicalMode == "bus" || canonicalMode == "train") && travelDate.isNotBlank()) {
+                applyTravelDateSelection(travelDate, planId)
+            }
+
+            if (isPlanCancelled(planId)) return@post
+
+            // Tap Search / Find Rides
+            val rootBeforeSearch = safeRoot()
+            if (rootBeforeSearch != null) {
+                val searchBtn = findMatchingActionNode(
+                    root = rootBeforeSearch,
+                    terms = listOf("search buses", "search trains", "search", "find rides", "choose uber", "confirm pickup", "confirm", "continue"),
+                    idHints = listOf("search", "btn_search", "submit", "confirm"),
+                    excludeTerms = listOf("voice", "filter", "sort", "clear")
+                )
+                if (searchBtn != null) {
+                    clickNodeOrAncestor(searchBtn)
+                }
+            }
+
+            // Wait 3.5 seconds for live bus/train/ride listings to load
+            if (!sleepCancellable(3500L, planId)) return@post
+
+            val resultsRoot = safeRoot()
+            val options = if (resultsRoot != null) {
+                scrapeTopTravelOptions(resultsRoot, canonicalMode, appLabel)
+            } else {
+                emptyList()
+            }
+
+            pendingTravelOptions = options
+            travelState = TravelState.AWAITING_TRAVEL_CONFIRMATION
+            travelConfirmationExpiryMs = System.currentTimeMillis() + 120_000L
+
+            FloatingHologramService.updateState(
+                this,
+                FloatingHologramService.OverlayState.AWAITING_CONFIRM,
+                "AWAITING CONFIRM"
+            )
+
+            val top = options.firstOrNull()
+            val prompt = if (top != null) {
+                val farePart = if (top.fare.isNotBlank()) " for ${top.fare}" else ""
+                val timePart = if (top.departureTime.isNotBlank()) " departing at ${top.departureTime}" else ""
+                val availPart = if (top.availability.isNotBlank()) " (${top.availability})" else ""
+                "$honorific, top option on $appLabel is ${top.name}$timePart$availPart$farePart. Shall I select it and proceed?"
+            } else {
+                "$honorific, I have loaded options on $appLabel for $cleanDest. Say select first one, confirm, or scroll down."
+            }
+
+            FloatingHologramService.speakAndListen(this, prompt, listenAfter = true)
+        }
+
+        return true to "Launching $appLabel for your $canonicalMode trip to $cleanDest, $honorific."
+    }
+
+    private fun fillTravelFieldAndPickSuggestion(
+        terms: List<String>,
+        idHints: List<String>,
+        value: String,
+        planId: Long
+    ) {
+        val root = safeRoot() ?: return
+        val fieldNode = findMatchingActionNode(
+            root = root,
+            terms = terms,
+            idHints = idHints,
+            excludeTerms = listOf("history", "recent", "calendar", "date")
+        ) ?: return
+
+        clickNodeOrAncestor(fieldNode)
+        if (!sleepCancellable(900L, planId)) return
+
+        val focusedRoot = safeRoot()
+        val edit = (focusedRoot?.let { findEditableNode(it) }) ?: fieldNode.takeIf { it.isEditable }
+        if (edit != null) {
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+            }
+            edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (!sleepCancellable(1300L, planId)) return
+
+            val afterTypeRoot = safeRoot()
+            if (afterTypeRoot != null) {
+                val suggestion = findContactRowNode(afterTypeRoot, value.lowercase(Locale.ROOT))
+                if (suggestion != null) {
+                    clickNodeOrAncestor(suggestion)
+                    sleepCancellable(700L, planId)
+                }
+            }
+        }
+    }
+
+    private fun applyTravelDateSelection(travelDate: String, planId: Long) {
+        val root = safeRoot() ?: return
+        val lower = travelDate.trim().lowercase(Locale.ROOT)
+        // First look for quick Today/Tomorrow pill buttons on the search card
+        if (lower.contains("today") || lower.contains("tomorrow")) {
+            val quickToken = if (lower.contains("today")) "today" else "tomorrow"
+            val quickChip = findMatchingActionNode(
+                root = root,
+                terms = listOf(quickToken),
+                idHints = listOf("today", "tomorrow", "date"),
+                excludeTerms = emptyList()
+            )
+            if (quickChip != null) {
+                clickNodeOrAncestor(quickChip)
+                sleepCancellable(500L, planId)
+                return
+            }
+        }
+
+        // Otherwise tap date picker field and match day number
+        val dayMatch = Regex("\\b(\\d{1,2})\\b").find(travelDate)
+        val dayToken = dayMatch?.groupValues?.getOrNull(1) ?: return
+        val dateField = findMatchingActionNode(
+            root = root,
+            terms = listOf("date", "onward", "departure", "journey date"),
+            idHints = listOf("date", "calendar"),
+            excludeTerms = emptyList()
+        ) ?: return
+        clickNodeOrAncestor(dateField)
+        if (!sleepCancellable(900L, planId)) return
+        val calRoot = safeRoot() ?: return
+        clickByText(dayToken, confirmed = true)
+        val doneBtn = findMatchingActionNode(calRoot, listOf("done", "ok", "confirm"), listOf("done", "ok"))
+        if (doneBtn != null) clickNodeOrAncestor(doneBtn)
+        sleepCancellable(500L, planId)
+    }
+
+    private fun scrapeTopTravelOptions(
+        root: AccessibilityNodeInfo,
+        mode: String,
+        appLabel: String
+    ): List<ScrapedTravelOption> {
+        val rows = mutableListOf<Pair<Int, String>>()
+        val minTop = dp(110)
+        fun collect(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 28 || rows.size > 180 || !node.isVisibleToUser) return
+            if (!node.isEditable) {
+                val t = node.text?.toString()?.trim().orEmpty()
+                val d = node.contentDescription?.toString()?.trim().orEmpty()
+                val text = if (t.length >= d.length) t else d
+                if (text.length in 2..140) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (rect.top >= minTop) {
+                        rows.add(rect.top to text)
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                collect(node.getChild(i), depth + 1)
+            }
+        }
+        collect(root, 0)
+        rows.sortBy { it.first }
+
+        val fareRegex = Regex("(?:₹|Rs\\.?|INR)\\s*\\d[\\d,]*(?:\\.\\d{1,2})?", RegexOption.IGNORE_CASE)
+        val timeRegex = Regex("\\b(?:\\d{1,2}:\\d{2}(?:\\s*[AP]M)?|\\d+\\s*(?:min|mins)\\s*away)\\b", RegexOption.IGNORE_CASE)
+        val availRegex = Regex("\\b(?:\\d+\\s*(?:seats?|avl|available)|available|rac\\s*\\d+|wl\\s*\\d+)\\b", RegexOption.IGNORE_CASE)
+
+        val bandBuckets = linkedMapOf<Int, MutableList<String>>()
+        for ((top, txt) in rows) {
+            val band = top / dp(95)
+            bandBuckets.getOrPut(band) { mutableListOf() }.add(txt.replace(Regex("\\s+"), " ").trim())
+        }
+
+        val options = mutableListOf<ScrapedTravelOption>()
+        for ((_, lines) in bandBuckets) {
+            val joined = lines.joinToString(" | ")
+            val fare = fareRegex.find(joined)?.value?.replace(Regex("\\s+"), "") ?: ""
+            val time = timeRegex.find(joined)?.value ?: ""
+            val avail = availRegex.find(joined)?.value ?: ""
+            val nameCandidate = lines.firstOrNull { line ->
+                val low = line.lowercase(Locale.ROOT)
+                line.length in 3..64 &&
+                    !fareRegex.matches(line) &&
+                    !timeRegex.matches(line) &&
+                    !low.contains("filter") &&
+                    !low.contains("sort") &&
+                    !low.contains("modify")
+            } ?: ""
+
+            if (nameCandidate.isNotEmpty() && (fare.isNotEmpty() || time.isNotEmpty())) {
+                options.add(
+                    ScrapedTravelOption(
+                        name = nameCandidate,
+                        departureTime = time,
+                        availability = avail,
+                        fare = fare,
+                        clickTarget = nameCandidate
+                    )
+                )
+            }
+            if (options.size >= 3) break
+        }
+        return options
+    }
+
+    /**
+     * Selects the chosen travel option (1-based index), fills any saved passenger details from
+     * `sachu_memory_vault` (`passengerJson`), and stops strictly before any Captcha or UPI payment screen.
+     */
+    fun confirmPendingTravelBooking(optionIndex: Int = 1) {
+        if (!AndroidBridge.isMasterPowerOn(this) || AndroidBridge.isDeviceLocked(this)) {
+            cancelPendingTravelBooking()
+            return
+        }
+        val honorific = AndroidBridge.getActiveHonorificLabel(this)
+        travelState = TravelState.BOOKING_PROCEEDING
+        FloatingHologramService.updateState(
+            this,
+            FloatingHologramService.OverlayState.SCANNING,
+            "SELECTING OPTION"
+        )
+
+        val planId = activePlanId
+        val selected = pendingTravelOptions.getOrNull((optionIndex - 1).coerceAtLeast(0))
+        val targetLabel = selected?.clickTarget.orEmpty()
+
+        ensureRunner().post {
+            FloatingHologramService.speakAndListen(
+                this,
+                "Confirmed, $honorific. Selecting option $optionIndex on $pendingTravelAppLabel.",
+                listenAfter = false
+            )
+
+            if (targetLabel.isNotEmpty()) {
+                clickByText(targetLabel, confirmed = true)
+            } else {
+                clickNthResult(optionIndex.coerceIn(1, 5), planId)
+            }
+            if (!sleepCancellable(1800L, planId)) return@post
+
+            for (step in 0 until 4) {
+                if (isPlanCancelled(planId)) return@post
+                val root = safeRoot() ?: break
+
+                if (isCaptchaOrOtpScreen(root) || isPaymentAuthorizationScreen(root)) {
+                    finishAtTravelSecurityOrPaymentScreen(honorific)
+                    return@post
+                }
+
+                // Auto-fill saved passenger details from sachu_memory_vault if inputs are visible
+                autoFillSavedPassengerDetails(root, pendingTravelPassengerJson)
+
+                val clickedAdvance = clickMatchingOrderAction(
+                    terms = listOf(
+                        "proceed to book", "proceed", "continue booking", "continue",
+                        "book now", "confirm ride", "confirm uber", "request", "next", "done"
+                    ),
+                    idHints = listOf("proceed", "continue", "book", "confirm_ride", "next"),
+                    excludeTerms = listOf("pay", "upi", "gpay", "phonepe", "paytm", "card", "netbanking", "captcha")
+                )
+                if (!clickedAdvance) break
+                if (!sleepCancellable(1700L, planId)) return@post
+            }
+
+            val finalRoot = safeRoot()
+            if (finalRoot != null && (isCaptchaOrOtpScreen(finalRoot) || isPaymentAuthorizationScreen(finalRoot))) {
+                finishAtTravelSecurityOrPaymentScreen(honorific)
+            } else {
+                travelState = TravelState.IDLE
+                FloatingHologramService.speakAndListen(
+                    this,
+                    "$honorific, I have prepared your selection on $pendingTravelAppLabel. Review seat or passenger details and complete payment manually.",
+                    listenAfter = true
+                )
+            }
+        }
+    }
+
+    private fun autoFillSavedPassengerDetails(root: AccessibilityNodeInfo, passengerJson: String) {
+        val parsed = try { JSONObject(passengerJson) } catch (_: Exception) { JSONObject() }
+        val name = parsed.optString("name").trim()
+        val age = parsed.optString("age").trim()
+        val gender = parsed.optString("gender").trim().lowercase(Locale.ROOT)
+        if (name.isEmpty() && age.isEmpty() && gender.isEmpty()) return
+
+        fun scanAndFill(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 25 || !node.isVisibleToUser) return
+            if (node.isEditable && node.isEnabled) {
+                val hint = (node.hintText?.toString().orEmpty() + " " +
+                    node.contentDescription?.toString().orEmpty() + " " +
+                    node.text?.toString().orEmpty() + " " +
+                    node.viewIdResourceName.orEmpty()).lowercase(Locale.ROOT)
+                val existingText = node.text?.toString()?.trim().orEmpty()
+                if (name.isNotEmpty() &&
+                    (hint.contains("name") || hint.contains("passenger")) &&
+                    (existingText.isEmpty() || existingText.equals(node.hintText?.toString().orEmpty(), ignoreCase = true))
+                ) {
+                    val args = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, name)
+                    }
+                    node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                } else if (age.isNotEmpty() &&
+                    hint.contains("age") &&
+                    (existingText.isEmpty() || existingText.equals(node.hintText?.toString().orEmpty(), ignoreCase = true))
+                ) {
+                    val args = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, age)
+                    }
+                    node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                }
+            }
+            for (i in 0 until node.childCount) {
+                scanAndFill(node.getChild(i), depth + 1)
+            }
+        }
+        scanAndFill(root, 0)
+
+        if (gender == "male" || gender == "female") {
+            val genderBtn = findMatchingActionNode(root, listOf(gender), listOf(gender))
+            if (genderBtn != null) clickNodeOrAncestor(genderBtn)
+        }
+    }
+
+    private fun isCaptchaOrOtpScreen(root: AccessibilityNodeInfo): Boolean {
+        val tokens = listOf("captcha", "enter the characters", "verify you are human", "enter otp", "security check")
+        var hit = false
+        fun scan(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 22 || hit || !node.isVisibleToUser) return
+            val label = (node.text?.toString().orEmpty() + " " + node.contentDescription?.toString().orEmpty())
+                .lowercase(Locale.ROOT)
+            if (tokens.any { label.contains(it) }) {
+                hit = true
+                return
+            }
+            for (i in 0 until node.childCount) {
+                scan(node.getChild(i), depth + 1)
+            }
+        }
+        scan(root, 0)
+        return hit
+    }
+
+    private fun finishAtTravelSecurityOrPaymentScreen(honorific: String) {
+        travelState = TravelState.IDLE
+        pendingTravelOptions = emptyList()
+        FloatingHologramService.hide(this)
+        AndroidBridge.speakFromService(
+            this,
+            "$honorific, I have reached the Captcha or payment screen on $pendingTravelAppLabel. Please complete final verification manually."
+        )
+    }
+
+    fun cancelPendingTravelBooking() {
+        val honorific = AndroidBridge.getActiveHonorificLabel(this)
+        travelState = TravelState.IDLE
+        travelConfirmationExpiryMs = 0L
+        pendingTravelOptions = emptyList()
+        cancelActivePlan()
+        FloatingHologramService.hide(this)
+        AndroidBridge.speakFromService(this, "Travel booking cancelled, $honorific.")
     }
 
     /**
@@ -2071,6 +2658,80 @@ class SachuAccessibilityService : AccessibilityService() {
             put("nodeCount", nodes.length())
             put("nodes", nodes)
         }.toString()
+    }
+
+    /**
+     * Fallback reply flow used when a notification has no RemoteInput action:
+     * waits for the launched conversation thread, focuses an editable reply box
+     * (tapping a "Reply" trigger first if needed), pastes [replyText], and taps Send/Reply.
+     */
+    fun pasteAndSendReplyInCurrentThreadAsync(replyText: String, appLabel: String = "") {
+        val cleanText = replyText.trim()
+        if (cleanText.isEmpty()) return
+        if (!AndroidBridge.isMasterPowerOn(this) || AndroidBridge.isDeviceLocked(this)) return
+
+        ensureRunner().post {
+            try {
+                try { Thread.sleep(1800L) } catch (_: InterruptedException) { return@post }
+
+                var root = safeRoot() ?: return@post
+                var editNode = findEditableNode(root)
+
+                if (editNode == null) {
+                    val replyTrigger = findMatchingActionNode(
+                        root = root,
+                        terms = listOf("reply", "reply all", "send a chat", "message", "type a message", "write a message"),
+                        idHints = listOf("reply", "message_input", "composer", "chat_input", "comment_box"),
+                        excludeTerms = listOf("voice", "call", "video", "delete", "forward", "archive")
+                    )
+                    if (replyTrigger != null) {
+                        clickNodeOrAncestor(replyTrigger)
+                        try { Thread.sleep(1100L) } catch (_: InterruptedException) { return@post }
+                        root = safeRoot() ?: return@post
+                        editNode = findEditableNode(root)
+                    }
+                }
+
+                if (editNode == null) {
+                    Log.w(TAG, "Fallback reply: no editable input found for $appLabel")
+                    return@post
+                }
+
+                clickNodeOrAncestor(editNode)
+                try { Thread.sleep(250L) } catch (_: InterruptedException) { return@post }
+
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanText)
+                }
+                val pasted = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                if (!pasted) {
+                    val refreshed = safeRoot()?.let { findEditableNode(it) }
+                    refreshed?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                }
+
+                try { Thread.sleep(500L) } catch (_: InterruptedException) { return@post }
+
+                val postPasteRoot = safeRoot() ?: return@post
+                val sendBtn = findMatchingActionNode(
+                    root = postPasteRoot,
+                    terms = listOf("send", "reply"),
+                    idHints = listOf(":id/send", "send_button", "send_btn", "btn_send", "action_send"),
+                    excludeTerms = listOf("voice", "emoji", "sticker", "search", "forward", "reply all", "send file")
+                )
+
+                if (sendBtn != null) {
+                    val clicked = clickNodeOrAncestor(sendBtn)
+                    if (!clicked) {
+                        sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val activeEdit = findEditableNode(postPasteRoot)
+                    activeEdit?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Fallback reply failed for $appLabel: ${e.message}")
+            }
+        }
     }
 
     /**
