@@ -120,6 +120,44 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             }
         }
 
+        fun pauseForActiveMic(context: Context) {
+            isPausedForActiveMic = true
+            if (isRunning) {
+                try {
+                    context.startService(
+                        Intent(context, WakeWordService::class.java).apply {
+                            action = ACTION_PAUSE
+                        }
+                    )
+                } catch (_: Exception) {
+                    // ignore
+                }
+            }
+        }
+
+        fun resumeAfterActiveMic(context: Context) {
+            isPausedForActiveMic = false
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (isMasterPowerOn(context) &&
+                prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false) &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            ) {
+                if (isRunning) {
+                    try {
+                        context.startService(
+                            Intent(context, WakeWordService::class.java).apply {
+                                action = ACTION_RESUME
+                            }
+                        )
+                    } catch (_: Exception) {
+                        startService(context)
+                    }
+                } else {
+                    startService(context)
+                }
+            }
+        }
+
         /**
          * Complete hardware & alarm kill-switch invoked when Master Power is turned OFF.
          */
