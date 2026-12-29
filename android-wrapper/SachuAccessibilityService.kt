@@ -54,6 +54,12 @@ class SachuAccessibilityService : AccessibilityService() {
             private set
 
         @Volatile
+        var pendingAutoSendText: String? = null
+
+        @Volatile
+        var pendingAutoSendPackage: String? = null
+
+        @Volatile
         var pendingWhatsAppAutoSend: Boolean = false
 
         @Volatile
@@ -62,10 +68,54 @@ class SachuAccessibilityService : AccessibilityService() {
         @Volatile
         var pendingWhatsAppAutoSendText: String = ""
 
-        fun armWhatsAppAutoSend(timeoutMs: Long = 20_000L, prefillText: String = "") {
+        @Volatile
+        var pendingWhatsAppFallbackContact: String = ""
+
+        @Volatile
+        var pendingVoiceNoteContact: String = ""
+
+        @Volatile
+        var pendingVoiceNoteAutoSend: Boolean = false
+
+        @Volatile
+        var pendingVoiceNoteAutoSendExpiryMs: Long = 0L
+
+        fun clearVoiceNoteAutoSend() {
+            pendingVoiceNoteAutoSend = false
+            pendingVoiceNoteContact = ""
+            pendingVoiceNoteAutoSendExpiryMs = 0L
+        }
+
+        fun armVoiceNoteAutoSend(contact: String, timeoutMs: Long = 30_000L) {
+            pendingVoiceNoteContact = contact.trim()
+            pendingVoiceNoteAutoSend = true
+            pendingVoiceNoteAutoSendExpiryMs = System.currentTimeMillis() + timeoutMs
+            instance?.scheduleVoiceNotePickerPoll()
+        }
+
+        fun clearWhatsAppAutoSend() {
+            pendingAutoSendText = null
+            pendingAutoSendPackage = null
+            pendingWhatsAppAutoSend = false
+            pendingWhatsAppAutoSendExpiryMs = 0L
+            pendingWhatsAppAutoSendText = ""
+            pendingWhatsAppFallbackContact = ""
+        }
+
+        fun armWhatsAppAutoSend(
+            timeoutMs: Long = 20_000L,
+            prefillText: String = "",
+            fallbackContact: String = "",
+            targetPackage: String = "com.whatsapp"
+        ) {
+            val cleanPrefill = prefillText.trim()
+            val cleanPkg = targetPackage.trim().ifEmpty { "com.whatsapp" }
+            pendingAutoSendText = cleanPrefill.ifEmpty { null }
+            pendingAutoSendPackage = cleanPkg
             pendingWhatsAppAutoSend = true
             pendingWhatsAppAutoSendExpiryMs = System.currentTimeMillis() + timeoutMs
-            pendingWhatsAppAutoSendText = prefillText.trim()
+            pendingWhatsAppAutoSendText = cleanPrefill
+            pendingWhatsAppFallbackContact = fallbackContact.trim()
             instance?.scheduleWhatsAppAutoSendPoll()
         }
 
@@ -213,6 +263,8 @@ class SachuAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastStatusCallback: ((JSONObject) -> Unit)? = null
 
+    private val voiceNoteAutomationRunning = AtomicBoolean(false)
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -222,14 +274,34 @@ class SachuAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!AndroidBridge.isMasterPowerOn(this)) return
-        if (pendingWhatsAppAutoSend) {
-            if (System.currentTimeMillis() > pendingWhatsAppAutoSendExpiryMs) {
-                pendingWhatsAppAutoSend = false
-                pendingWhatsAppAutoSendText = ""
+        val eventPkg = event?.packageName?.toString().orEmpty()
+
+        if (pendingVoiceNoteAutoSend) {
+            if (pendingVoiceNoteAutoSendExpiryMs > 0L &&
+                System.currentTimeMillis() > pendingVoiceNoteAutoSendExpiryMs
+            ) {
+                clearVoiceNoteAutoSend()
+            } else if (eventPkg == "com.whatsapp" || eventPkg == "com.whatsapp.w4b") {
+                scheduleVoiceNotePickerPoll()
+            }
+        }
+
+        val armed = pendingWhatsAppAutoSend ||
+            !pendingAutoSendText.isNullOrBlank() ||
+            pendingAutoSendPackage == "com.whatsapp" ||
+            pendingAutoSendPackage == "com.whatsapp.w4b"
+        if (armed) {
+            if (pendingWhatsAppAutoSendExpiryMs > 0L &&
+                System.currentTimeMillis() > pendingWhatsAppAutoSendExpiryMs
+            ) {
+                clearWhatsAppAutoSend()
                 return
             }
             val eventPkg = event?.packageName?.toString().orEmpty()
-            if (eventPkg == "com.whatsapp" || eventPkg == "com.whatsapp.w4b") {
+            if (eventPkg == "com.whatsapp" ||
+                eventPkg == "com.whatsapp.w4b" ||
+                (!pendingAutoSendPackage.isNullOrBlank() && eventPkg == pendingAutoSendPackage)
+            ) {
                 val root = safeRoot() ?: return
                 tryAutoClickWhatsAppSend(root)
             }
@@ -238,37 +310,60 @@ class SachuAccessibilityService : AccessibilityService() {
 
     private fun tryAutoClickWhatsAppSend(root: AccessibilityNodeInfo): Boolean {
         val rootPkg = root.packageName?.toString().orEmpty()
-        if (rootPkg != "com.whatsapp" && rootPkg != "com.whatsapp.w4b") return false
+        val isWhatsAppPkg = rootPkg == "com.whatsapp" ||
+            rootPkg == "com.whatsapp.w4b" ||
+            (!pendingAutoSendPackage.isNullOrBlank() && rootPkg == pendingAutoSendPackage)
+        if (!isWhatsAppPkg) return false
+
+        val fallbackContact = pendingWhatsAppFallbackContact.trim()
+        val expectedText = pendingAutoSendText?.trim()?.takeIf { it.isNotEmpty() }
+            ?: pendingWhatsAppAutoSendText.trim()
+
+        // If deep link reports phone is not on WhatsApp, fall back to native in-app Search UI chain
+        if (fallbackContact.isNotEmpty() && expectedText.isNotEmpty() && hasWhatsAppNoAccountDialog(root)) {
+            clearWhatsAppAutoSend()
+            clickByText("OK", confirmed = true)
+            executeWhatsAppUiChainAsync(fallbackContact, expectedText)
+            return true
+        }
+
+        val entryNode = findWhatsAppComposerNode(root)
+        if (expectedText.isNotEmpty()) {
+            if (entryNode != null) {
+                val existing = entryNode.text?.toString()?.trim().orEmpty()
+                val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    entryNode.hintText?.toString()?.trim().orEmpty()
+                } else {
+                    ""
+                }
+                val entryHasExpected = existing.contains(expectedText, ignoreCase = true)
+                if (!entryHasExpected) {
+                    if (existing.isEmpty() || existing.equals(hint, ignoreCase = true)) {
+                        val args = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, expectedText)
+                        }
+                        entryNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    }
+                    return false
+                }
+            } else {
+                // Wait for the chat composer (com.whatsapp:id/entry) to appear before clicking Send
+                return false
+            }
+        }
 
         val sendBtn = findMatchingActionNode(
             root = root,
             terms = listOf("send"),
-            idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "send_button", "fab"),
+            idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "send_button", "send_btn"),
             excludeTerms = listOf("voice", "emoji", "sticker", "search", "mic", "record")
         )
         if (sendBtn != null) {
-            pendingWhatsAppAutoSend = false
-            pendingWhatsAppAutoSendExpiryMs = 0L
-            pendingWhatsAppAutoSendText = ""
-            val clicked = clickNodeOrAncestor(sendBtn)
-            if (!clicked) {
+            val clicked = clickNodeOrAncestor(sendBtn) ||
                 sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            }
-            return true
-        }
-
-        val fallbackText = pendingWhatsAppAutoSendText
-        if (fallbackText.isNotEmpty()) {
-            val editNode = findEditableNode(root)
-            if (editNode != null) {
-                val existing = editNode.text?.toString()?.trim().orEmpty()
-                val hint = editNode.hintText?.toString()?.trim().orEmpty()
-                if (existing.isEmpty() || existing.equals(hint, ignoreCase = true)) {
-                    val args = Bundle().apply {
-                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, fallbackText)
-                    }
-                    editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                }
+            if (clicked) {
+                clearWhatsAppAutoSend()
+                return true
             }
         }
         return false
@@ -277,13 +372,14 @@ class SachuAccessibilityService : AccessibilityService() {
     fun scheduleWhatsAppAutoSendPoll() {
         ensureRunner().postDelayed(object : Runnable {
             override fun run() {
-                if (!pendingWhatsAppAutoSend) return
+                val armed = pendingWhatsAppAutoSend || !pendingAutoSendText.isNullOrBlank()
+                if (!armed) return
                 if (!AndroidBridge.isMasterPowerOn(this@SachuAccessibilityService) ||
                     AndroidBridge.isDeviceLocked(this@SachuAccessibilityService) ||
-                    System.currentTimeMillis() > pendingWhatsAppAutoSendExpiryMs
+                    (pendingWhatsAppAutoSendExpiryMs > 0L &&
+                        System.currentTimeMillis() > pendingWhatsAppAutoSendExpiryMs)
                 ) {
-                    pendingWhatsAppAutoSend = false
-                    pendingWhatsAppAutoSendText = ""
+                    clearWhatsAppAutoSend()
                     return
                 }
                 val root = safeRoot()
@@ -293,6 +389,175 @@ class SachuAccessibilityService : AccessibilityService() {
                 ensureRunner().postDelayed(this, 350L)
             }
         }, 450L)
+    }
+
+    fun scheduleVoiceNotePickerPoll() {
+        if (!pendingVoiceNoteAutoSend) return
+        if (!voiceNoteAutomationRunning.compareAndSet(false, true)) return
+
+        ensureRunner().post {
+            try {
+                // 1. Wait up to 6s for WhatsApp ("Send to..." picker or chat) to become active
+                val pkgDeadline = System.currentTimeMillis() + 6000L
+                var activeRoot: AccessibilityNodeInfo? = null
+                while (System.currentTimeMillis() < pkgDeadline && pendingVoiceNoteAutoSend) {
+                    if (!AndroidBridge.isMasterPowerOn(this@SachuAccessibilityService) ||
+                        AndroidBridge.isDeviceLocked(this@SachuAccessibilityService)
+                    ) {
+                        clearVoiceNoteAutoSend()
+                        return@post
+                    }
+                    val root = safeRoot()
+                    val pkg = root?.packageName?.toString().orEmpty()
+                    if (pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b") {
+                        activeRoot = root
+                        break
+                    }
+                    try { Thread.sleep(250L) } catch (_: InterruptedException) { return@post }
+                }
+
+                if (activeRoot == null || !pendingVoiceNoteAutoSend) return@post
+                try { Thread.sleep(450L) } catch (_: InterruptedException) { return@post }
+
+                val targetContact = pendingVoiceNoteContact.trim()
+                val lowerContact = targetContact.lowercase(Locale.ROOT)
+                val currentRoot = safeRoot() ?: activeRoot
+
+                // 2. If WhatsApp "Send to..." contact picker shows a Search icon/bar and contact is known:
+                //    click Search -> type pendingVoiceNoteContact -> wait 1.2s -> click matching contact row
+                val searchNode = findMatchingActionNode(
+                    root = currentRoot,
+                    terms = listOf("search"),
+                    idHints = listOf("menuitem_search", ":id/search", "search_icon", "toolbar_search", "search_bar"),
+                    excludeTerms = listOf("voice", "camera", "status", "meta")
+                ) ?: findSearchTriggerNode(currentRoot)
+
+                if (searchNode != null && targetContact.isNotEmpty()) {
+                    if (!searchNode.isEditable || !searchNode.isFocused) {
+                        clickNodeOrAncestor(searchNode)
+                        try { Thread.sleep(450L) } catch (_: InterruptedException) { return@post }
+                    }
+
+                    var searchEdit: AccessibilityNodeInfo? = null
+                    val editDeadline = System.currentTimeMillis() + 3000L
+                    while (System.currentTimeMillis() < editDeadline && pendingVoiceNoteAutoSend) {
+                        val root = safeRoot()
+                        if (root != null) {
+                            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                            searchEdit = if (focused != null && focused.isEditable) focused
+                            else findSearchEditNode(root) ?: findEditableNode(root)
+                            if (searchEdit != null) break
+                        }
+                        try { Thread.sleep(200L) } catch (_: InterruptedException) { return@post }
+                    }
+
+                    if (searchEdit != null) {
+                        val args = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, targetContact)
+                        }
+                        if (!searchEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                            clickNodeOrAncestor(searchEdit)
+                            try { Thread.sleep(200L) } catch (_: InterruptedException) { return@post }
+                            searchEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                        }
+
+                        // Wait 1.2s for WhatsApp search results to filter
+                        try { Thread.sleep(1200L) } catch (_: InterruptedException) { return@post }
+
+                        val rowDeadline = System.currentTimeMillis() + 3500L
+                        var rowClicked = false
+                        while (System.currentTimeMillis() < rowDeadline && pendingVoiceNoteAutoSend) {
+                            val root = safeRoot()
+                            if (root != null) {
+                                val contactRow = findVoiceNotePickerRow(root, lowerContact)
+                                    ?: findContactRowNode(root, lowerContact)
+                                    ?: findFirstWhatsAppChatRow(root)
+                                if (contactRow != null && clickNodeOrAncestor(contactRow)) {
+                                    rowClicked = true
+                                    break
+                                }
+                            }
+                            try { Thread.sleep(250L) } catch (_: InterruptedException) { return@post }
+                        }
+                        if (rowClicked) {
+                            try { Thread.sleep(500L) } catch (_: InterruptedException) { return@post }
+                        }
+                    }
+                }
+
+                // 3. Click the green Send FAB (com.whatsapp:id/send or clickable node with contentDescription/text "Send")
+                val sendDeadline = System.currentTimeMillis() + 4500L
+                while (System.currentTimeMillis() < sendDeadline && pendingVoiceNoteAutoSend) {
+                    val root = safeRoot()
+                    if (root != null) {
+                        val sendBtn = findMatchingActionNode(
+                            root = root,
+                            terms = listOf("send"),
+                            idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "send_button"),
+                            excludeTerms = listOf("voice", "mic", "record", "emoji", "sticker", "camera", "search")
+                        )
+                        if (sendBtn != null &&
+                            (clickNodeOrAncestor(sendBtn) || sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                        ) {
+                            // Some WhatsApp builds show a secondary confirmation "Send" button after tapping Send-to FAB
+                            try { Thread.sleep(600L) } catch (_: InterruptedException) {}
+                            val confirmRoot = safeRoot()
+                            if (confirmRoot != null) {
+                                val dialogSend = findMatchingActionNode(
+                                    root = confirmRoot,
+                                    terms = listOf("send"),
+                                    idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "android:id/button1"),
+                                    excludeTerms = listOf("voice", "mic", "record", "emoji", "sticker", "camera", "search", "send to")
+                                )
+                                if (dialogSend != null) {
+                                    clickNodeOrAncestor(dialogSend) || dialogSend.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                                }
+                            }
+                            clearVoiceNoteAutoSend()
+                            Log.i(TAG, "Voice note auto-send completed for $targetContact.")
+                            return@post
+                        }
+                    }
+                    try { Thread.sleep(250L) } catch (_: InterruptedException) { return@post }
+                }
+
+                clearVoiceNoteAutoSend()
+                Log.w(TAG, "Voice note picker automation finished without locating Send button for $targetContact.")
+            } catch (e: Exception) {
+                clearVoiceNoteAutoSend()
+                Log.e(TAG, "scheduleVoiceNotePickerPoll failed: ${e.message}")
+            } finally {
+                voiceNoteAutomationRunning.set(false)
+            }
+        }
+    }
+
+    private fun findVoiceNotePickerRow(
+        node: AccessibilityNodeInfo?,
+        lowerContact: String,
+        depth: Int = 0
+    ): AccessibilityNodeInfo? {
+        if (node == null || depth > 25 || !node.isVisibleToUser) return null
+        val cls = node.className?.toString().orEmpty()
+        val isContainerOrLabel = cls.contains("RelativeLayout") ||
+            cls.contains("LinearLayout") ||
+            cls.contains("TextView")
+        if (isContainerOrLabel && node.isEnabled && !node.isEditable) {
+            val txt = node.text?.toString().orEmpty().trim().lowercase(Locale.ROOT)
+            val desc = node.contentDescription?.toString().orEmpty().trim().lowercase(Locale.ROOT)
+            if ((lowerContact.isNotEmpty() && (txt.contains(lowerContact) || desc.contains(lowerContact)))) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                if (rect.top > dp(90)) {
+                    return node
+                }
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val found = findVoiceNotePickerRow(node.getChild(i), lowerContact, depth + 1)
+            if (found != null) return found
+        }
+        return null
     }
 
     override fun onInterrupt() {
@@ -1303,6 +1568,17 @@ class SachuAccessibilityService : AccessibilityService() {
                 val (ok, msg) = AndroidBridge.sendWhatsAppVoiceNoteFromService(this, contactName, spokenMessage)
                 Triple(ok, msg, null)
             }
+            "send_whatsapp_direct" -> {
+                val contactName = step.optString("contactName")
+                    .ifEmpty { step.optString("contact") }
+                    .ifEmpty { step.optString("recipient") }
+                val msgText = step.optString("inputText")
+                    .ifEmpty { step.optString("spokenMessage") }
+                    .ifEmpty { step.optString("message") }
+                    .ifEmpty { step.optString("text") }
+                val (ok, msg) = executeWhatsAppUiChainAsync(contactName, msgText)
+                Triple(ok, msg, null)
+            }
             "order_food_or_product" -> {
                 val platform = step.optString("platform", "swiggy")
                 val itemQuery = step.optString("itemQuery").ifEmpty { step.optString("query") }
@@ -1396,15 +1672,23 @@ class SachuAccessibilityService : AccessibilityService() {
         pendingOrderShopName = ""
         pendingOrderPrice = ""
 
-        FloatingHologramService.show(this, FloatingHologramService.CAPTION_SCANNING)
+        FloatingHologramService.show(
+            context = this,
+            caption = "SCANNING $label",
+            state = FloatingHologramService.OverlayState.SCANNING,
+            listenContinuously = true
+        )
 
         val handler = ensureRunner()
         handler.post {
             val (opened, openMsg, resolvedPkg) = resolveAndOpenApp(label, pkg)
             if (!opened) {
                 orderState = OrderState.IDLE
-                FloatingHologramService.hide(this)
-                AndroidBridge.speakFromService(this, "$honorific, I could not open $label. $openMsg")
+                FloatingHologramService.speakAndListen(
+                    this,
+                    "$honorific, I could not open $label. $openMsg",
+                    listenAfter = false
+                )
                 return@post
             }
 
@@ -1417,8 +1701,11 @@ class SachuAccessibilityService : AccessibilityService() {
             val (searched, searchMsg) = tapSearchAndType(cleanQuery, submit = true, planId = planId)
             if (!searched) {
                 orderState = OrderState.IDLE
-                FloatingHologramService.hide(this)
-                AndroidBridge.speakFromService(this, "$honorific, I opened $label, but $searchMsg")
+                FloatingHologramService.speakAndListen(
+                    this,
+                    "$honorific, I opened $label, but $searchMsg",
+                    listenAfter = false
+                )
                 return@post
             }
 
@@ -1451,26 +1738,16 @@ class SachuAccessibilityService : AccessibilityService() {
                 }
             )
 
-            FloatingHologramService.updateCaption(this, FloatingHologramService.CAPTION_AWAITING_CONFIRM)
+            FloatingHologramService.updateState(
+                this,
+                FloatingHologramService.OverlayState.AWAITING_CONFIRM,
+                FloatingHologramService.CAPTION_AWAITING_CONFIRM
+            )
 
             val ratingSnippet = if (scraped.rating.isNotBlank()) " (rated ${scraped.rating})" else ""
             val prompt =
                 "$honorific, ${scraped.itemTitle} is available from ${scraped.shopName}$ratingSnippet for ${scraped.price}. Shall I add it to cart and proceed to order for your current location?"
-            AndroidBridge.speakFromService(this, prompt)
-
-            // Wait briefly for TTS to finish speaking before opening SpeechRecognizer confirmation mic
-            val speakDeadline = System.currentTimeMillis() + 12_000L
-            sleepCancellable(600L, planId)
-            while (System.currentTimeMillis() < speakDeadline && AndroidBridge.isSpeakingFromService()) {
-                if (isPlanCancelled(planId) || orderState != OrderState.AWAITING_ORDER_CONFIRMATION) {
-                    return@post
-                }
-                sleepCancellable(250L, planId)
-            }
-
-            if (!isPlanCancelled(planId) && orderState == OrderState.AWAITING_ORDER_CONFIRMATION) {
-                AndroidBridge.listenForOrderConfirmation(this)
-            }
+            FloatingHologramService.speakAndListen(this, prompt, listenAfter = true)
         }
 
         return true to "Launching $label to scan nearby options for $cleanQuery, $honorific."
@@ -1559,7 +1836,7 @@ class SachuAccessibilityService : AccessibilityService() {
      * Proceeds from AWAITING_ORDER_CONFIRMATION to Add / View Cart / Proceed to Pay,
      * stopping strictly at the final UPI/payment screen for manual user authorization.
      */
-    fun confirmPendingOrder() {
+    fun confirmPendingOrder(optionIndex: Int = 1) {
         if (!isAwaitingOrderConfirmation()) return
         if (!AndroidBridge.isMasterPowerOn(this) || AndroidBridge.isDeviceLocked(this)) {
             cancelPendingOrder()
@@ -1573,7 +1850,16 @@ class SachuAccessibilityService : AccessibilityService() {
         val planId = activePlanId
         val handler = ensureRunner()
         handler.post {
-            AndroidBridge.speakFromService(this, "Confirmed, $honorific. Adding it to cart and proceeding to checkout.")
+            FloatingHologramService.speakAndListen(
+                this,
+                "Confirmed, $honorific. Adding option $optionIndex to cart and proceeding to checkout.",
+                listenAfter = true
+            )
+
+            if (optionIndex > 1) {
+                clickNthOption(optionIndex)
+                if (!sleepCancellable(1400L, planId)) return@post
+            }
 
             // Step 1: If already on payment screen, stop immediately
             var root = safeRoot()
@@ -2551,7 +2837,11 @@ class SachuAccessibilityService : AccessibilityService() {
             }
             @Suppress("DEPRECATION")
             audioManager.isSpeakerphoneOn = true
+            val maxVoice = audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+            val maxAlarm = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
             val maxMusic = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxVoice, 0)
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxAlarm, 0)
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
         } catch (e: Exception) {
             Log.w(TAG, "enableSpeakerphone failed: ${e.message}")
@@ -2824,8 +3114,13 @@ class SachuAccessibilityService : AccessibilityService() {
                     done to if (done) "Navigated back." else "Back action failed."
                 }
                 "HOME" -> {
-                    val done = performGlobalNavigation("home")
-                    done to if (done) "Navigated home." else "Home action failed."
+                    val activePkg = safeRoot()?.packageName?.toString().orEmpty()
+                    if (activePkg == "com.whatsapp" || activePkg == "com.whatsapp.w4b") {
+                        false to "Staying on WhatsApp chat screen."
+                    } else {
+                        val done = performGlobalNavigation("home")
+                        done to if (done) "Navigated home." else "Home action failed."
+                    }
                 }
                 else -> false to "Unsupported dynamic intent: $intent"
             }
@@ -3141,6 +3436,239 @@ class SachuAccessibilityService : AccessibilityService() {
             if (!sleepCancellable(300L, planId)) return null
         }
         return null
+    }
+
+    private fun hasWhatsAppNoAccountDialog(node: AccessibilityNodeInfo?, depth: Int = 0): Boolean {
+        if (node == null || depth > 14) return false
+        if (node.isVisibleToUser) {
+            val combined = "${node.text?.toString().orEmpty()} ${node.contentDescription?.toString().orEmpty()}"
+                .lowercase(Locale.ROOT)
+            if (combined.contains("isn't on whatsapp") ||
+                combined.contains("is not on whatsapp") ||
+                combined.contains("not on whatsapp") ||
+                combined.contains("couldn't find")
+            ) {
+                return true
+            }
+        }
+        for (i in 0 until node.childCount) {
+            if (hasWhatsAppNoAccountDialog(node.getChild(i), depth + 1)) return true
+        }
+        return false
+    }
+
+    private fun findWhatsAppComposerNode(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > 25) return null
+        val id = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+        if (node.isEditable && node.isEnabled && (id.endsWith(":id/entry") || id.contains("entry"))) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = findWhatsAppComposerNode(node.getChild(i), depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun findFirstWhatsAppChatRow(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > 25 || !node.isVisibleToUser) return null
+        val id = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+        if (node.isClickable && node.isEnabled && !node.isEditable) {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val txt = node.text?.toString().orEmpty().trim().lowercase(Locale.ROOT)
+            val desc = node.contentDescription?.toString().orEmpty().trim().lowercase(Locale.ROOT)
+            val combined = "$txt $desc".trim()
+            val ignored = setOf(
+                "all", "unread", "favorites", "groups", "chats", "updates",
+                "communities", "calls", "search", "back", "clear", "meta ai", "new chat"
+            )
+            val isExcludedLabel = ignored.any { combined == it }
+            val isRowId = id.contains("contact_row") ||
+                id.contains("row_item") ||
+                id.contains("chat_row") ||
+                id.contains("conversations_row")
+            if (!isExcludedLabel && rect.top > dp(115) && (isRowId || (rect.height() >= dp(44) && rect.width() >= dp(180)))) {
+                return node
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val found = findFirstWhatsAppChatRow(node.getChild(i), depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    /**
+     * Zero-Cloud Native Kotlin WhatsApp UI Automation Chain:
+     * 1. Launch WhatsApp -> wait 1.5s
+     * 2. Click Search icon -> type contactName via ACTION_SET_TEXT
+     * 3. Wait 1.5s -> click first matching chat row
+     * 4. Type messageText into com.whatsapp:id/entry (or editable composer)
+     * 5. Click Send button (com.whatsapp:id/send or "Send") -> remain on WhatsApp chat (no HOME)
+     */
+    fun executeWhatsAppUiChainAsync(contactName: String, messageText: String): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        }
+        val cleanContact = contactName.trim()
+        val cleanMsg = messageText.trim()
+        if (cleanContact.isEmpty() || cleanMsg.isEmpty()) {
+            return false to "Contact name and message text are required."
+        }
+        val targetPkg = resolveWhatsAppPackage()
+            ?: return false to "WhatsApp is not installed on this device."
+
+        cancelActivePlan()
+        val planId = activePlanId
+        val handler = ensureRunner()
+
+        handler.post {
+            try {
+                // Step 1: Launch WhatsApp & wait 1.5s for home UI to settle
+                val (opened, openMsg, resolvedPkg) = resolveAndOpenApp("WhatsApp", targetPkg)
+                if (!opened) {
+                    Log.w(TAG, "WhatsApp UI chain open failed: $openMsg")
+                    return@post
+                }
+                val pkgToWait = resolvedPkg ?: targetPkg
+                if (!waitForPackageWindow(pkgToWait, 3500L, planId)) return@post
+                if (!sleepCancellable(1500L, planId)) return@post
+
+                // Step 2: Locate & click Search icon (or search bar)
+                var searchNode: AccessibilityNodeInfo? = null
+                val searchDeadline = System.currentTimeMillis() + 5000L
+                while (System.currentTimeMillis() < searchDeadline) {
+                    if (isPlanCancelled(planId)) return@post
+                    val root = safeRoot()
+                    if (root != null) {
+                        searchNode = findMatchingActionNode(
+                            root = root,
+                            terms = listOf("search"),
+                            idHints = listOf("menuitem_search", ":id/search", "search_icon", "toolbar_search", "search_bar"),
+                            excludeTerms = listOf("voice", "camera", "status", "meta")
+                        ) ?: findSearchTriggerNode(root)
+                        if (searchNode != null) break
+                    }
+                    if (!sleepCancellable(300L, planId)) return@post
+                }
+                if (searchNode == null) {
+                    Log.w(TAG, "WhatsApp UI chain: could not find Search icon.")
+                    return@post
+                }
+                if (!searchNode.isEditable || !searchNode.isFocused) {
+                    clickNodeOrAncestor(searchNode)
+                    if (!sleepCancellable(500L, planId)) return@post
+                }
+
+                // Step 3: Inject contactName into editable Search input via ACTION_SET_TEXT
+                var searchEdit: AccessibilityNodeInfo? = null
+                val editDeadline = System.currentTimeMillis() + 3500L
+                while (System.currentTimeMillis() < editDeadline) {
+                    if (isPlanCancelled(planId)) return@post
+                    val root = safeRoot()
+                    if (root != null) {
+                        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                        searchEdit = if (focused != null && focused.isEditable) focused
+                        else findSearchEditNode(root) ?: findEditableNode(root)
+                        if (searchEdit != null) break
+                    }
+                    if (!sleepCancellable(250L, planId)) return@post
+                }
+                if (searchEdit == null) {
+                    Log.w(TAG, "WhatsApp UI chain: could not find Search input box.")
+                    return@post
+                }
+                val searchArgs = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanContact)
+                }
+                if (!searchEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, searchArgs)) {
+                    clickNodeOrAncestor(searchEdit)
+                    if (!sleepCancellable(250L, planId)) return@post
+                    searchEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, searchArgs)
+                }
+
+                // Step 4: Wait 1.5s for search results, then click first matching chat row
+                if (!sleepCancellable(1500L, planId)) return@post
+                val lowerContact = cleanContact.lowercase(Locale.ROOT)
+                var chatClicked = false
+                val chatDeadline = System.currentTimeMillis() + 3500L
+                while (System.currentTimeMillis() < chatDeadline) {
+                    if (isPlanCancelled(planId)) return@post
+                    val root = safeRoot()
+                    if (root != null) {
+                        val chatRow = findContactRowNode(root, lowerContact)
+                            ?: findFirstWhatsAppChatRow(root)
+                        if (chatRow != null && clickNodeOrAncestor(chatRow)) {
+                            chatClicked = true
+                            break
+                        }
+                    }
+                    if (!sleepCancellable(300L, planId)) return@post
+                }
+                if (!chatClicked) {
+                    Log.w(TAG, "WhatsApp UI chain: could not find chat row for $cleanContact.")
+                    return@post
+                }
+
+                // Step 5: Wait for chat window, type messageText into com.whatsapp:id/entry
+                if (!sleepCancellable(900L, planId)) return@post
+                var composerNode: AccessibilityNodeInfo? = null
+                val composerDeadline = System.currentTimeMillis() + 4000L
+                while (System.currentTimeMillis() < composerDeadline) {
+                    if (isPlanCancelled(planId)) return@post
+                    val root = safeRoot()
+                    if (root != null) {
+                        composerNode = findWhatsAppComposerNode(root) ?: findEditableNode(root)
+                        if (composerNode != null) break
+                    }
+                    if (!sleepCancellable(250L, planId)) return@post
+                }
+                if (composerNode == null) {
+                    Log.w(TAG, "WhatsApp UI chain: could not find message composer.")
+                    return@post
+                }
+                clickNodeOrAncestor(composerNode)
+                if (!sleepCancellable(250L, planId)) return@post
+                val msgArgs = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanMsg)
+                }
+                if (!composerNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, msgArgs)) {
+                    composerNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    composerNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, msgArgs)
+                }
+
+                // Step 6: Wait briefly and click Send button — stay on WhatsApp chat (NO HOME)
+                if (!sleepCancellable(450L, planId)) return@post
+                val sendDeadline = System.currentTimeMillis() + 3500L
+                while (System.currentTimeMillis() < sendDeadline) {
+                    if (isPlanCancelled(planId)) return@post
+                    val root = safeRoot()
+                    if (root != null) {
+                        val sendBtn = findMatchingActionNode(
+                            root = root,
+                            terms = listOf("send"),
+                            idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "send_button"),
+                            excludeTerms = listOf("voice", "mic", "record", "emoji", "sticker", "camera", "search")
+                        )
+                        if (sendBtn != null && clickNodeOrAncestor(sendBtn)) {
+                            clearWhatsAppAutoSend()
+                            Log.i(TAG, "WhatsApp UI chain sent message to $cleanContact and remained on chat.")
+                            return@post
+                        }
+                    }
+                    if (!sleepCancellable(250L, planId)) return@post
+                }
+                Log.w(TAG, "WhatsApp UI chain typed message for $cleanContact, but Send button was not found.")
+            } catch (e: Exception) {
+                Log.e(TAG, "executeWhatsAppUiChainAsync failed: ${e.message}")
+            }
+        }
+
+        return true to "Executing native WhatsApp chain for $cleanContact."
     }
 
     // --- Node search & heuristic helpers ---

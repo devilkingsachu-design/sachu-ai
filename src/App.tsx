@@ -29,7 +29,9 @@ import { BRANDING, getGreetingMessage } from './config/branding';
 import { mountEnergyCoreScene, type CoreSceneController } from './core/scene';
 import {
   clearStoredKeys,
+  formatCloudCongestedReply,
   isAllGeminiModelsBusyError,
+  isCloudBusyOrUnavailableError,
   loadStoredSettings,
   saveStoredSettings,
   sendAssistantMessage,
@@ -38,19 +40,18 @@ import {
 import { SachuVoiceEngine } from './services/voiceEngine';
 import { SachuWakeWordListener } from './services/wakeWord';
 import {
-  OFFLINE_FALLBACK_MESSAGE,
   buildDailyBriefing,
+  buildLocalScreenSummary,
   executeConfirmedAction,
   generateOfflineContextualReply,
   isDeviceOnline,
+  parseDirectWhatsAppChainCommand,
   routeAutonomousCommand,
 } from './services/agentRouter';
 import {
   buildDeleteConfirmationFromResult,
   executeActionPlanWithBridge,
-  looksLikeActionCommand,
   parseOfflineActionPlan,
-  planCommandWithAI,
   runDynamicScreenLoop,
 } from './services/actionPlanner';
 import {
@@ -916,6 +917,7 @@ export default function App() {
         }
       };
 
+      let localActionHandled = false;
       try {
         // 1. Check fast offline-capable local intents & verbal confirmation gate ("Permission granted")
         let deviceContext: string | undefined;
@@ -958,6 +960,7 @@ export default function App() {
             });
           }
           if (routed.relayPlan) {
+            localActionHandled = true;
             const outcome = executeActionPlanWithBridge(routed.relayPlan);
             if (outcome.awaitingVerbalDelete !== undefined) {
               pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
@@ -969,6 +972,7 @@ export default function App() {
             return;
           }
           if (routed.handled && routed.reply) {
+            localActionHandled = true;
             speakAndAppend(routed.reply, Boolean(routed.triggerSleepWindDown));
             return;
           }
@@ -1002,8 +1006,14 @@ export default function App() {
               screenNodes = bridge.getScreenNodesJson();
             }
 
+            const localScreenText = screenNodes
+              ? buildLocalScreenSummary(screenNodes, currentSettings.honorific)
+              : '';
+
             if (!online) {
-              speakAndAppend(OFFLINE_FALLBACK_MESSAGE);
+              speakAndAppend(
+                localScreenText || formatCloudCongestedReply(currentSettings.honorific)
+              );
               return;
             }
 
@@ -1011,14 +1021,26 @@ export default function App() {
               ? `${routed.analyzeScreenGoal}\n\n[Active Android screen UI hierarchy]\n${screenNodes.slice(0, 12000)}\n\nRespond concisely in 1 to 3 spoken Ultron-style sentences with the answer or suggested reply.`
               : `${routed.analyzeScreenGoal}\n\n(No live screen snapshot was returned — enable Accessibility Service inside the Android APK for instant screen reading.)`;
 
-            const visionReply = await sendAssistantMessage({
-              settings: currentSettings,
-              history: historySnapshot,
-              prompt: visionPrompt,
-              attachment: screenshotAttachment,
-            });
-            extractAndRememberEntities(visionReply);
-            speakAndAppend(visionReply);
+            try {
+              const visionReply = await sendAssistantMessage({
+                settings: currentSettings,
+                history: historySnapshot,
+                prompt: visionPrompt,
+                attachment: screenshotAttachment,
+              });
+              extractAndRememberEntities(visionReply);
+              speakAndAppend(visionReply);
+            } catch (visionErr) {
+              if (isCloudBusyOrUnavailableError(visionErr)) {
+                speakAndAppend(
+                  localScreenText || formatCloudCongestedReply(currentSettings.honorific)
+                );
+              } else {
+                speakAndAppend(
+                  localScreenText || formatCloudCongestedReply(currentSettings.honorific)
+                );
+              }
+            }
             return;
           }
           if (routed.autoReplyRequest) {
@@ -1027,24 +1049,31 @@ export default function App() {
             const lowerApp = appLabel.toLowerCase();
             const isEmail = lowerApp.includes('gmail') || lowerApp.includes('mail') || lowerApp.includes('outlook');
             const activeMode = routineModeRef.current;
-            const toneRule = isEmail
-              ? 'Write a polite, clear, professional email reply (1-2 short sentences).'
-              : 'Write a natural, casual, concise chat reply (1 short sentence, sounding like the user personally typing).';
-            const modeContext =
-              activeMode === 'gaming'
-                ? 'The user is currently in Gaming Mode (busy playing).'
-                : activeMode === 'focus'
-                  ? 'The user is currently in Work/Focus Mode (occupied with deep work).'
-                  : activeMode === 'sleep'
-                    ? 'The user is currently in Sleep Mode (resting/asleep).'
-                    : 'The user is currently in Normal Mode.';
+            const isBusyMode = activeMode === 'gaming' || activeMode === 'focus' || activeMode === 'sleep';
+            const localSmartReply = generateOfflineContextualReply(
+              messageText,
+              senderName,
+              appLabel,
+              activeMode
+            );
+            const isSimpleDeterministicRule =
+              isBusyMode ||
+              !messageText ||
+              /\b(photo|photos|image|images|pic|pics|picture|pictures|selfie|video|videos|dinner|lunch|breakfast|food|eat|eating|hungry|biryani|coffee|tea|thanks|thank\s*you)\b/i.test(
+                messageText
+              ) ||
+              /^(?:hi+|hello+|hey+|hlo+|yo+|sup+|good\s*(?:morning|afternoon|evening)|gm)\b[!.?]*$/i.test(
+                messageText.trim()
+              );
 
             let generatedReply = '';
-            if (online) {
+            if (online && !isSimpleDeterministicRule) {
+              const toneRule = isEmail
+                ? 'Write a polite, clear, professional email reply (1-2 short sentences).'
+                : 'Write a natural, casual, concise chat reply (1 short sentence, sounding like the user personally typing).';
               const draftPrompt = [
                 `Draft ONLY the reply message text to send on ${appLabel} to ${senderName}.`,
                 `Incoming message: "${messageText || '(no body preview)'}"`,
-                modeContext,
                 toneRule,
                 'Use any relevant facts from your Long-Term Memory Vault automatically if helpful.',
                 'Write in first-person as the user (do NOT say "Sachu AI speaking").',
@@ -1052,24 +1081,29 @@ export default function App() {
               ].join('\n');
 
               try {
-                const rawDraft = await sendAssistantMessage({
-                  settings: currentSettings,
-                  history: [],
-                  prompt: draftPrompt,
-                });
+                const rawDraft = await Promise.race([
+                  sendAssistantMessage({
+                    settings: currentSettings,
+                    history: [],
+                    prompt: draftPrompt,
+                  }),
+                  new Promise<string>((_, reject) =>
+                    window.setTimeout(() => reject(new Error('timeout')), 2000)
+                  ),
+                ]);
                 generatedReply = rawDraft
                   .trim()
                   .replace(/^["'“”]+|["'“”]+$/g, '')
                   .replace(/^(?:reply|message)\s*:\s*/i, '')
                   .trim();
               } catch {
-                // Never abort sending if cloud Gemini/OpenRouter fails or is rate-limited
+                // Strictly fall back within 2s to deterministic local contextual reply
                 generatedReply = '';
               }
             }
 
             if (!generatedReply) {
-              generatedReply = generateOfflineContextualReply(messageText, senderName, appLabel);
+              generatedReply = localSmartReply;
             }
 
             const rawResult = window.AndroidBridge?.replyToUniversalNotification?.(target, generatedReply);
@@ -1123,101 +1157,33 @@ export default function App() {
             return;
           }
           if (routed.catchUpRequest) {
-            const payload = routed.catchUpRequest;
-            const label = currentSettings.honorific === "ma'am" ? "Ma'am" : 'Sir';
-            if (!online) {
-              speakAndAppend(buildOfflineCatchUpBriefing(payload, currentSettings.honorific));
-              return;
-            }
-            const catchUpPrompt = [
-              `Deliver a crisp, priority-ranked 15-second Ultron-style spoken catch-up briefing for ${label}.`,
-              'Rules:',
-              '1. Highlight MISSED CALLS first (name, app if not regular Phone, and count).',
-              '2. Then summarize unread messages grouped by sender and app with counts (e.g., "3 messages from Dr Kishore on WhatsApp").',
-              '3. Prioritize human/urgent conversations and completely skip any remaining spam, promotional, or automated alerts.',
-              `4. Keep total speech tight (~35-55 words, plain prose only, no bullets/markdown/emojis) and end by asking: "Would you like me to call anyone back or reply to any of these, ${label}?"`,
-              '',
-              '[Live Android Catch-Up JSON]',
-              JSON.stringify(payload),
-            ].join('\n');
-
-            try {
-              const catchUpReply = await sendAssistantMessage({
-                settings: currentSettings,
-                history: [],
-                prompt: catchUpPrompt,
-              });
-              const cleanReply = catchUpReply.trim();
-              const hasQuestion = /call anyone back|reply to any of these/i.test(cleanReply);
-              const finalBriefing = cleanReply
-                ? hasQuestion
-                  ? cleanReply
-                  : `${cleanReply} Would you like me to call anyone back or reply to any of these, ${label}?`
-                : buildOfflineCatchUpBriefing(payload, currentSettings.honorific);
-              speakAndAppend(finalBriefing);
-            } catch {
-              speakAndAppend(buildOfflineCatchUpBriefing(payload, currentSettings.honorific));
-            }
+            speakAndAppend(buildOfflineCatchUpBriefing(routed.catchUpRequest, currentSettings.honorific));
             return;
           }
           deviceContext = routed.deviceContext;
 
-          // 2. Offline mode: execute local multi-step commands deterministically (never call Gemini offline)
-          if (!online) {
-            const offlinePlan = parseOfflineActionPlan(rawText);
-            if (offlinePlan) {
-              const outcome = executeActionPlanWithBridge(offlinePlan);
-              if (outcome.awaitingVerbalDelete !== undefined) {
-                pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
-              }
-              if (outcome.pendingConfirmation) {
-                setPendingConfirmation(outcome.pendingConfirmation);
-              }
-              speakAndAppend(outcome.spokenReply);
-              return;
+          // 2. Local deterministic fallback action check (never calls cloud Gemini planner)
+          const offlinePlan = parseOfflineActionPlan(rawText);
+          if (offlinePlan) {
+            localActionHandled = true;
+            const outcome = executeActionPlanWithBridge(offlinePlan);
+            if (outcome.awaitingVerbalDelete !== undefined) {
+              pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
             }
-            speakAndAppend(OFFLINE_FALLBACK_MESSAGE);
+            if (outcome.pendingConfirmation) {
+              setPendingConfirmation(outcome.pendingConfirmation);
+            }
+            speakAndAppend(outcome.spokenReply);
             return;
-          }
-
-          // 3. Online mode: send spoken requests (and actionable typed commands) through Gemini Multi-Step Action Planner
-          if (isVoiceInput || looksLikeActionCommand(rawText)) {
-            try {
-              const plan = await planCommandWithAI(rawText, currentSettings);
-              if (plan.isActionPlan && plan.steps.length > 0) {
-                const outcome = executeActionPlanWithBridge(plan);
-                if (outcome.awaitingVerbalDelete !== undefined) {
-                  pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
-                }
-                if (outcome.pendingConfirmation) {
-                  setPendingConfirmation(outcome.pendingConfirmation);
-                }
-                speakAndAppend(outcome.spokenReply);
-                return;
-              }
-            } catch {
-              const fallbackPlan = parseOfflineActionPlan(rawText);
-              if (fallbackPlan) {
-                const outcome = executeActionPlanWithBridge(fallbackPlan);
-                if (outcome.awaitingVerbalDelete !== undefined) {
-                  pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
-                }
-                if (outcome.pendingConfirmation) {
-                  setPendingConfirmation(outcome.pendingConfirmation);
-                }
-                speakAndAppend(outcome.spokenReply);
-                return;
-              }
-            }
           }
         }
 
         if (!online) {
-          speakAndAppend(OFFLINE_FALLBACK_MESSAGE);
+          speakAndAppend(formatCloudCongestedReply(currentSettings.honorific));
           return;
         }
 
-        // 4. Otherwise dispatch to user's Gemini or OpenRouter model (with optional device + session entity context)
+        // 4. Pure open-ended general knowledge Q&A / image-doc analysis via Gemini (`gemini-3-flash` -> `gemini-3.5-flash-lite`)
         const sessionEntityContext = formatSessionEntitiesContext();
         const combinedContext = [deviceContext, sessionEntityContext].filter(Boolean).join('\n\n');
         const enrichedPrompt = combinedContext
@@ -1234,8 +1200,29 @@ export default function App() {
         extractAndRememberEntities(replyText);
         speakAndAppend(replyText);
       } catch (err) {
-        // Automatic fallback to local offline action router when all Gemini models are temporarily overloaded
-        if (isAllGeminiModelsBusyError(err) && !fileAttachment && rawText) {
+        // Never emit raw cloud error bubbles if a local action plan already handled the user's command
+        if (localActionHandled) {
+          setStatus('READY');
+          void wakeLockRef.current?.disable();
+          return;
+        }
+        const errText = err instanceof Error ? err.message : 'Unable to reach AI provider.';
+        const isHighDemand =
+          isAllGeminiModelsBusyError(err) ||
+          isCloudBusyOrUnavailableError(err) ||
+          /\bhigh\s+demand\b/i.test(errText);
+
+        // Automatic fallback to local offline action router when cloud models are busy/unavailable
+        if (!fileAttachment && rawText) {
+          const directWa = parseDirectWhatsAppChainCommand(rawText);
+          if (directWa) {
+            const label = settingsRef.current.honorific === "ma'am" ? "Ma'am" : 'Sir';
+            window.AndroidBridge?.sendWhatsAppDirect?.(directWa.contactName, directWa.messageText);
+            speakAndAppend(
+              `On it, ${label}. Opening WhatsApp to send "${directWa.messageText}" to ${directWa.contactName}.`
+            );
+            return;
+          }
           const fallbackPlan = parseOfflineActionPlan(rawText);
           if (fallbackPlan) {
             const outcome = executeActionPlanWithBridge(fallbackPlan);
@@ -1248,13 +1235,13 @@ export default function App() {
             speakAndAppend(outcome.spokenReply);
             return;
           }
-          const honorificLabel = settingsRef.current.honorific === "ma'am" ? "Ma'am" : 'Sir';
-          speakAndAppend(
-            `Cloud AI models are experiencing high demand right now, ${honorificLabel}. Local device commands like calls, WhatsApp voice notes, Maps, and orders are still ready.`
-          );
+        }
+
+        if (isHighDemand) {
+          speakAndAppend(formatCloudCongestedReply(settingsRef.current.honorific));
           return;
         }
-        const errText = err instanceof Error ? err.message : 'Unable to reach AI provider.';
+
         setMessages((prev) => [
           ...prev,
           {

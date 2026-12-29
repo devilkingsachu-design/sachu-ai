@@ -155,59 +155,119 @@ export interface ParsedWhatsAppVoiceNote {
 }
 
 function cleanParsedMessage(raw: string): string {
-  let msg = raw.trim().replace(/^[\s,:;-]+/, '');
+  let msg = raw
+    .trim()
+    .replace(/\s*(?:on|via|in)\s+(?:a\s+)?(?:whatsapp\s+)?(?:voice|audio)\s+(?:message|note|msg)(?:\s+(?:on|via|in)\s+whatsapp)?[.!?]*$/i, '')
+    .replace(/\s*(?:on|via|in)\s+whatsapp[.!?]*$/i, '')
+    .replace(/^[\s,:;-]+/, '');
   let prev = '';
   while (msg !== prev) {
     prev = msg;
     msg = msg.replace(/^(?:that|him|her|them|saying|with)\b[\s,:;-]*/i, '').trim();
   }
-  return msg.replace(/[.!?]+$/, '').trim();
+  return msg.replace(/^["'“”]+|["'“”]+$/g, '').replace(/[.!?]+$/, '').trim();
 }
 
 function cleanParsedContact(raw: string): string {
   return raw
     .trim()
+    .replace(/^(?:for|to|contact|chat|named)\s+/i, '')
     .replace(/^[,:;.\s-]+/, '')
     .replace(/[,:;.\s-]+$/, '')
-    .replace(/\b(?:on|via|in)\s+whatsapp\s*$/i, '')
-    .replace(/\b(?:and|to)\s*$/i, '')
+    .replace(/\s+(?:chat|contact)$/i, '')
+    .replace(/\b(?:on|via|in)\s+(?:whatsapp|(?:a\s+)?(?:voice|audio)\s+(?:message|note|msg))\s*$/i, '')
+    .replace(/\b(?:and|then|to)\s*$/i, '')
     .replace(/[,:;.\s-]+$/, '')
     .trim();
 }
 
+function formatDirectVoiceSpeech(raw: string): string {
+  const cleaned = raw.trim().replace(/^["'“”]+|["'“”]+$/g, '').trim();
+  if (!cleaned) return '';
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+function formatVoiceNoteSpeech(
+  rawMessage: string,
+  directSay: boolean,
+  honorific: UserHonorific
+): string {
+  return directSay
+    ? formatDirectVoiceSpeech(rawMessage)
+    : formatRelaySpokenMessage(rawMessage, honorific);
+}
+
 /**
- * Matches commands such as:
- * - "send a voice message to [Contact] saying [message]"
- * - "send voice note to [Contact] [message]"
- * - "tell [Contact] on WhatsApp [message]"
- * - "inform [Contact] on WhatsApp [message]"
+ * Matches ALL WhatsApp voice/audio message phrasings, including:
+ * - "open whatsapp search [Contact] and send say [Message] in voice message"
+ * - "send voice note to [Contact] saying [Message]"
+ * - "send a voice message to [Contact] say [Message]"
+ * - "tell [Contact] in voice message [Message]" / "tell [Contact] on WhatsApp [Message]"
+ * - "speak to [Contact] on whatsapp saying [Message]"
  */
 export function parseWhatsAppVoiceNoteCommand(
   rawInput: string,
   honorific: UserHonorific = getStoredHonorific()
 ): ParsedWhatsAppVoiceNote | null {
-  const trimmed = rawInput.trim();
+  const trimmed = rawInput
+    .trim()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you)\s+/i, '')
+    .trim();
   if (!trimmed) return null;
 
-  // Pattern A: "send (a) voice (message|note) to [Contact] (saying|that|with|:)? [message]"
+  const hasVoiceCue = /\b(?:voice|audio)\s+(?:message|note|msg)\b/i.test(trimmed);
+  const hasSpeakWaCue = /\bspeak\s+to\b.+\bwhatsapp\b/i.test(trimmed);
+  const hasTellWaCue = /^(?:tell|inform|ask|say\s+to)\b.+\bwhatsapp\b/i.test(trimmed);
+  if (!hasVoiceCue && !hasSpeakWaCue && !hasTellWaCue) {
+    return null;
+  }
+
+  // Pattern 1: Chained "open whatsapp search [Contact] ... [send] (say|saying|tell|message) [Msg] (in voice message)"
+  const searchChainMatch = trimmed.match(
+    /^(?:(?:open|launch)\s+whatsapp(?:\s+app)?(?:\s*(?:,|then|and)\s*|\s+))?(?:search(?:\s+for)?|find)\s+(.+?)(?:\s*(?:,|then|and)\s*|\s+)(?:(?:open|click|tap|select)(?:\s+the)?\s+(?:chat|contact|conversation|first\s+(?:chat|result))(?:\s*(?:,|then|and)\s*|\s+)?)?(?:send\s+(?:(?:a\s+)?(?:voice|audio)\s+(?:message|note|msg)\s+)?)?(?:(say)\b|(saying|tell(?:\s+(?:him|her|them))?|inform(?:\s+(?:him|her|them))?|message|with|that)|(?:in|as|via)\s+(?:a\s+)?(?:voice|audio)\s+(?:message|note|msg)(?:\s*(?:saying|with|that|:))?)\s*(.+)$/i
+  );
+  if (searchChainMatch) {
+    const contactName = cleanParsedContact(searchChainMatch[1]);
+    let rawTail = searchChainMatch[4]?.trim() ?? '';
+    let directSay = Boolean(searchChainMatch[2]);
+    const explicitSayInTail = rawTail.match(/^say\s+(.+)$/i);
+    if (explicitSayInTail) {
+      directSay = true;
+      rawTail = explicitSayInTail[1];
+    }
+    const rawMessage = cleanParsedMessage(rawTail);
+    if (contactName && rawMessage) {
+      return {
+        contactName,
+        rawMessage,
+        spokenMessage: formatVoiceNoteSpeech(rawMessage, directSay, honorific),
+      };
+    }
+  }
+
+  // Pattern 2: "send (a) (voice|audio) (message|note) to [Contact] (saying|say|that|with|:)? [Msg]"
   const voiceSendMatch = trimmed.match(
-    /^(?:please\s+)?send\s+(?:a\s+)?voice\s+(?:message|note)\s+to\s+(.+)$/i
+    /^(?:(?:open|launch)\s+whatsapp(?:\s+app)?(?:\s*(?:,|then|and)\s*|\s+))?send\s+(?:a\s+)?(?:voice|audio)\s+(?:message|note|msg)\s+to\s+(.+)$/i
   );
   if (voiceSendMatch) {
     const rest = voiceSendMatch[1].trim();
-    const sepMatch = /\b(?:on\s+whatsapp\s+(?:saying|that|with)?|saying|that|with|tell|inform|say)\b|:/i.exec(rest);
+    const sepMatch =
+      /\b(?:on\s+whatsapp\s+(?:saying|say|that|with)?|saying|say|that|with|tell|inform)\b|:/i.exec(rest);
     if (sepMatch && sepMatch.index !== undefined) {
       const contactName = cleanParsedContact(rest.slice(0, sepMatch.index));
-      const rawMessage = cleanParsedMessage(rest.slice(sepMatch.index + sepMatch[0].length));
+      const matchedKeyword = sepMatch[0].toLowerCase().trim();
+      const rawTail = rest.slice(sepMatch.index + sepMatch[0].length);
+      const explicitSay = /\bsay$/.test(matchedKeyword);
+      const rawMessage = cleanParsedMessage(rawTail);
       if (contactName && rawMessage) {
         return {
           contactName,
           rawMessage,
-          spokenMessage: formatRelaySpokenMessage(rawMessage, honorific),
+          spokenMessage: formatVoiceNoteSpeech(rawMessage, explicitSay, honorific),
         };
       }
     } else {
-      // Fallback without explicit separator keyword: treat first token as contact name
       const spaceMatch = rest.match(/^(\S+)\s+(.+)$/);
       if (spaceMatch) {
         const contactName = cleanParsedContact(spaceMatch[1]);
@@ -221,21 +281,109 @@ export function parseWhatsAppVoiceNoteCommand(
         }
       }
     }
-    return null;
   }
 
-  // Pattern B: "(tell|inform|ask|say to) [Contact] on/via/in WhatsApp (that|saying|with|:)? [message]"
-  const tellWaMatch = trimmed.match(
-    /^(?:please\s+)?(?:tell|inform|ask|say\s+to)\s+(.+?)\s+(?:on|via|in)\s+whatsapp\b[\s,:;-]*(.*)$/i
+  // Pattern 3: "send [say]? [Msg] to [Contact] in/via/as (a) (voice|audio) (message|note)"
+  const sendMsgToInVoiceMatch = trimmed.match(
+    /^(?:(?:open|launch)\s+whatsapp(?:\s+app)?(?:\s*(?:,|then|and)\s*|\s+))?send\s+(.+?)\s+to\s+(.+?)\s+(?:in|via|as)\s+(?:a\s+)?(?:whatsapp\s+)?(?:voice|audio)\s+(?:message|note|msg)(?:\s+(?:on|via|in)\s+whatsapp)?[.!?]*$/i
   );
-  if (tellWaMatch) {
-    const contactName = cleanParsedContact(tellWaMatch[1]);
-    const rawMessage = cleanParsedMessage(tellWaMatch[2]);
+  if (sendMsgToInVoiceMatch) {
+    let rawMsgPart = sendMsgToInVoiceMatch[1].trim();
+    const sayMatch = rawMsgPart.match(/^say\s+(.+)$/i);
+    const directSay = Boolean(sayMatch);
+    if (sayMatch) rawMsgPart = sayMatch[1];
+    const rawMessage = cleanParsedMessage(rawMsgPart);
+    const contactName = cleanParsedContact(sendMsgToInVoiceMatch[2]);
     if (contactName && rawMessage) {
       return {
         contactName,
         rawMessage,
-        spokenMessage: formatRelaySpokenMessage(rawMessage, honorific),
+        spokenMessage: formatVoiceNoteSpeech(rawMessage, directSay, honorific),
+      };
+    }
+  }
+
+  // Pattern 4: "say [Msg] to [Contact] in/via (a) (voice|audio) (message|note) / on whatsapp"
+  const sayToVoiceMatch = trimmed.match(
+    /^say\s+(.+?)\s+to\s+(.+?)\s+(?:(?:in|via|as)\s+(?:a\s+)?(?:whatsapp\s+)?(?:voice|audio)\s+(?:message|note|msg)|(?:on|via|in)\s+whatsapp)[.!?]*$/i
+  );
+  if (sayToVoiceMatch) {
+    const rawMessage = cleanParsedMessage(sayToVoiceMatch[1]);
+    const contactName = cleanParsedContact(sayToVoiceMatch[2]);
+    if (contactName && rawMessage) {
+      return {
+        contactName,
+        rawMessage,
+        spokenMessage: formatVoiceNoteSpeech(rawMessage, true, honorific),
+      };
+    }
+  }
+
+  // Pattern 5: "speak to [Contact] on whatsapp / in voice message (saying|say|that|:)? [Msg]"
+  const speakToMatch = trimmed.match(
+    /^speak\s+to\s+(.+?)\s+(?:(?:on|via|in)\s+whatsapp(?:\s+(?:in|via|as)\s+(?:a\s+)?(?:voice|audio)\s+(?:message|note|msg))?|(?:in|via|as)\s+(?:a\s+)?(?:voice|audio)\s+(?:message|note|msg))[\s,:;-]*(.*)$/i
+  );
+  if (speakToMatch) {
+    const contactName = cleanParsedContact(speakToMatch[1]);
+    let rawTail = speakToMatch[2].trim();
+    let directSay = false;
+    const sayMatch = rawTail.match(/^(?:to\s+)?say\s+(.+)$/i);
+    if (sayMatch) {
+      directSay = true;
+      rawTail = sayMatch[1];
+    }
+    const rawMessage = cleanParsedMessage(rawTail);
+    if (contactName && rawMessage) {
+      return {
+        contactName,
+        rawMessage,
+        spokenMessage: formatVoiceNoteSpeech(rawMessage, directSay, honorific),
+      };
+    }
+  }
+
+  // Pattern 6: "(tell|inform|ask) [Contact] (in voice message | on whatsapp) (say|saying|that|:)? [Msg]"
+  const tellVoiceOrWaMatch = trimmed.match(
+    /^(?:tell|inform|ask|say\s+to)\s+(.+?)\s+(?:(?:in|via|as)\s+(?:a\s+)?(?:whatsapp\s+)?(?:voice|audio)\s+(?:message|note|msg)|(?:on|via|in)\s+whatsapp)\b[\s,:;-]*(.*)$/i
+  );
+  if (tellVoiceOrWaMatch) {
+    const contactName = cleanParsedContact(tellVoiceOrWaMatch[1]);
+    let rawTail = tellVoiceOrWaMatch[2].trim();
+    let directSay = false;
+    const sayMatch = rawTail.match(/^say\s+(.+)$/i);
+    if (sayMatch) {
+      directSay = true;
+      rawTail = sayMatch[1];
+    }
+    const rawMessage = cleanParsedMessage(rawTail);
+    if (contactName && rawMessage) {
+      return {
+        contactName,
+        rawMessage,
+        spokenMessage: formatVoiceNoteSpeech(rawMessage, directSay, honorific),
+      };
+    }
+  }
+
+  // Pattern 7: "(tell|inform|ask) [Contact] [Msg] in (a) (voice|audio) (message|note)"
+  const tellTrailingVoiceMatch = trimmed.match(
+    /^(?:tell|inform|ask)\s+(\S+(?:\s+\S+)?)\s+(?:that\s+|to\s+)?(.+?)\s+(?:in|via|as)\s+(?:a\s+)?(?:whatsapp\s+)?(?:voice|audio)\s+(?:message|note|msg)(?:\s+(?:on|via|in)\s+whatsapp)?[.!?]*$/i
+  );
+  if (tellTrailingVoiceMatch) {
+    const contactName = cleanParsedContact(tellTrailingVoiceMatch[1]);
+    let rawTail = tellTrailingVoiceMatch[2].trim();
+    let directSay = false;
+    const sayMatch = rawTail.match(/^say\s+(.+)$/i);
+    if (sayMatch) {
+      directSay = true;
+      rawTail = sayMatch[1];
+    }
+    const rawMessage = cleanParsedMessage(rawTail);
+    if (contactName && rawMessage) {
+      return {
+        contactName,
+        rawMessage,
+        spokenMessage: formatVoiceNoteSpeech(rawMessage, directSay, honorific),
       };
     }
   }

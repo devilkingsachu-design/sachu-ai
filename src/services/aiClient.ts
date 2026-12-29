@@ -29,6 +29,13 @@ export function isProxyGenerationDisabled(message: string): boolean {
   return message.toUpperCase().includes('PROXY_GENERATION_DISABLED');
 }
 
+export function formatCloudCongestedReply(
+  honorific: UserHonorific = getStoredHonorific()
+): string {
+  const label = formatHonorificLabel(honorific);
+  return `Cloud neural link is congested at the moment, ${label}, though all local device systems remain fully operational.`;
+}
+
 export function isGeminiOverloadError(status: number, message: string): boolean {
   if (status === 503 || status === 429) return true;
   return /\b(503|429|high demand|overloaded|resource_exhausted|rate limit|quota|temporarily unavailable|service unavailable|try again later|busy)\b/i.test(
@@ -54,7 +61,17 @@ export class AllGeminiModelsBusyError extends Error {
 export function isAllGeminiModelsBusyError(err: unknown): boolean {
   if (err instanceof AllGeminiModelsBusyError) return true;
   if (err instanceof Error) {
-    return isGeminiOverloadError(0, err.message);
+    return isGeminiOverloadError(0, err.message) || isGeminiModelUnavailableError(0, err.message);
+  }
+  return false;
+}
+
+export function isCloudBusyOrUnavailableError(err: unknown): boolean {
+  if (isAllGeminiModelsBusyError(err)) return true;
+  if (err instanceof Error) {
+    return /\b(high demand|overloaded|temporarily unavailable|service unavailable|network error|failed to fetch|timed out|timeout|aborted|offline)\b/i.test(
+      err.message
+    );
   }
   return false;
 }
@@ -379,12 +396,12 @@ async function postGeminiWithFallback(
     const overload = isGeminiOverloadError(res.status, msg);
     const unavailable = isGeminiModelUnavailableError(res.status, msg);
     if (overload || unavailable) {
-      if (overload) sawOnlyOverload = true;
+      sawOnlyOverload = true;
       // Immediately retry with the next fallback model in chain (`gemini-3.5-flash-lite`)
       if (i < models.length - 1) {
         continue;
       }
-      return { ...res, modelUsed: modelId, allBusy: overload };
+      return { ...res, modelUsed: modelId, allBusy: sawOnlyOverload };
     }
 
     // Non-recoverable error (e.g., invalid API key) stops chain immediately
@@ -581,15 +598,15 @@ export async function sendAssistantMessage({
           'AI Studio preview blocks direct Google API calls (PROXY_GENERATION_DISABLED). Switch to OpenRouter in preview, or install the Android APK to run Gemini natively.'
         );
       }
-      if (res.allBusy) {
-        throw new AllGeminiModelsBusyError(apiError);
+      if (res.allBusy || isGeminiOverloadError(res.status, apiError) || isGeminiModelUnavailableError(res.status, apiError)) {
+        throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
       }
       throw new Error(apiError);
     }
 
     const text = extractGeminiText(res.data);
     if (!text) {
-      throw new Error('Empty response received from Gemini.');
+      throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
     }
     return text;
   }
@@ -659,12 +676,16 @@ export async function sendAssistantMessage({
 
   const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
   if (!response.ok) {
-    throw new Error(data?.error?.message || `OpenRouter returned HTTP ${response.status}.`);
+    const errMsg = data?.error?.message || `OpenRouter returned HTTP ${response.status}.`;
+    if (isGeminiOverloadError(response.status, errMsg) || isGeminiModelUnavailableError(response.status, errMsg)) {
+      throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
+    }
+    throw new Error(errMsg);
   }
 
   const text = (data.choices?.[0]?.message?.content ?? '').trim();
   if (!text) {
-    throw new Error('Empty response received from OpenRouter.');
+    throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
   }
   return text;
 }

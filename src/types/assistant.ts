@@ -142,7 +142,8 @@ export type ActionStepType =
   | 'EXECUTE_ROUTINE'
   | 'DAILY_BRIEFING'
   | 'SET_SMART_REMINDER'
-  | 'BOOK_TRAVEL_OR_RIDE';
+  | 'BOOK_TRAVEL_OR_RIDE'
+  | 'SEND_WHATSAPP_DIRECT';
 
 export interface ActionStep {
   type: ActionStepType;
@@ -315,6 +316,7 @@ export interface AndroidBridgeAPI {
   sendSms?: (number: string, body: string) => string;
   getContactsJson?: () => string;
   callContact?: (numberOrName: string) => string;
+  sendWhatsAppDirect?: (contactName: string, messageText: string) => string;
   sendWhatsAppText?: (contactName: string, message: string) => string;
   sendWhatsAppVoiceNote?: (contactName: string, spokenMessage: string) => string;
   startAutonomousOrder?: (platform: string, query: string) => string;
@@ -341,6 +343,14 @@ export interface AndroidBridgeAPI {
   // System, hardware, clipboard, reminders & navigation
   setSystemSetting?: (type: string, value: string) => string;
   executeRoutine?: (mode: string) => string;
+  setAlarmOrTimer?: (
+    type: string,
+    secondsFromNow: number,
+    hour: number,
+    minute: number,
+    label: string
+  ) => boolean;
+  getLastAlarmError?: () => string;
   setMorningAlarm?: (hour: number, minute: number, label: string) => string;
   scheduleTimeReminder?: (id: string, task: string, triggerAtMs: number) => string;
   scheduleLocationReminder?: (id: string, task: string, placeQuery: string, mode: string) => string;

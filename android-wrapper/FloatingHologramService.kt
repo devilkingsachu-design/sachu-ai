@@ -648,7 +648,7 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             if (service?.isAwaitingTravelConfirmation() == true) {
                 service.confirmPendingTravelBooking(ordinalIndex)
             } else if (service?.isAwaitingOrderConfirmation() == true) {
-                service.confirmPendingOrder()
+                service.confirmPendingOrder(ordinalIndex)
             } else {
                 service?.clickNthOption(ordinalIndex)
             }

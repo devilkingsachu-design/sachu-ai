@@ -1,5 +1,11 @@
-import { callJsonPlanner } from './aiClient';
+import { callJsonPlanner, isAllGeminiModelsBusyError } from './aiClient';
 import { formatHonorificLabel, getStoredHonorific } from '../config/branding';
+import {
+  parseDirectWhatsAppChainCommand,
+  parseLocalAppSearchPlan,
+  parseLocalCameraCapturePlan,
+  parseLocalDownloadDeletePlan,
+} from './agentRouter';
 import {
   buildCallRelayActionPlan,
   buildWhatsAppVoiceNotePlan,
@@ -38,6 +44,7 @@ const ALLOWED_STEP_TYPES = new Set<ActionStepType>([
   'CAPTURE_GALLERY_PHOTO',
   'CALL_AND_SPEAK_RELAY',
   'SEND_WHATSAPP_VOICE_NOTE',
+  'SEND_WHATSAPP_DIRECT',
   'ORDER_FOOD_OR_PRODUCT',
   'UI_INTERACT',
   'READ_SCREEN_AND_DECIDE',
@@ -66,6 +73,7 @@ const ATOMIC_SEQUENCE_TYPES = new Set<ActionStepType>([
   'CAPTURE_GALLERY_PHOTO',
   'CALL_AND_SPEAK_RELAY',
   'SEND_WHATSAPP_VOICE_NOTE',
+  'SEND_WHATSAPP_DIRECT',
   'ORDER_FOOD_OR_PRODUCT',
   'UI_INTERACT',
   'READ_SCREEN_AND_DECIDE',
@@ -101,6 +109,7 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
               'CAPTURE_GALLERY_PHOTO',
               'CALL_AND_SPEAK_RELAY',
               'SEND_WHATSAPP_VOICE_NOTE',
+              'SEND_WHATSAPP_DIRECT',
               'ORDER_FOOD_OR_PRODUCT',
               'UI_INTERACT',
               'READ_SCREEN_AND_DECIDE',
@@ -296,7 +305,7 @@ Pick the single best next atomic action to move closer to the end goal:
 - CLICK: set targetText to the exact visible text or contentDescription of the button/row to tap.
 - TYPE: set inputText (and optional targetText of the input field label/hint).
 - SCROLL: set direction to "down" or "up".
-- BACK / HOME: navigate back or home if stuck.
+- BACK: navigate back only if stuck on a wrong dialog. NEVER issue HOME automatically after a messaging or WhatsApp task so the user stays on the completed chat.
 
 CRITICAL RULES:
 - Return { "done": true, "goalConfirmed": true, ... } ONLY when the target destination state is clearly visible in screenNodes (for example, the Google Maps place card showing the shop name, the Swiggy/Zomato cart, or the WhatsApp sent state).
@@ -365,6 +374,18 @@ function normalizeStep(raw: Record<string, unknown>): ActionStep | null {
       action: 'SEND_WHATSAPP_VOICE_NOTE',
       contactName,
       spokenMessage,
+    };
+  }
+
+  if (upper === 'SEND_WHATSAPP_DIRECT') {
+    const contactName = String(raw.contactName ?? raw.contact ?? raw.recipient ?? '').trim();
+    const messageText = String(raw.inputText ?? raw.spokenMessage ?? raw.message ?? raw.text ?? '').trim();
+    if (!contactName || !messageText) return null;
+    return {
+      type: 'SEND_WHATSAPP_DIRECT',
+      action: 'SEND_WHATSAPP_DIRECT',
+      contactName,
+      inputText: messageText,
     };
   }
 
@@ -536,10 +557,28 @@ export async function planCommandWithAI(
     return { isActionPlan: false, spokenSummary: '', steps: [] };
   }
 
-  // Deterministic WhatsApp voice note, food/product order & call+message splits before consulting Gemini
+  // Deterministic WhatsApp voice note, direct WhatsApp text chain, food/product order & call+message splits before consulting Gemini
   const parsedVoiceNote = parseWhatsAppVoiceNoteCommand(clean, settings.honorific);
   if (parsedVoiceNote) {
     return buildWhatsAppVoiceNotePlan(parsedVoiceNote, settings.honorific);
+  }
+
+  const parsedDirectWa = parseDirectWhatsAppChainCommand(clean);
+  if (parsedDirectWa) {
+    const label = formatHonorificLabel(settings.honorific);
+    saveSessionEntities({ lastContactName: parsedDirectWa.contactName });
+    return {
+      isActionPlan: true,
+      spokenSummary: `On it, ${label}. Opening WhatsApp to send "${parsedDirectWa.messageText}" to ${parsedDirectWa.contactName}.`,
+      steps: [
+        {
+          type: 'SEND_WHATSAPP_DIRECT',
+          action: 'SEND_WHATSAPP_DIRECT',
+          contactName: parsedDirectWa.contactName,
+          inputText: parsedDirectWa.messageText,
+        },
+      ],
+    };
   }
 
   const parsedOrder = parseOrderCommand(clean);
@@ -654,28 +693,32 @@ export function parseOfflineActionPlan(rawInput: string): ActionPlan | null {
   if (!input) return null;
 
   // 1. Offline recent downloaded movie/video/file deletion
-  if (
-    /\b(delete|remove)\b/.test(lower) &&
-    /\b(download|downloaded|recent|recently|latest|last)\b/.test(lower)
-  ) {
-    const isVideo = /\b(movie|video|mp4|mkv|film|clip)\b/.test(lower);
-    return {
-      isActionPlan: true,
-      spokenSummary: `Checking your Downloads folder for the most recent ${isVideo ? 'video' : 'file'}.`,
-      steps: [
-        {
-          type: 'prepare_delete_recent_file',
-          category: isVideo ? 'video' : 'any',
-          folder: 'Download',
-        },
-      ],
-    };
-  }
+  const deletePlan = parseLocalDownloadDeletePlan(input);
+  if (deletePlan) return deletePlan;
 
   // 1a. WhatsApp Voice Note ("send a voice message to Mom saying ...", "tell Ravi on WhatsApp ...")
   const parsedVoiceNote = parseWhatsAppVoiceNoteCommand(input, getStoredHonorific());
   if (parsedVoiceNote) {
     return buildWhatsAppVoiceNotePlan(parsedVoiceNote, getStoredHonorific());
+  }
+
+  // 1a0. Zero-Cloud Direct WhatsApp Chain ("open whatsapp search jasikh open the chat type hello and sent")
+  const parsedDirectWa = parseDirectWhatsAppChainCommand(input);
+  if (parsedDirectWa) {
+    const label = formatHonorificLabel(getStoredHonorific());
+    saveSessionEntities({ lastContactName: parsedDirectWa.contactName });
+    return {
+      isActionPlan: true,
+      spokenSummary: `On it, ${label}. Opening WhatsApp to send "${parsedDirectWa.messageText}" to ${parsedDirectWa.contactName}.`,
+      steps: [
+        {
+          type: 'SEND_WHATSAPP_DIRECT',
+          action: 'SEND_WHATSAPP_DIRECT',
+          contactName: parsedDirectWa.contactName,
+          inputText: parsedDirectWa.messageText,
+        },
+      ],
+    };
   }
 
   // 1a1. Autonomous Food & Shopping Order ("order biryani", "buy wireless earbuds on Amazon")
@@ -732,70 +775,12 @@ export function parseOfflineActionPlan(rawInput: string): ActionPlan | null {
   }
 
   // 1b. Offline camera -> direct gallery capture (+ optional WhatsApp share)
-  const mentionsCamera = /\b(camera|selfie|front camera|back camera|rear camera|photo|picture|pic|snap)\b/.test(lower);
-  const mentionsSelfie = /\b(selfie|front camera|flip(?:\s+camera)?|switch(?:\s+to)?\s+(?:front|selfie))\b/.test(lower);
-  const mentionsCapture = /\b(take|capture|snap|click|shoot)\s+(?:a\s+)?(?:selfie|photo|picture|pic|shot)\b/.test(lower);
-  const waSendMatch = input.match(
-    /(?:send|share)\s+(?:it|this|the\s+(?:photo|picture|pic|selfie|image))?\s*(?:to|with)\s+([a-zA-Z0-9\s.'_-]+?)\s+(?:on|via|in)\s+whatsapp\b/i
-  ) || input.match(
-    /(?:on|via)\s+whatsapp\s+(?:send|share)\s+(?:it|this|the\s+(?:photo|picture|pic|selfie|image))?\s*(?:to|with)\s+([a-zA-Z0-9\s.'_-]+?)$/i
-  );
-
-  if (mentionsCamera && (mentionsSelfie || mentionsCapture || waSendMatch || /\bopen\s+camera\b/.test(lower))) {
-    const lens: 'front' | 'back' = mentionsSelfie ? 'front' : 'back';
-    const contact = waSendMatch?.[1]?.replace(/[.,!?]+$/, '').trim();
-    const step: ActionStep = {
-      type: 'CAPTURE_GALLERY_PHOTO',
-      action: 'CAPTURE_GALLERY_PHOTO',
-      lens,
-      saveToGallery: true,
-      ...(contact ? { shareToWhatsAppContact: contact } : {}),
-    };
-    return {
-      isActionPlan: true,
-      spokenSummary: contact
-        ? `Understood. Capturing a ${lens} photo to your gallery and sending it to ${contact} on WhatsApp.`
-        : `Understood. Capturing a ${lens} photo directly to your gallery.`,
-      steps: [step],
-    };
-  }
+  const cameraPlan = parseLocalCameraCapturePlan(input, getStoredHonorific());
+  if (cameraPlan) return cameraPlan;
 
   // 2. Multi-step app open + search (+ optional N-th result + optional seek)
-  const openSearchMatch = input.match(
-    /(?:open|launch)\s+([a-zA-Z0-9\s]+?)\s*(?:,|and|then)\s*(?:search(?:\s+for)?|find)\s+(.+?)(?:\s*(?:,|and|then)\s*(?:play|open|click|skip|forward|rewind|seek).*|$)/i
-  );
-  if (openSearchMatch) {
-    const rawApp = openSearchMatch[1].trim();
-    const rawQuery = openSearchMatch[2].replace(/^(?:for|about)\s+/i, '').replace(/[,.\s]+$/, '').trim();
-    if (rawApp && rawQuery) {
-      const known = OFFLINE_APP_PACKAGES[rawApp.toLowerCase()];
-      const steps: ActionStep[] = [
-        {
-          type: 'open_app',
-          appName: known?.appName ?? rawApp,
-          ...(known?.packageName ? { packageName: known.packageName } : {}),
-        },
-        {
-          type: 'tap_search_and_type',
-          query: rawQuery,
-          submit: true,
-        },
-      ];
-      const nth = parseOrdinalIndex(input);
-      if (nth !== null) {
-        steps.push({ type: 'click_nth_result', index: nth });
-      }
-      const seekSec = parseSeekSeconds(input);
-      if (seekSec !== null) {
-        steps.push({ type: 'seek_video_seconds', seconds: seekSec });
-      }
-      return {
-        isActionPlan: true,
-        spokenSummary: `Opening ${known?.appName ?? rawApp} and searching for ${rawQuery}.`,
-        steps,
-      };
-    }
-  }
+  const appSearchPlan = parseLocalAppSearchPlan(input);
+  if (appSearchPlan) return appSearchPlan;
 
   // 3. Simple scroll
   if (lower === 'scroll down' || lower === 'scroll up') {
@@ -955,6 +940,11 @@ export async function runDynamicScreenLoop(
         responseSchema: DYNAMIC_DECIDE_SCHEMA,
       });
     } catch (err) {
+      if (isAllGeminiModelsBusyError(err)) {
+        return history.length > 0
+          ? `Executed ${history.length} screen step(s) cleanly, ${label}.`
+          : `Stopped screen inspection because cloud AI models are temporarily busy, ${label}.`;
+      }
       return err instanceof Error ? err.message : 'Screen co-pilot decision failed.';
     }
 
@@ -1076,6 +1066,31 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
         spokenReply:
           plan.spokenSummary ||
           `Synthesizing voice message for ${step.contactName}, ${formatHonorificLabel(getStoredHonorific())}.`,
+      };
+    }
+  }
+
+  // Handle single-step SEND_WHATSAPP_DIRECT directly via AndroidBridge.sendWhatsAppDirect()
+  if (plan.steps.length === 1 && plan.steps[0].type === 'SEND_WHATSAPP_DIRECT') {
+    const step = plan.steps[0];
+    const msgText = (step.inputText ?? step.spokenMessage ?? step.text ?? '').trim();
+    if (step.contactName && msgText) {
+      const rawDirect = bridge.sendWhatsAppDirect
+        ? bridge.sendWhatsAppDirect(step.contactName, msgText)
+        : bridge.sendWhatsAppText?.(step.contactName, msgText);
+      if (rawDirect && rawDirect.trim().startsWith('LOCKED:')) {
+        return { spokenReply: rawDirect.trim() };
+      }
+      const parsedDirect = safeParse<{ ok?: boolean; message?: string }>(rawDirect, { ok: true });
+      if (parsedDirect.ok === false) {
+        return {
+          spokenReply: parsedDirect.message || `Could not open WhatsApp for ${step.contactName}.`,
+        };
+      }
+      return {
+        spokenReply:
+          plan.spokenSummary ||
+          `On it, ${formatHonorificLabel(getStoredHonorific())}. Opening WhatsApp to send "${msgText}" to ${step.contactName}.`,
       };
     }
   }

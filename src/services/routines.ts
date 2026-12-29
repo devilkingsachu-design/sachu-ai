@@ -210,14 +210,46 @@ export function executeRoutineMacro(
   }
 
   if (options.alarmTime) {
-    if (bridge?.setMorningAlarm) {
-      bridge.setMorningAlarm(options.alarmTime.hour, options.alarmTime.minute, 'Sachu Morning Alarm');
-    } else if (bridge?.setSystemSetting) {
-      bridge.setSystemSetting('alarm', options.alarmTime.formatted);
+    let alarmOk = false;
+    let alarmErr = '';
+    if (bridge?.setAlarmOrTimer) {
+      alarmOk = bridge.setAlarmOrTimer(
+        'alarm',
+        0,
+        options.alarmTime.hour,
+        options.alarmTime.minute,
+        'Sachu Morning Alarm'
+      );
+      if (!alarmOk) {
+        alarmErr = bridge.getLastAlarmError?.()?.trim() || 'Unable to set morning alarm.';
+      }
+    } else if (bridge?.setMorningAlarm) {
+      try {
+        const res = JSON.parse(
+          bridge.setMorningAlarm(
+            options.alarmTime.hour,
+            options.alarmTime.minute,
+            'Sachu Morning Alarm'
+          ) || '{}'
+        ) as { ok?: boolean; message?: string };
+        alarmOk = res.ok === true;
+        if (!alarmOk) {
+          alarmErr = res.message || 'Unable to set morning alarm.';
+        }
+      } catch {
+        alarmErr = 'Unable to verify morning alarm status.';
+      }
+    } else {
+      alarmErr = 'Native Android APK bridge is required to set alarms.';
     }
+
+    const alarmSummary = alarmOk
+      ? `morning alarm set for ${options.alarmTime.formatted}`
+      : `could not set morning alarm (${alarmErr})`;
+
     return {
       mode: 'sleep',
-      reply: `Sleep mode engaged, ${label}. Screen dimmed, Do Not Disturb enabled, morning alarm queued for ${options.alarmTime.formatted}. Initiating wind-down.`,
+      reply: `Sleep mode engaged, ${label}. Screen dimmed, Do Not Disturb enabled, ${alarmSummary}. Initiating wind-down.`,
       triggerSleepWindDown: true,
       awaitingSleepAlarmConfirm: false,
     };

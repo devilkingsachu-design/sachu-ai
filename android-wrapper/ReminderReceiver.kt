@@ -10,10 +10,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -38,8 +45,21 @@ class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val reminderId = intent?.getStringExtra(EXTRA_REMINDER_ID).orEmpty()
         val task = intent?.getStringExtra(EXTRA_TASK).orEmpty().trim()
-        if (task.isEmpty()) return
+        val kind = intent?.getStringExtra(EXTRA_KIND) ?: KIND_REMINDER
+        val durationSec = intent?.getIntExtra(EXTRA_DURATION_SEC, 0) ?: 0
 
+        if (kind == KIND_COUNTDOWN_ALARM || kind == KIND_CLOCK_ALARM) {
+            fireExactAlarmAlert(
+                context = context,
+                alarmId = reminderId.ifEmpty { "alarm_${System.currentTimeMillis()}" },
+                label = task.ifEmpty { "Alarm" },
+                isCountdown = kind == KIND_COUNTDOWN_ALARM,
+                durationSec = durationSec
+            )
+            return
+        }
+
+        if (task.isEmpty()) return
         removeTimeReminderFromPrefs(context, reminderId)
         fireReminderAlert(context, reminderId.ifEmpty { "rem_${System.currentTimeMillis()}" }, task)
     }
@@ -49,9 +69,18 @@ class ReminderReceiver : BroadcastReceiver() {
         const val KEY_TIME_REMINDERS = "time_reminders_json"
         const val EXTRA_REMINDER_ID = "extra_reminder_id"
         const val EXTRA_TASK = "extra_reminder_task"
+        const val EXTRA_KIND = "extra_alarm_kind"
+        const val EXTRA_DURATION_SEC = "extra_duration_sec"
+        const val KIND_REMINDER = "reminder"
+        const val KIND_COUNTDOWN_ALARM = "countdown_alarm"
+        const val KIND_CLOCK_ALARM = "clock_alarm"
         private const val CHANNEL_ID = "sachu_reminders"
         private const val CHANNEL_NAME = "Sachu Smart Reminders"
+        private const val ALARM_CHIME_DURATION_MS = 4000L
         private const val OVERLAY_AUTO_HIDE_MS = 8000L
+
+        @Volatile
+        private var activeAlarmRingtone: Ringtone? = null
 
         private val MALE_VOICE_HINTS = listOf(
             "en-in-x-end", "en-in-x-ene", "en-gb-x-gbb", "en-gb-x-gbd",
@@ -131,6 +160,111 @@ class ReminderReceiver : BroadcastReceiver() {
             }
         }
 
+        fun scheduleCountdownAlarm(
+            context: Context,
+            id: String,
+            secondsFromNow: Int,
+            label: String
+        ): Pair<Boolean, String> {
+            if (secondsFromNow <= 0) {
+                return false to "Countdown duration must be greater than zero seconds."
+            }
+            val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                ?: return false to "AlarmManager service unavailable."
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
+                return false to "Grant Exact Alarm (Alarms & Reminders) permission so Sachu AI can ring at the exact second."
+            }
+
+            val cleanId = id.ifBlank { "cnt_${System.currentTimeMillis()}" }
+            val cleanLabel = label.trim().ifBlank { "Countdown Alarm" }
+            val intent = Intent(context, ReminderReceiver::class.java).apply {
+                action = "com.sachu.assistant.action.EXACT_ALARM.$cleanId"
+                putExtra(EXTRA_REMINDER_ID, cleanId)
+                putExtra(EXTRA_TASK, cleanLabel)
+                putExtra(EXTRA_KIND, KIND_COUNTDOWN_ALARM)
+                putExtra(EXTRA_DURATION_SEC, secondsFromNow)
+            }
+            val pendingIntent = PendingIntent.getBroadcast(
+                context,
+                cleanId.hashCode(),
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val triggerElapsed = SystemClock.elapsedRealtime() + secondsFromNow * 1000L
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        triggerElapsed,
+                        pendingIntent
+                    )
+                } else {
+                    alarmManager.setExact(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        triggerElapsed,
+                        pendingIntent
+                    )
+                }
+                true to "Exact countdown alarm armed for $secondsFromNow seconds."
+            } catch (_: SecurityException) {
+                false to "Exact Alarm permission (SCHEDULE_EXACT_ALARM) denied. Grant Alarms & Reminders access in Settings."
+            } catch (e: Exception) {
+                false to (e.message ?: "Unable to schedule countdown alarm.")
+            }
+        }
+
+        fun scheduleClockBackupAlarm(
+            context: Context,
+            id: String,
+            triggerAtMs: Long,
+            label: String
+        ): Pair<Boolean, String> {
+            val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                ?: return false to "AlarmManager service unavailable."
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
+                return false to "Grant Exact Alarm (Alarms & Reminders) permission in Settings."
+            }
+
+            val cleanId = id.ifBlank { "clk_${System.currentTimeMillis()}" }
+            val cleanLabel = label.trim().ifBlank { "Alarm" }
+            val intent = Intent(context, ReminderReceiver::class.java).apply {
+                action = "com.sachu.assistant.action.CLOCK_ALARM.$cleanId"
+                putExtra(EXTRA_REMINDER_ID, cleanId)
+                putExtra(EXTRA_TASK, cleanLabel)
+                putExtra(EXTRA_KIND, KIND_CLOCK_ALARM)
+            }
+            val pendingIntent = PendingIntent.getBroadcast(
+                context,
+                cleanId.hashCode(),
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerAtMs,
+                        pendingIntent
+                    )
+                } else {
+                    alarmManager.setExact(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerAtMs,
+                        pendingIntent
+                    )
+                }
+                true to "Backup exact alarm armed."
+            } catch (_: SecurityException) {
+                false to "Exact Alarm permission (SCHEDULE_EXACT_ALARM) denied."
+            } catch (e: Exception) {
+                false to (e.message ?: "Unable to schedule backup exact alarm.")
+            }
+        }
+
         fun cancelTimeReminder(context: Context, id: String): Boolean {
             val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
             val pendingIntent = buildPendingIntent(context, id, "")
@@ -201,6 +335,127 @@ class ReminderReceiver : BroadcastReceiver() {
             }
         }
 
+        fun fireExactAlarmAlert(
+            context: Context,
+            alarmId: String,
+            label: String,
+            isCountdown: Boolean,
+            durationSec: Int
+        ) {
+            val appCtx = context.applicationContext
+            val honorific = getHonorificLabel(appCtx)
+            val cleanLabel = label.trim().ifBlank { "Alarm" }
+            val spoken = if (isCountdown && durationSec > 0) {
+                "$honorific, your $durationSec-second alarm is up: $cleanLabel."
+            } else {
+                "$honorific, your alarm is up: $cleanLabel."
+            }
+
+            // Hold brief wake lock while waking screen, ringing for 4s, and speaking alert
+            try {
+                val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                @Suppress("DEPRECATION")
+                val wakeLock = pm?.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "SachuAI:ExactAlarmWake"
+                )
+                wakeLock?.acquire(10_000L)
+            } catch (_: Exception) {
+                try {
+                    val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    val partial = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SachuAI:ExactAlarmPartial")
+                    partial?.acquire(10_000L)
+                } catch (_: Exception) {
+                }
+            }
+
+            // 1. High-priority alarm notification
+            postHighPriorityNotification(
+                context = appCtx,
+                reminderId = alarmId,
+                honorific = honorific,
+                task = cleanLabel,
+                title = if (isCountdown && durationSec > 0) "$durationSec-Second Alarm, $honorific" else "Alarm Alert, $honorific"
+            )
+
+            // 2. Wake subtle hologram overlay briefly
+            val wasShowing = FloatingHologramService.isShowing
+            if (FloatingHologramService.canDrawOverlays(appCtx)) {
+                FloatingHologramService.show(appCtx, "ALARM ALERT")
+                if (!wasShowing) {
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        if (FloatingHologramService.isShowing) {
+                            FloatingHologramService.hide(appCtx)
+                        }
+                    }, OVERLAY_AUTO_HIDE_MS)
+                }
+            }
+
+            // 3. Vibrate device cleanly
+            vibrateAlarmPattern(appCtx)
+
+            // 4. Play RingtoneManager.TYPE_ALARM chime for 4 seconds, then speak active Sir/Ma'am voice
+            val mainHandler = Handler(Looper.getMainLooper())
+            mainHandler.post {
+                try {
+                    activeAlarmRingtone?.stop()
+                } catch (_: Exception) {
+                }
+                val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                val ringtone = try {
+                    alarmUri?.let { RingtoneManager.getRingtone(appCtx, it) }?.apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            isLooping = false
+                        }
+                        audioAttributes = AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                        play()
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                activeAlarmRingtone = ringtone
+
+                mainHandler.postDelayed({
+                    try {
+                        ringtone?.stop()
+                        if (activeAlarmRingtone === ringtone) {
+                            activeAlarmRingtone = null
+                        }
+                    } catch (_: Exception) {
+                    }
+                    val spokeViaBridge = AndroidBridge.trySpeakFromService(appCtx, spoken)
+                    if (!spokeViaBridge) {
+                        speakWithFallbackTts(appCtx, spoken, isFemale = honorific == "Ma'am")
+                    }
+                }, ALARM_CHIME_DURATION_MS)
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        private fun vibrateAlarmPattern(context: Context) {
+            try {
+                val pattern = longArrayOf(0L, 450L, 200L, 450L, 200L, 650L)
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                    vm?.defaultVibrator
+                } else {
+                    context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+                if (vibrator?.hasVibrator() != true) return
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(VibrationEffect.createWaveform(pattern, -1))
+                } else {
+                    vibrator.vibrate(pattern, -1)
+                }
+            } catch (_: Exception) {
+                // ignore devices without vibration
+            }
+        }
+
         private fun getHonorificLabel(context: Context): String {
             val raw = context.getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
                 .getString(AndroidBridge.KEY_USER_HONORIFIC, "sir")
@@ -218,7 +473,8 @@ class ReminderReceiver : BroadcastReceiver() {
             context: Context,
             reminderId: String,
             honorific: String,
-            task: String
+            task: String,
+            title: String = "Reminder Alert, $honorific"
         ) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(
@@ -237,7 +493,7 @@ class ReminderReceiver : BroadcastReceiver() {
                     CHANNEL_NAME,
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
-                    description = "High-priority time and location reminders from Sachu AI."
+                    description = "High-priority time, countdown alarm, and location alerts from Sachu AI."
                     enableVibration(true)
                 }
                 manager.createNotificationChannel(channel)
@@ -255,11 +511,11 @@ class ReminderReceiver : BroadcastReceiver() {
 
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                .setContentTitle("Reminder Alert, $honorific")
+                .setContentTitle(title)
                 .setContentText(task)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(task))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setAutoCancel(true)
                 .setContentIntent(openPending)
                 .build()

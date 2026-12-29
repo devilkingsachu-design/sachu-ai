@@ -142,6 +142,19 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             "", "him", "her", "them", "last", "latest", "recent", "reply", "it", "this", "message", "sender"
         )
 
+        private val TRAILING_COUNT_REGEX = Regex(
+            "\\s*\\(\\d+\\s+(?:new\\s+)?messages?\\)$",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun cleanSenderTitle(raw: String): String {
+            var cleaned = raw.trim()
+            cleaned = cleaned.replace(Regex("\\s*:\\s*$"), "").trim()
+            cleaned = cleaned.replace(TRAILING_COUNT_REGEX, "").trim()
+            cleaned = cleaned.replace(Regex("\\s*:\\s*$"), "").trim()
+            return cleaned
+        }
+
         fun getUnreadPriorityCount(): Int {
             return recentItems.count { item ->
                 item.hasRemoteInput ||
@@ -365,6 +378,8 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (!isMasterPowerOn()) return
         sbn ?: return
+        val notif = sbn.notification ?: return
+        if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         val entry = captureNotification(sbn, seedOnly = false)
         if (entry != null) {
             maybeWhisperNotification(entry)
@@ -410,7 +425,8 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
         val notification = sbn.notification ?: return null
 
-        // Skip ongoing, foreground service, and progress notifications ("Sending file...", media players)
+        // Skip group summary/container, ongoing, foreground service, and progress notifications
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return null
         if (sbn.isOngoing) return null
         if ((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0) return null
         if ((notification.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) return null
@@ -423,7 +439,8 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
         val rawConvTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
         val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val senderName = rawTitle.ifBlank { rawConvTitle }
+        val senderName = cleanSenderTitle(rawTitle.ifBlank { rawConvTitle })
+            .ifBlank { cleanSenderTitle(rawConvTitle) }
         val messageText = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
             ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
 
@@ -552,10 +569,11 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         val entry = resolveTargetEntry(targetSenderOrApp)
             ?: return ReplyDispatchResult(false, "", "", "", "none", "No incoming notification cached to reply to.")
 
-        // Primary path: direct background RemoteInput reply without opening the app
+        // Step A (Inline RemoteInput): ONLY succeed if replyAction != null, remoteInput != null, and send() does not throw
         val action = entry.replyAction
         val input = entry.remoteInput
-        if (action?.actionIntent != null && input != null) {
+        var remoteFailureReason = "RemoteInput reply action is unavailable."
+        if (action != null && action.actionIntent != null && input != null) {
             val remoteResult = try {
                 val fillInIntent = Intent()
                 val bundle = Bundle()
@@ -570,7 +588,11 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                     mode = "remote_input",
                     detail = "Sent direct reply to ${entry.senderName} on ${entry.appLabel}."
                 )
-            } catch (_: Exception) {
+            } catch (e: PendingIntent.CanceledException) {
+                remoteFailureReason = "RemoteInput PendingIntent was cancelled: ${e.message ?: "expired"}"
+                null
+            } catch (e: Exception) {
+                remoteFailureReason = "RemoteInput dispatch failed: ${e.message ?: "unknown error"}"
                 null
             }
             if (remoteResult != null) {
@@ -578,14 +600,26 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             }
         }
 
-        // Fallback path: open the exact thread via contentIntent and paste+send via SachuAccessibilityService
+        // For WhatsApp / WhatsApp Business, hand off cleanly to AndroidBridge Step B (ContactsContract + wa.me / Search+Send)
+        val isWhatsApp = entry.packageName == "com.whatsapp" ||
+            entry.packageName == "com.whatsapp.w4b" ||
+            entry.appLabel.contains("whatsapp", ignoreCase = true)
+        if (isWhatsApp) {
+            return ReplyDispatchResult(
+                ok = false,
+                senderName = entry.senderName,
+                appLabel = entry.appLabel,
+                messageText = entry.messageText,
+                mode = "remote_input_unavailable",
+                detail = remoteFailureReason
+            )
+        }
+
+        // Non-WhatsApp fallback: open the exact thread via contentIntent and paste+send via SachuAccessibilityService
         val contentIntent = entry.contentIntent
         val accessibility = SachuAccessibilityService.instance
         if (contentIntent != null && accessibility != null) {
             return try {
-                if (entry.packageName == "com.whatsapp" || entry.packageName == "com.whatsapp.w4b") {
-                    SachuAccessibilityService.armWhatsAppAutoSend(15_000L, cleanReply)
-                }
                 contentIntent.send()
                 accessibility.pasteAndSendReplyInCurrentThreadAsync(cleanReply, entry.appLabel)
                 ReplyDispatchResult(
@@ -614,7 +648,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             appLabel = entry.appLabel,
             messageText = entry.messageText,
             mode = "none",
-            detail = "No reply action available for ${entry.senderName} on ${entry.appLabel}. Enable Accessibility Service for fallback replies."
+            detail = "No reply action available for ${entry.senderName} on ${entry.appLabel}. $remoteFailureReason"
         )
     }
 

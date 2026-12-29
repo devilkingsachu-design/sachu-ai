@@ -6,6 +6,7 @@ import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.WallpaperManager
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
@@ -67,6 +68,7 @@ import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -209,6 +211,7 @@ class AndroidBridge(
             try {
                 val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
+                am.isMicrophoneMute = false
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val speaker = am.availableCommunicationDevices
                         .firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
@@ -218,7 +221,11 @@ class AndroidBridge(
                 }
                 @Suppress("DEPRECATION")
                 am.isSpeakerphoneOn = true
+                val maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                val maxAlarm = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
                 val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxVoice, 0)
+                am.setStreamVolume(AudioManager.STREAM_ALARM, maxAlarm, 0)
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
             } catch (e: Exception) {
                 Log.w("SachuTTS", "enableSpeakerphoneOnAudioManager failed: ${e.message}")
@@ -276,7 +283,9 @@ class AndroidBridge(
         fun speakRelayAtMaxVolume(context: Context, text: String) {
             if (!isMasterPowerOn(context)) return
             val bridge = activeInstance?.get() ?: return
-            bridge.speakAtMaxVolumeInternal(text)
+            val cleaned = text.replace(Regex("[*_`#>\\[\\]]"), "").trim()
+            if (cleaned.isEmpty()) return
+            bridge.fallbackRelayToNativeTts(cleaned)
         }
 
         fun sendWhatsAppVoiceNoteFromService(
@@ -589,7 +598,13 @@ class AndroidBridge(
     @Volatile
     private var pendingWaVoiceJid: String? = null
     @Volatile
+    private var pendingWaVoiceContact: String = ""
+    @Volatile
     private var pendingWaVoiceQueuedText: String? = null
+    @Volatile
+    private var waVoiceSynthesisToken: Long = 0L
+    @Volatile
+    private var waVoiceFallbackRunnable: Runnable? = null
     private val pendingSpeechQueue = ArrayDeque<Pair<String, Boolean>>()
 
     @Volatile
@@ -669,11 +684,12 @@ class AndroidBridge(
             }
             val waText = pendingWaVoiceQueuedText
             val waFile = pendingWaVoiceFile
-            val waJid = pendingWaVoiceJid
-            if (!waText.isNullOrBlank() && waFile != null && !waJid.isNullOrBlank()) {
+            val waJid = pendingWaVoiceJid.orEmpty()
+            val waContact = pendingWaVoiceContact
+            if (!waText.isNullOrBlank() && waFile != null) {
                 val engine = tts
                 if (engine != null) {
-                    startVoiceNoteSynthesis(engine, waText, waFile, waJid)
+                    startVoiceNoteSynthesis(engine, waText, waFile, waJid, waContact)
                     return
                 }
             }
@@ -877,7 +893,8 @@ class AndroidBridge(
         engine: TextToSpeech,
         spokenMessage: String,
         outputFile: File,
-        jid: String
+        jid: String,
+        contactName: String
     ) {
         try {
             if (cachedMaleVoice == null && cachedFemaleVoice == null) {
@@ -894,15 +911,44 @@ class AndroidBridge(
             // Always assign voice FIRST, then pitch & speechRate (setting voice resets pitch on Android)
             applyHonorificVoiceSettings(engine)
 
+            waVoiceFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+            val token = ++waVoiceSynthesisToken
+
             pendingWaVoiceFile = outputFile
             pendingWaVoiceJid = jid
+            pendingWaVoiceContact = contactName
             pendingWaVoiceQueuedText = null
             waVoiceSynthesizing = true
 
-            val result = engine.synthesizeToFile(spokenMessage, Bundle(), outputFile, UTTERANCE_WA_VOICE_NOTE)
+            val params = Bundle().apply {
+                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, UTTERANCE_WA_VOICE_NOTE)
+            }
+            val result = engine.synthesizeToFile(spokenMessage, params, outputFile, UTTERANCE_WA_VOICE_NOTE)
             if (result == TextToSpeech.ERROR) {
                 handleWhatsAppVoiceNoteError("TextToSpeech.synthesizeToFile returned ERROR.")
+                return
             }
+
+            // 3-second fallback check in case UtteranceProgressListener doesn't fire on custom OEM TTS engines
+            val fallbackRunnable = Runnable {
+                if (!waVoiceSynthesizing || waVoiceSynthesisToken != token) return@Runnable
+                if (outputFile.exists() && outputFile.length() > 100L) {
+                    Log.w("SachuTTS", "TTS onDone did not fire within 3s; dispatching WAV via fallback (${outputFile.length()} bytes).")
+                    dispatchPendingWhatsAppVoiceNote()
+                } else {
+                    mainHandler.postDelayed({
+                        if (!waVoiceSynthesizing || waVoiceSynthesisToken != token) return@postDelayed
+                        if (outputFile.exists() && outputFile.length() > 100L) {
+                            Log.w("SachuTTS", "TTS WAV ready after extended 5s fallback (${outputFile.length()} bytes).")
+                            dispatchPendingWhatsAppVoiceNote()
+                        } else {
+                            handleWhatsAppVoiceNoteError("TTS voice synthesis timed out without generating audio data.")
+                        }
+                    }, 2000L)
+                }
+            }
+            waVoiceFallbackRunnable = fallbackRunnable
+            mainHandler.postDelayed(fallbackRunnable, 3000L)
         } catch (e: Exception) {
             handleWhatsAppVoiceNoteError("Voice note synthesis exception: ${e.message}")
         }
@@ -910,10 +956,14 @@ class AndroidBridge(
 
     private fun handleWhatsAppVoiceNoteError(reason: String) {
         Log.e("SachuTTS", reason)
+        waVoiceFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        waVoiceFallbackRunnable = null
         waVoiceSynthesizing = false
         pendingWaVoiceFile = null
         pendingWaVoiceJid = null
+        pendingWaVoiceContact = ""
         pendingWaVoiceQueuedText = null
+        SachuAccessibilityService.clearVoiceNoteAutoSend()
         mainHandler.post {
             drainPendingSpeechQueue()
         }
@@ -921,41 +971,56 @@ class AndroidBridge(
 
     private fun dispatchPendingWhatsAppVoiceNote() {
         mainHandler.post {
+            if (!waVoiceSynthesizing && pendingWaVoiceFile == null) {
+                return@post
+            }
+            waVoiceFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+            waVoiceFallbackRunnable = null
+
             val file = pendingWaVoiceFile
-            val jid = pendingWaVoiceJid
+            val jid = pendingWaVoiceJid.orEmpty()
+            val contact = pendingWaVoiceContact
             waVoiceSynthesizing = false
             pendingWaVoiceFile = null
             pendingWaVoiceJid = null
+            pendingWaVoiceContact = ""
             pendingWaVoiceQueuedText = null
 
-            if (file == null || !file.exists() || file.length() <= 0L || jid.isNullOrBlank()) {
+            if (file == null || !file.exists() || file.length() <= 100L) {
                 Log.e("SachuTTS", "Synthesized voice note file missing or empty.")
+                SachuAccessibilityService.clearVoiceNoteAutoSend()
                 drainPendingSpeechQueue()
                 return@post
             }
 
             try {
-                val targetPkg = when {
-                    context.packageManager.getLaunchIntentForPackage("com.whatsapp") != null -> "com.whatsapp"
-                    context.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b") != null -> "com.whatsapp.w4b"
-                    else -> "com.whatsapp"
-                }
+                val targetPkg = resolveWhatsAppTargetPackage()
                 val audioUri = FileProvider.getUriForFile(
                     context,
                     "${context.packageName}.fileprovider",
                     file
                 )
-                SachuAccessibilityService.armWhatsAppAutoSend()
+                try {
+                    context.grantUriPermission(targetPkg, audioUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: Exception) {
+                    // FLAG_GRANT_READ_URI_PERMISSION on shareIntent still covers FileProvider
+                }
+
+                SachuAccessibilityService.armVoiceNoteAutoSend(contact, 30_000L)
+
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "audio/wav"
                     setPackage(targetPkg)
                     putExtra(Intent.EXTRA_STREAM, audioUri)
-                    putExtra("jid", jid)
+                    if (jid.isNotBlank()) {
+                        putExtra("jid", jid)
+                    }
+                    clipData = ClipData.newRawUri("voice_note", audioUri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(shareIntent)
             } catch (e: Exception) {
-                SachuAccessibilityService.pendingWhatsAppAutoSend = false
+                SachuAccessibilityService.clearVoiceNoteAutoSend()
                 Log.e("SachuTTS", "Failed to dispatch WhatsApp voice note: ${e.message}")
             } finally {
                 drainPendingSpeechQueue()
@@ -972,35 +1037,22 @@ class AndroidBridge(
             emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
             return statusJson(false, LOCKED_ERROR_MESSAGE)
         }
-        val cleanName = contactName.trim()
+        val cleanName = SachuNotificationListenerService.cleanSenderTitle(contactName)
         val cleanMsg = spokenMessage.replace(Regex("[*_`#>\\[\\]]"), "").trim()
         if (cleanName.isEmpty() || cleanMsg.isEmpty()) {
             return statusJson(false, "Contact name and message are required for a WhatsApp voice note.")
         }
 
-        val isNumericInput = cleanName.any { it.isDigit() } && !cleanName.any { it.isLetter() }
-        val resolvedNumber = if (isNumericInput) {
-            normalizeSinglePhoneNumber(cleanName)
-        } else {
-            if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
-                return statusJson(false, "READ_CONTACTS permission is required to find $cleanName.")
-            }
-            resolveContactNumber(cleanName)
-        } ?: return statusJson(false, "Could not find a valid phone number for $cleanName.")
-
-        val rawDigits = resolvedNumber.replace(Regex("[^0-9]"), "")
-        val cleanDigits = when {
-            rawDigits.length == 10 -> "91$rawDigits"
-            rawDigits.length == 11 && rawDigits.startsWith("0") -> "91${rawDigits.drop(1)}"
-            else -> rawDigits
-        }
-        if (cleanDigits.length !in 10..15) {
-            return statusJson(false, "Invalid phone number digits for WhatsApp recipient $cleanName.")
-        }
-        val jid = "$cleanDigits@s.whatsapp.net"
+        val cleanDigits = resolveCleanWhatsAppDigits(cleanName)
+        val jid = if (cleanDigits != null) "$cleanDigits@s.whatsapp.net" else ""
 
         val audioDir = File(context.cacheDir, "sachu_audio").apply { mkdirs() }
-        val outputFile = File(audioDir, "sachu_voice_message.wav")
+        val outputFile = File(audioDir, "sachu_voice_${System.currentTimeMillis()}.wav").apply {
+            if (!exists()) createNewFile()
+        }
+
+        SachuAccessibilityService.pendingVoiceNoteContact = cleanName
+        SachuAccessibilityService.pendingVoiceNoteAutoSend = true
 
         mainHandler.post {
             val engine = tts
@@ -1008,13 +1060,112 @@ class AndroidBridge(
                 pendingWaVoiceQueuedText = cleanMsg
                 pendingWaVoiceFile = outputFile
                 pendingWaVoiceJid = jid
+                pendingWaVoiceContact = cleanName
                 initTtsOnce()
             } else {
-                startVoiceNoteSynthesis(engine, cleanMsg, outputFile, jid)
+                startVoiceNoteSynthesis(engine, cleanMsg, outputFile, jid, cleanName)
             }
         }
 
         return statusJson(true, "Synthesizing voice message for $cleanName.")
+    }
+
+    @JavascriptInterface
+    fun sendWhatsAppDirect(contactName: String, messageText: String): String {
+        if (!isMasterPowerOn(context)) {
+            return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        }
+        if (isDeviceLocked(context)) {
+            emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
+            return statusJson(false, LOCKED_ERROR_MESSAGE)
+        }
+        val (ok, detail) = sendWhatsAppDirectInternal(contactName, messageText)
+        return statusJson(ok, detail)
+    }
+
+    private fun resolveWhatsAppTargetPackage(): String {
+        return when {
+            context.packageManager.getLaunchIntentForPackage("com.whatsapp") != null -> "com.whatsapp"
+            context.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b") != null -> "com.whatsapp.w4b"
+            else -> "com.whatsapp"
+        }
+    }
+
+    private fun resolveCleanWhatsAppDigits(contactName: String): String? {
+        val cleanName = contactName.trim()
+        if (cleanName.isEmpty()) return null
+        val isNumericInput = cleanName.any { it.isDigit() } && !cleanName.any { it.isLetter() }
+        val resolvedNumber = if (isNumericInput) {
+            normalizeSinglePhoneNumber(cleanName)
+        } else if (hasPermission(Manifest.permission.READ_CONTACTS)) {
+            resolveContactNumber(cleanName)
+        } else {
+            null
+        } ?: return null
+
+        val rawDigits = resolvedNumber.replace(Regex("[^0-9]"), "")
+        val cleanDigits = when {
+            rawDigits.length == 10 -> "91$rawDigits"
+            rawDigits.length == 11 && rawDigits.startsWith("0") -> "91${rawDigits.drop(1)}"
+            else -> rawDigits
+        }
+        return if (cleanDigits.length in 10..15) cleanDigits else null
+    }
+
+    private fun sendWhatsAppDirectInternal(contactName: String, messageText: String): Pair<Boolean, String> {
+        val cleanName = contactName.trim()
+        val cleanMsg = messageText.trim()
+        if (cleanName.isEmpty() || cleanMsg.isEmpty()) {
+            return false to "Contact name and message text are required for WhatsApp."
+        }
+
+        // Tier 1 (Fast Direct Path): Resolve phone number in ContactsContract and open pre-filled WhatsApp chat
+        val cleanDigits = resolveCleanWhatsAppDigits(cleanName)
+        val targetPkg = resolveWhatsAppTargetPackage()
+        if (cleanDigits != null) {
+            SachuAccessibilityService.armWhatsAppAutoSend(15_000L, cleanMsg, cleanName, targetPkg)
+            try {
+                val waUri = Uri.parse(
+                    "https://wa.me/$cleanDigits?text=${Uri.encode(cleanMsg)}"
+                )
+                val waIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
+                    setPackage(targetPkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(waIntent)
+                return true to "Opening WhatsApp chat for $cleanName and sending your message."
+            } catch (e: Exception) {
+                SachuAccessibilityService.clearWhatsAppAutoSend()
+                Log.w("SachuWA", "Tier-1 WhatsApp deep link failed for $cleanName: ${e.message}")
+            }
+        }
+
+        // Tier 2 (Accessibility UI Fallback Path): Launch WhatsApp -> Search -> open top chat -> type -> click Send
+        SachuAccessibilityService.pendingAutoSendText = cleanMsg
+        SachuAccessibilityService.pendingAutoSendPackage = targetPkg
+        val a11y = SachuAccessibilityService.instance
+        if (a11y != null) {
+            return a11y.executeWhatsAppUiChainAsync(cleanName, cleanMsg)
+        }
+
+        // Secondary backup if Accessibility is disabled: try cached notification RemoteInput
+        val listener = SachuNotificationListenerService.instance
+        if (listener != null) {
+            val res = listener.replyToUniversalNotification(cleanName, cleanMsg)
+            if (res.ok) {
+                SachuAccessibilityService.clearWhatsAppAutoSend()
+                return true to res.detail
+            }
+        }
+
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(targetPkg)
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(launchIntent)
+            return false to "Opened WhatsApp for $cleanName, but Enable Accessibility Service to tap Search and Send automatically."
+        }
+
+        return false to "Could not find a saved WhatsApp number for $cleanName, and Accessibility Service is not active to search inside WhatsApp."
     }
 
     @JavascriptInterface
@@ -1030,70 +1181,68 @@ class AndroidBridge(
         return statusJson(ok, detail)
     }
 
-    private fun sendWhatsAppTextInternal(contactName: String, message: String): Pair<Boolean, String> {
-        val cleanName = contactName.trim()
+    private fun sendWhatsAppTextInternal(
+        contactName: String,
+        message: String,
+        skipRemoteInputFallback: Boolean = false
+    ): Pair<Boolean, String> {
+        val cleanName = SachuNotificationListenerService.cleanSenderTitle(contactName)
         val cleanMsg = message.trim()
         if (cleanMsg.isEmpty()) {
             return false to "Reply message cannot be empty."
         }
 
-        // First try cached incoming notification if no phone number was specified
-        if (cleanName.isNotEmpty()) {
-            val isNumericInput = cleanName.any { it.isDigit() } && !cleanName.any { it.isLetter() }
-            val resolvedNumber = if (isNumericInput) {
-                normalizeSinglePhoneNumber(cleanName)
-            } else if (hasPermission(Manifest.permission.READ_CONTACTS)) {
-                resolveContactNumber(cleanName)
-            } else {
-                null
-            }
-
-            if (resolvedNumber != null) {
-                val rawDigits = resolvedNumber.replace(Regex("[^0-9]"), "")
-                val cleanDigits = when {
-                    rawDigits.length == 10 -> "91$rawDigits"
-                    rawDigits.length == 11 && rawDigits.startsWith("0") -> "91${rawDigits.drop(1)}"
-                    else -> rawDigits
+        val targetPkg = resolveWhatsAppTargetPackage()
+        val cleanDigits = resolveCleanWhatsAppDigits(cleanName)
+        if (cleanDigits != null) {
+            SachuAccessibilityService.armWhatsAppAutoSend(15_000L, cleanMsg, cleanName, targetPkg)
+            try {
+                val waUri = Uri.parse(
+                    "https://wa.me/$cleanDigits?text=${Uri.encode(cleanMsg)}"
+                )
+                val waIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
+                    setPackage(targetPkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                if (cleanDigits.length in 10..15) {
-                    val targetPkg = when {
-                        context.packageManager.getLaunchIntentForPackage("com.whatsapp") != null -> "com.whatsapp"
-                        context.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b") != null -> "com.whatsapp.w4b"
-                        else -> "com.whatsapp"
-                    }
-                    SachuAccessibilityService.armWhatsAppAutoSend(15_000L, cleanMsg)
-                    return try {
-                        val waUri = Uri.parse(
-                            "https://api.whatsapp.com/send?phone=$cleanDigits&text=${Uri.encode(cleanMsg)}"
-                        )
-                        val waIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
-                            setPackage(targetPkg)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        context.startActivity(waIntent)
-                        true to "Launched WhatsApp for $cleanName and queued send."
-                    } catch (e: Exception) {
-                        SachuAccessibilityService.pendingWhatsAppAutoSend = false
-                        SachuAccessibilityService.pendingWhatsAppAutoSendText = ""
-                        false to "Unable to open WhatsApp for $cleanName: ${e.message}"
-                    }
+                context.startActivity(waIntent)
+                return true to "Launched WhatsApp for $cleanName and queued auto-send."
+            } catch (e: Exception) {
+                SachuAccessibilityService.clearWhatsAppAutoSend()
+                Log.w("SachuWA", "sendWhatsAppText deep link failed for $cleanName: ${e.message}")
+            }
+        }
+
+        // Secondary backup: check notification listener if contact wasn't found in Contacts (unless already tried in Step A)
+        if (!skipRemoteInputFallback) {
+            val listener = SachuNotificationListenerService.instance
+            if (listener != null) {
+                val res = listener.replyToUniversalNotification(cleanName.ifEmpty { null }, cleanMsg)
+                if (res.ok) {
+                    return true to res.detail
                 }
             }
         }
 
-        // Secondary backup: check notification listener if contact wasn't found in Contacts (e.g., group chat or unsaved sender)
-        val listener = SachuNotificationListenerService.instance
-        if (listener != null) {
-            val res = listener.replyToUniversalNotification(cleanName.ifEmpty { null }, cleanMsg)
-            if (res.ok) {
-                return true to res.detail
+        // Final backup: launch WhatsApp directly via getLaunchIntentForPackage and let SachuAccessibilityService Search -> open chat -> type -> Send
+        if (cleanName.isNotEmpty()) {
+            SachuAccessibilityService.pendingAutoSendText = cleanMsg
+            SachuAccessibilityService.pendingAutoSendPackage = targetPkg
+            val a11y = SachuAccessibilityService.instance
+            if (a11y != null) {
+                return a11y.executeWhatsAppUiChainAsync(cleanName, cleanMsg)
+            }
+            val launchIntent = context.packageManager.getLaunchIntentForPackage(targetPkg)
+            if (launchIntent != null) {
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(launchIntent)
+                return false to "Opened WhatsApp for $cleanName, but Enable Accessibility Service to automatically search and tap Send."
             }
         }
 
         return if (cleanName.isEmpty()) {
             false to "No contact name or incoming notification was available to reply to."
         } else {
-            false to "Could not find a saved WhatsApp number or active notification for $cleanName."
+            false to "Could not find a saved WhatsApp number or active Accessibility Service to reply to $cleanName."
         }
     }
 
@@ -1341,9 +1490,12 @@ class AndroidBridge(
         synchronized(pendingSpeechQueue) {
             pendingSpeechQueue.clear()
         }
+        waVoiceFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        waVoiceFallbackRunnable = null
         waVoiceSynthesizing = false
         pendingWaVoiceFile = null
         pendingWaVoiceJid = null
+        pendingWaVoiceContact = ""
         pendingWaVoiceQueuedText = null
         ttsSpeaking = false
         mainHandler.post {
@@ -1368,9 +1520,12 @@ class AndroidBridge(
         synchronized(pendingSpeechQueue) {
             pendingSpeechQueue.clear()
         }
+        waVoiceFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        waVoiceFallbackRunnable = null
         waVoiceSynthesizing = false
         pendingWaVoiceFile = null
         pendingWaVoiceJid = null
+        pendingWaVoiceContact = ""
         pendingWaVoiceQueuedText = null
         ttsSpeaking = false
         mainHandler.post {
@@ -2545,8 +2700,12 @@ class AndroidBridge(
     @JavascriptInterface
     fun replyToUniversalNotification(targetSenderOrApp: String?, replyText: String): String {
         if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        val cleanReply = replyText.trim()
+        if (cleanReply.isEmpty()) return statusJson(false, "Reply text cannot be empty.")
+
+        // Step A (Inline RemoteInput): Only succeeds if replyAction != null, remoteInput != null, and actionIntent.send() did not throw
         val service = SachuNotificationListenerService.instance
-        val result = service?.replyToUniversalNotification(targetSenderOrApp, replyText)
+        val result = service?.replyToUniversalNotification(targetSenderOrApp, cleanReply)
         if (result != null && result.ok) {
             return JSONObject().apply {
                 put("ok", true)
@@ -2558,28 +2717,46 @@ class AndroidBridge(
             }.toString()
         }
 
-        // Channel 2 guaranteed WhatsApp fallback when RemoteInput/contentIntent is unavailable, stale, or listener unbound
-        val fallbackContact = targetSenderOrApp
+        // Step B (Guaranteed Direct WhatsApp Launch + Auto-Send Fallback)
+        val rawFallback = targetSenderOrApp
             ?.trim()
             ?.takeIf { it.isNotEmpty() && !it.equals("whatsapp", ignoreCase = true) }
             ?: result?.senderName?.trim().orEmpty()
+                .ifBlank { SachuNotificationListenerService.lastIncomingNotification?.senderName.orEmpty() }
+        val fallbackContact = SachuNotificationListenerService.cleanSenderTitle(rawFallback)
         val isWhatsAppTarget = result == null ||
             result.appLabel.isEmpty() ||
             result.appLabel.contains("whatsapp", ignoreCase = true) ||
             targetSenderOrApp.orEmpty().contains("whatsapp", ignoreCase = true)
 
-        if (fallbackContact.isNotEmpty() && isWhatsAppTarget && !isDeviceLocked(context)) {
-            val (waOk, waDetail) = sendWhatsAppTextInternal(fallbackContact, replyText)
+        if (fallbackContact.isNotEmpty() && isWhatsAppTarget) {
+            if (isDeviceLocked(context)) {
+                emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
+                return statusJson(false, LOCKED_ERROR_MESSAGE)
+            }
+            val (waOk, waDetail) = sendWhatsAppTextInternal(
+                contactName = fallbackContact,
+                message = cleanReply,
+                skipRemoteInputFallback = true
+            )
             if (waOk) {
                 return JSONObject().apply {
                     put("ok", true)
                     put("senderName", fallbackContact)
                     put("appLabel", "WhatsApp")
                     put("messageText", result?.messageText.orEmpty())
-                    put("mode", "whatsapp_intent_fallback")
+                    put("mode", "whatsapp_direct_fallback")
                     put("message", waDetail)
                 }.toString()
             }
+            return JSONObject().apply {
+                put("ok", false)
+                put("senderName", fallbackContact)
+                put("appLabel", "WhatsApp")
+                put("messageText", result?.messageText.orEmpty())
+                put("mode", "whatsapp_direct_fallback")
+                put("message", waDetail)
+            }.toString()
         }
 
         if (result != null) {
@@ -3253,14 +3430,12 @@ class AndroidBridge(
                     val parts = value.split(":")
                     val hour = parts.getOrNull(0)?.toIntOrNull() ?: 7
                     val minute = parts.getOrNull(1)?.toIntOrNull() ?: 0
-                    val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                        putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
-                        putExtra(AlarmClock.EXTRA_MINUTES, minute.coerceIn(0, 59))
-                        putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val ok = setAlarmOrTimer("alarm", 0, hour, minute, "Sachu Alarm")
+                    if (ok) {
+                        statusJson(true, "Alarm set for %02d:%02d.".format(hour.coerceIn(0, 23), minute.coerceIn(0, 59)))
+                    } else {
+                        statusJson(false, lastAlarmError.ifBlank { "Unable to set alarm." })
                     }
-                    context.startActivity(intent)
-                    statusJson(true, "Alarm set for %02d:%02d.".format(hour, minute))
                 }
                 else -> statusJson(false, "Unknown setting type '$type'.")
             }
@@ -3354,23 +3529,149 @@ class AndroidBridge(
         }
     }
 
+    @Volatile
+    private var lastAlarmError: String = ""
+
+    @JavascriptInterface
+    fun getLastAlarmError(): String = lastAlarmError
+
+    @JavascriptInterface
+    fun setAlarmOrTimer(
+        type: String,
+        secondsFromNow: Int,
+        hour: Int,
+        minute: Int,
+        label: String
+    ): Boolean {
+        lastAlarmError = ""
+        if (!isMasterPowerOn(context)) {
+            lastAlarmError = POWER_OFF_ERROR_MESSAGE
+            return false
+        }
+
+        val normalizedType = type.trim().lowercase(Locale.ROOT)
+        val cleanLabel = label.trim().ifBlank {
+            if (normalizedType == "timer" || normalizedType == "countdown") "Sachu Timer" else "Sachu Alarm"
+        }
+
+        // Case A: Short countdown / seconds / relative duration timer or alarm
+        if (secondsFromNow > 0 || normalizedType == "timer" || normalizedType == "countdown") {
+            if (secondsFromNow <= 0) {
+                lastAlarmError = "Countdown duration must be greater than zero seconds."
+                return false
+            }
+
+            val id = "cnt_${System.currentTimeMillis()}"
+            val (exactOk, exactMsg) = ReminderReceiver.scheduleCountdownAlarm(
+                context = context,
+                id = id,
+                secondsFromNow = secondsFromNow,
+                label = cleanLabel
+            )
+
+            var clockTimerStarted = false
+            try {
+                val timerIntent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                    putExtra(AlarmClock.EXTRA_LENGTH, secondsFromNow)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, cleanLabel)
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (timerIntent.resolveActivity(context.packageManager) != null) {
+                    context.startActivity(timerIntent)
+                    clockTimerStarted = true
+                }
+            } catch (_: Exception) {
+                // Non-fatal: exact AlarmManager countdown handles sub-minute & custom Clock apps
+            }
+
+            if (!exactOk) {
+                if (clockTimerStarted) {
+                    return true
+                }
+                lastAlarmError = exactMsg
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                    if (am != null && !am.canScheduleExactAlarms()) {
+                        openExactAlarmSettings()
+                    }
+                }
+                return false
+            }
+            return true
+        }
+
+        // Case B: Specific Clock Time (ACTION_SET_ALARM + exact AlarmManager backup)
+        if (hour !in 0..23 || minute !in 0..59) {
+            lastAlarmError = "Invalid alarm time ($hour:$minute)."
+            return false
+        }
+
+        var clockStarted = false
+        var clockError = ""
+        try {
+            val alarmIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(AlarmClock.EXTRA_HOUR, hour)
+                putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                putExtra(AlarmClock.EXTRA_MESSAGE, cleanLabel)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (alarmIntent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(alarmIntent)
+                clockStarted = true
+            } else {
+                clockError = "No system Clock app resolved ACTION_SET_ALARM."
+            }
+        } catch (e: Exception) {
+            clockError = e.message ?: "System Clock intent rejected."
+        }
+
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+            if (timeInMillis <= System.currentTimeMillis()) {
+                add(Calendar.DAY_OF_YEAR, 1)
+            }
+        }
+
+        val backupId = "clk_${hour}_${minute}_${System.currentTimeMillis()}"
+        val (backupOk, backupMsg) = ReminderReceiver.scheduleClockBackupAlarm(
+            context = context,
+            id = backupId,
+            triggerAtMs = cal.timeInMillis,
+            label = cleanLabel
+        )
+
+        if (!clockStarted && !backupOk) {
+            lastAlarmError = backupMsg.ifBlank { clockError }.ifBlank {
+                "Grant Exact Alarm (Alarms & Reminders) permission or install a Clock app."
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                if (am != null && !am.canScheduleExactAlarms()) {
+                    openExactAlarmSettings()
+                }
+            }
+            return false
+        }
+
+        return true
+    }
+
     @JavascriptInterface
     fun setMorningAlarm(hour: Int, minute: Int, label: String): String {
         if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
-        return try {
-            val h = hour.coerceIn(0, 23)
-            val m = minute.coerceIn(0, 59)
-            val alarmIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                putExtra(AlarmClock.EXTRA_HOUR, h)
-                putExtra(AlarmClock.EXTRA_MINUTES, m)
-                putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "Sachu Morning Alarm" })
-                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(alarmIntent)
+        val h = hour.coerceIn(0, 23)
+        val m = minute.coerceIn(0, 59)
+        val cleanLabel = label.ifBlank { "Sachu Morning Alarm" }
+        val ok = setAlarmOrTimer("alarm", 0, h, m, cleanLabel)
+        return if (ok) {
             statusJson(true, "Alarm set for %02d:%02d.".format(h, m))
-        } catch (e: Exception) {
-            statusJson(false, e.message ?: "Unable to set morning alarm.")
+        } else {
+            statusJson(false, lastAlarmError.ifBlank { "Unable to set morning alarm." })
         }
     }
 
@@ -3508,35 +3809,41 @@ class AndroidBridge(
 
     private fun resolveContactNumber(nameQuery: String): String? {
         if (!hasPermission(Manifest.permission.READ_CONTACTS)) return null
-        val cleanQuery = nameQuery.trim()
-        if (cleanQuery.isEmpty()) return null
+        val cleaned = SachuNotificationListenerService.cleanSenderTitle(nameQuery)
+        val alphaFallback = cleaned.replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val queries = listOf(cleaned, alphaFallback).filter { it.isNotEmpty() }.distinct()
+        if (queries.isEmpty()) return null
         return try {
-            val cursor = context.contentResolver.query(
-                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                arrayOf(
-                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                    ContactsContract.CommonDataKinds.Phone.NUMBER
-                ),
-                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-                arrayOf("%$cleanQuery%"),
-                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
-            )
-            cursor?.use {
-                val lowerQuery = cleanQuery.lowercase(Locale.ROOT)
-                var firstValid: String? = null
-                while (it.moveToNext()) {
-                    val name = it.getString(0)?.trim().orEmpty()
-                    val rawNum = it.getString(1)?.trim().orEmpty()
-                    if (name.isEmpty() || rawNum.isEmpty()) continue
-                    val singleNumber = normalizeSinglePhoneNumber(rawNum) ?: continue
-                    if (name.lowercase(Locale.ROOT) == lowerQuery) {
-                        return singleNumber
+            for (q in queries) {
+                val cursor = context.contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(
+                        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                        ContactsContract.CommonDataKinds.Phone.NUMBER
+                    ),
+                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                    arrayOf("%$q%"),
+                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+                )
+                cursor?.use {
+                    val lowerQuery = q.lowercase(Locale.ROOT)
+                    var firstValid: String? = null
+                    while (it.moveToNext()) {
+                        val name = it.getString(0)?.trim().orEmpty()
+                        val rawNum = it.getString(1)?.trim().orEmpty()
+                        if (name.isEmpty() || rawNum.isEmpty()) continue
+                        val singleNumber = normalizeSinglePhoneNumber(rawNum) ?: continue
+                        if (name.lowercase(Locale.ROOT) == lowerQuery) {
+                            return singleNumber
+                        }
+                        if (firstValid == null) {
+                            firstValid = singleNumber
+                        }
                     }
-                    if (firstValid == null) {
-                        firstValid = singleNumber
-                    }
+                    if (firstValid != null) return firstValid
                 }
-                return firstValid
             }
             null
         } catch (e: Exception) {

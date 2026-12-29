@@ -175,13 +175,18 @@ function stripPronounRecipientSuffix(raw: string): string {
 
 /**
  * Generates an immediate natural contextual reply when Gemini/OpenRouter is offline,
- * rate-limited, or throws an API error during "reply yourself".
+ * busy/timed-out, or during local-first "reply yourself" execution.
  */
 export function generateOfflineContextualReply(
   messageText: string,
   _senderName?: string,
-  appLabel?: string
+  appLabel?: string,
+  routineMode?: RoutineMode
 ): string {
+  if (routineMode === 'gaming' || routineMode === 'focus' || routineMode === 'sleep') {
+    return 'In the middle of something right now, will ping you soon.';
+  }
+
   const msg = (messageText || '').trim().toLowerCase();
   const app = (appLabel || '').trim().toLowerCase();
 
@@ -191,11 +196,15 @@ export function generateOfflineContextualReply(
     ) ||
     /^\d+\s+photos?$/i.test(msg)
   ) {
-    return 'Thanks for sharing the photos!';
+    return 'Looks great, thanks for sharing!';
   }
 
   if (/\b(video|videos|reel|clip|🎥)\b/i.test(msg)) {
-    return 'Thanks for sharing the video!';
+    return 'Looks great, thanks for sharing!';
+  }
+
+  if (/\b(dinner|lunch|breakfast|food|eat|eating|hungry|biryani|coffee|tea)\b/i.test(msg)) {
+    return "I'll let you know shortly!";
   }
 
   if (
@@ -204,7 +213,7 @@ export function generateOfflineContextualReply(
     ) ||
     /\b(?:hi|hello|hey)\s+there\b/i.test(msg)
   ) {
-    return "Hey! How's it going?";
+    return "Hey! What's up?";
   }
 
   if (/\b(how\s+are\s+you|how\s+r\s+u|hru|what'?s\s+up|wassup|how'?s\s+it\s+going)\b/i.test(msg)) {
@@ -228,6 +237,359 @@ export function generateOfflineContextualReply(
   }
 
   return "Got your message! I'll get back to you shortly.";
+}
+
+function cleanWhatsAppContactCandidate(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:for|to|contact|chat|named)\s+/i, '')
+    .replace(/\s+(?:chat|contact)$/i, '')
+    .replace(/^["'“”]+|["'“”.,!?;:]+$/g, '')
+    .trim();
+}
+
+function cleanWhatsAppMessageCandidate(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:that|saying|with|msg|message)\s+/i, '')
+    .replace(/\s*(?:,|then|and)\s*(?:send|sent|submit|click\s+send|tap\s+send|hit\s+send)(?:\s+(?:it|the\s+message))?[.!?]*$/i, '')
+    .replace(/^["'“”]+|["'“”]+$/g, '')
+    .trim();
+}
+
+function isMediaOrVoicePlaceholder(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  return /^(?:it|this|that|photo|picture|pic|selfie|image|video|voice\s*note|voice\s*message|audio(?:\s*note)?|the\s+(?:photo|picture|pic|selfie|image|video|voice\s*note|voice\s*message))$/.test(
+    lower
+  );
+}
+
+/**
+ * Deterministic 100% on-device compiler for multi-step WhatsApp UI chains and direct text sends:
+ * - "Open whatsapp search jasikh open the chat type hello and sent"
+ * - "open whatsapp, search Mom, type I reached safely and send"
+ * - "send hello to jasikh on whatsapp"
+ * - "message jasikh hello"
+ * Never triggers for WhatsApp voice notes or camera photo shares.
+ */
+export function parseDirectWhatsAppChainCommand(
+  rawInput: string
+): { contactName: string; messageText: string } | null {
+  const cleaned = rawInput
+    .trim()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you)\s+/i, '')
+    .trim();
+  if (!cleaned) return null;
+
+  // Exclude voice notes and photo/camera capture commands (handled by dedicated engines)
+  if (
+    /\b(voice\s+message|voice\s+note|audio\s+message|audio\s+note|selfie|take\s+a\s+photo|capture\s+a\s+photo|front\s+camera|back\s+camera)\b/i.test(
+      cleaned
+    )
+  ) {
+    return null;
+  }
+
+  // Pattern 1: Chained UI command:
+  // "open whatsapp search [Contact] open (the) chat type [Message] and send/sent"
+  const fullChainMatch = cleaned.match(
+    /^(?:open|launch)\s+whatsapp(?:\s+app)?(?:\s*(?:,|then|and)\s*|\s+)(?:search(?:\s+for)?|find)\s+(.+?)(?:\s*(?:,|then|and)\s*|\s+)(?:(?:open|click|tap|select)(?:\s+the)?\s+(?:chat|contact|conversation|first\s+(?:chat|result))(?:\s*(?:,|then|and)\s*|\s+))?(?:type|write|enter|say|send)\s+(.+?)(?:\s*(?:,|then|and)\s*(?:send|sent|submit|click\s+send|tap\s+send)(?:\s+it)?)?[.!?]*$/i
+  );
+  if (fullChainMatch) {
+    const contactName = cleanWhatsAppContactCandidate(fullChainMatch[1]);
+    const messageText = cleanWhatsAppMessageCandidate(fullChainMatch[2]);
+    if (contactName && messageText && !isMediaOrVoicePlaceholder(messageText)) {
+      return { contactName, messageText };
+    }
+  }
+
+  // Pattern 2: "open whatsapp send [Message] to [Contact]" or "open whatsapp message [Contact] [Message]"
+  const openSendToMatch = cleaned.match(
+    /^(?:open|launch)\s+whatsapp(?:\s+app)?(?:\s*(?:,|then|and)\s*|\s+)send\s+(?:(?:a\s+)?(?:message|text|msg)\s+)?(.+?)\s+to\s+([a-zA-Z0-9+._\s-]{1,40}?)[.!?]*$/i
+  );
+  if (openSendToMatch) {
+    const messageText = cleanWhatsAppMessageCandidate(openSendToMatch[1]);
+    const contactName = cleanWhatsAppContactCandidate(openSendToMatch[2]);
+    if (contactName && messageText && !isMediaOrVoicePlaceholder(messageText)) {
+      return { contactName, messageText };
+    }
+  }
+
+  const openMsgMatch = cleaned.match(
+    /^(?:open|launch)\s+whatsapp(?:\s+app)?(?:\s*(?:,|then|and)\s*|\s+)(?:message|msg|text)\s+([a-zA-Z0-9+._-]+(?:\s+[a-zA-Z0-9+._-]+)?)\s+(?:saying|that|with|:)?\s*(.+?)[.!?]*$/i
+  );
+  if (openMsgMatch) {
+    const contactName = cleanWhatsAppContactCandidate(openMsgMatch[1]);
+    const messageText = cleanWhatsAppMessageCandidate(openMsgMatch[2]);
+    if (contactName && messageText && !isMediaOrVoicePlaceholder(messageText)) {
+      return { contactName, messageText };
+    }
+  }
+
+  // Pattern 3: "send [Message] to [Contact] on/via/in whatsapp"
+  const sendToOnWaMatch = cleaned.match(
+    /^send\s+(?:(?:a\s+)?(?:whatsapp\s+)?(?:message|text|msg)\s+)?(.+?)\s+to\s+([a-zA-Z0-9+._\s-]{1,40}?)\s+(?:on|via|in)\s+whatsapp[.!?]*$/i
+  );
+  if (sendToOnWaMatch) {
+    const messageText = cleanWhatsAppMessageCandidate(sendToOnWaMatch[1]);
+    const contactName = cleanWhatsAppContactCandidate(sendToOnWaMatch[2]);
+    if (contactName && messageText && !isMediaOrVoicePlaceholder(messageText)) {
+      return { contactName, messageText };
+    }
+  }
+
+  // Pattern 4: "on/via whatsapp send [Message] to [Contact]"
+  const onWaSendMatch = cleaned.match(
+    /^(?:on|via|in)\s+whatsapp\s+send\s+(.+?)\s+to\s+([a-zA-Z0-9+._\s-]{1,40}?)[.!?]*$/i
+  );
+  if (onWaSendMatch) {
+    const messageText = cleanWhatsAppMessageCandidate(onWaSendMatch[1]);
+    const contactName = cleanWhatsAppContactCandidate(onWaSendMatch[2]);
+    if (contactName && messageText && !isMediaOrVoicePlaceholder(messageText)) {
+      return { contactName, messageText };
+    }
+  }
+
+  // Pattern 5: "send (a) whatsapp message to [Contact] saying/that [Message]"
+  const sendWaSayingMatch = cleaned.match(
+    /^send\s+(?:a\s+)?whatsapp(?:\s+(?:message|text|msg))?\s+to\s+([a-zA-Z0-9+._\s-]{1,40}?)\s+(?:saying|that|with|:)\s+(.+?)[.!?]*$/i
+  );
+  if (sendWaSayingMatch) {
+    const contactName = cleanWhatsAppContactCandidate(sendWaSayingMatch[1]);
+    const messageText = cleanWhatsAppMessageCandidate(sendWaSayingMatch[2]);
+    if (contactName && messageText && !isMediaOrVoicePlaceholder(messageText)) {
+      return { contactName, messageText };
+    }
+  }
+
+  // Pattern 6: Direct shorthand "whatsapp [Contact] [Message]" or "message [Contact] [Message]"
+  const directWhatsappMatch = cleaned.match(
+    /^(?:whatsapp|message)\s+([a-zA-Z0-9+._-]+)\s+(?:saying|that|with|:)?\s*(.+?)[.!?]*$/i
+  );
+  if (directWhatsappMatch) {
+    const contactName = cleanWhatsAppContactCandidate(directWhatsappMatch[1]);
+    const messageText = cleanWhatsAppMessageCandidate(directWhatsappMatch[2]);
+    if (
+      contactName &&
+      messageText &&
+      !/^(?:him|her|them|me|back|history|inbox|thread|list)$/i.test(contactName) &&
+      !isMediaOrVoicePlaceholder(messageText)
+    ) {
+      return { contactName, messageText };
+    }
+  }
+
+  // Pattern 7: Plain "send [Message] to [Contact]" (defaults to WhatsApp when not SMS, email, voice note, or media)
+  if (!/\b(?:sms|text\s+message|email|e-mail|gmail|mail)\b/i.test(cleaned)) {
+    const sendPlainMatch = cleaned.match(
+      /^send\s+(?:(?:a\s+)?(?:message|text|msg)\s+)?(.+?)\s+to\s+([a-zA-Z0-9+._\s-]{1,40}?)[.!?]*$/i
+    );
+    if (sendPlainMatch) {
+      const messageText = cleanWhatsAppMessageCandidate(sendPlainMatch[1]);
+      const contactName = cleanWhatsAppContactCandidate(sendPlainMatch[2]);
+      if (
+        contactName &&
+        messageText &&
+        !/^(?:me|us|everyone|everybody|him|her|them)$/i.test(contactName) &&
+        !isMediaOrVoicePlaceholder(messageText)
+      ) {
+        return { contactName, messageText };
+      }
+    }
+  }
+
+  return null;
+}
+
+const LOCAL_APP_PACKAGES: Record<string, { appName: string; packageName: string }> = {
+  youtube: { appName: 'YouTube', packageName: 'com.google.android.youtube' },
+  chrome: { appName: 'Chrome', packageName: 'com.android.chrome' },
+  whatsapp: { appName: 'WhatsApp', packageName: 'com.whatsapp' },
+  settings: { appName: 'Settings', packageName: 'com.android.settings' },
+  maps: { appName: 'Maps', packageName: 'com.google.android.apps.maps' },
+  'google maps': { appName: 'Google Maps', packageName: 'com.google.android.apps.maps' },
+  spotify: { appName: 'Spotify', packageName: 'com.spotify.music' },
+  instagram: { appName: 'Instagram', packageName: 'com.instagram.android' },
+  telegram: { appName: 'Telegram', packageName: 'org.telegram.messenger' },
+  gmail: { appName: 'Gmail', packageName: 'com.google.android.gm' },
+  'play store': { appName: 'Play Store', packageName: 'com.android.vending' },
+  files: { appName: 'Files', packageName: 'com.google.android.apps.nbu.files' },
+  calculator: { appName: 'Calculator', packageName: 'com.google.android.calculator' },
+  clock: { appName: 'Clock', packageName: 'com.google.android.deskclock' },
+};
+
+function parseLocalOrdinalIndex(text: string): number | null {
+  const lower = text.toLowerCase();
+  const wordMap: Record<string, number> = {
+    first: 1,
+    '1st': 1,
+    second: 2,
+    '2nd': 2,
+    third: 3,
+    '3rd': 3,
+    fourth: 4,
+    '4th': 4,
+    fifth: 5,
+    '5th': 5,
+    sixth: 6,
+    '6th': 6,
+  };
+  const m = lower.match(/\b(first|second|third|fourth|fifth|sixth|1st|2nd|3rd|4th|5th|6th)\s+(?:video|result|song|item)\b/);
+  if (m && wordMap[m[1]]) return wordMap[m[1]];
+  const numM = lower.match(/\b(?:play|open|click)\s+(?:the\s+)?#?(\d+)\s*(?:st|nd|rd|th)?\s*(?:video|result|song|item)?\b/);
+  if (numM) {
+    const n = Number(numM[1]);
+    if (Number.isFinite(n) && n >= 1 && n <= 20) return n;
+  }
+  return null;
+}
+
+function parseLocalSeekSeconds(text: string): number | null {
+  const lower = text.toLowerCase();
+  const m = lower.match(/\b(skip|forward|fast forward|seek|rewind|go back)\s+(\d+(?:\.\d+)?)\s*(minute|minutes|min|mins|second|seconds|sec|secs)\b/);
+  if (!m) return null;
+  const dir = m[1] === 'rewind' || m[1] === 'go back' ? -1 : 1;
+  const val = Number(m[2]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const mult = m[3].startsWith('min') ? 60 : 1;
+  return Math.round(val * mult) * dir;
+}
+
+export function parseLocalCameraCapturePlan(
+  rawInput: string,
+  honorific = getStoredHonorific()
+): ActionPlan | null {
+  const input = rawInput.trim();
+  const lower = input.toLowerCase();
+  const label = formatHonorificLabel(honorific);
+
+  const mentionsCamera = /\b(camera|selfie|front camera|back camera|rear camera|photo|picture|pic|snap)\b/.test(lower);
+  const mentionsSelfie = /\b(selfie|front camera|flip(?:\s+camera)?|switch(?:\s+to)?\s+(?:front|selfie))\b/.test(lower);
+  const mentionsCapture = /\b(take|capture|snap|click|shoot|edu)\s+(?:a\s+)?(?:selfie|photo|picture|pic|shot)\b/.test(lower) || /\b(?:selfie|photo)\s+edu\b/.test(lower);
+  const waSendMatch =
+    input.match(/(?:send|share)\s+(?:it|this|the\s+(?:photo|picture|pic|selfie|image))?\s*(?:to|with)\s+([a-zA-Z0-9\s.'_-]+?)\s+(?:on|via|in)\s+whatsapp\b/i) ||
+    input.match(/(?:on|via)\s+whatsapp\s+(?:send|share)\s+(?:it|this|the\s+(?:photo|picture|pic|selfie|image))?\s*(?:to|with)\s+([a-zA-Z0-9\s.'_-]+?)$/i) ||
+    input.match(/\b(?:take|capture|snap)\s+(?:a\s+)?(?:selfie|photo|picture|pic)\s+(?:and|,)\s*(?:send|share)\s+(?:it\s+)?(?:to|with)\s+([a-zA-Z0-9\s.'_-]+?)[.!?]*$/i);
+
+  if (!mentionsCamera || (!mentionsSelfie && !mentionsCapture && !waSendMatch && !/\bopen\s+camera\b/.test(lower))) {
+    return null;
+  }
+
+  const lens: 'front' | 'back' = mentionsSelfie ? 'front' : 'back';
+  const contact = waSendMatch?.[1]?.replace(/[.,!?]+$/, '').trim();
+  return {
+    isActionPlan: true,
+    spokenSummary: contact
+      ? `Understood, ${label}. Capturing a ${lens} photo to your gallery and sending it to ${contact} on WhatsApp.`
+      : `Understood, ${label}. Capturing a ${lens} photo directly to your gallery.`,
+    steps: [
+      {
+        type: 'CAPTURE_GALLERY_PHOTO',
+        action: 'CAPTURE_GALLERY_PHOTO',
+        lens,
+        saveToGallery: true,
+        ...(contact ? { shareToWhatsAppContact: contact } : {}),
+      },
+    ],
+  };
+}
+
+export function parseLocalDownloadDeletePlan(rawInput: string): ActionPlan | null {
+  const lower = rawInput.trim().toLowerCase();
+  if (
+    /\b(delete|remove)\b/.test(lower) &&
+    /\b(download|downloaded|recent|recently|latest|last)\b/.test(lower)
+  ) {
+    const isVideo = /\b(movie|video|mp4|mkv|film|clip)\b/.test(lower);
+    return {
+      isActionPlan: true,
+      spokenSummary: `Checking your Downloads folder for the most recent ${isVideo ? 'video' : 'file'}.`,
+      steps: [
+        {
+          type: 'prepare_delete_recent_file',
+          category: isVideo ? 'video' : 'any',
+          folder: 'Download',
+        },
+      ],
+    };
+  }
+  return null;
+}
+
+export function parseLocalAppSearchPlan(rawInput: string): ActionPlan | null {
+  const input = rawInput.trim();
+  const openSearchMatch = input.match(
+    /(?:open|launch)\s+([a-zA-Z0-9\s]+?)\s*(?:,|and|then)\s*(?:search(?:\s+for)?|find)\s+(.+?)(?:\s*(?:,|and|then)\s*(?:play|open|click|skip|forward|rewind|seek).*|$)/i
+  );
+  if (!openSearchMatch) return null;
+
+  const rawApp = openSearchMatch[1].trim();
+  const rawQuery = openSearchMatch[2].replace(/^(?:for|about)\s+/i, '').replace(/[,.\s]+$/, '').trim();
+  if (!rawApp || !rawQuery) return null;
+
+  const known = LOCAL_APP_PACKAGES[rawApp.toLowerCase()];
+  const steps: ActionPlan['steps'] = [
+    {
+      type: 'open_app',
+      appName: known?.appName ?? rawApp,
+      ...(known?.packageName ? { packageName: known.packageName } : {}),
+    },
+    {
+      type: 'tap_search_and_type',
+      query: rawQuery,
+      submit: true,
+    },
+  ];
+  const nth = parseLocalOrdinalIndex(input);
+  if (nth !== null) {
+    steps.push({ type: 'click_nth_result', index: nth });
+  }
+  const seekSec = parseLocalSeekSeconds(input);
+  if (seekSec !== null) {
+    steps.push({ type: 'seek_video_seconds', seconds: seekSec });
+  }
+  return {
+    isActionPlan: true,
+    spokenSummary: `Opening ${known?.appName ?? rawApp} and searching for ${rawQuery}.`,
+    steps,
+  };
+}
+
+export function buildLocalScreenSummary(
+  nodesJson: string,
+  honorific = getStoredHonorific()
+): string {
+  const label = formatHonorificLabel(honorific);
+  const parsed = safeParseJson<{
+    ok?: boolean;
+    package?: string;
+    nodes?: Array<{ text?: string; desc?: string }>;
+    error?: string;
+  }>(nodesJson, {});
+
+  if (!parsed.ok || !Array.isArray(parsed.nodes) || parsed.nodes.length === 0) {
+    return `No visible on-screen text is available right now, ${label}. Ensure Accessibility Service is enabled for Sachu AI.`;
+  }
+
+  const seen = new Set<string>();
+  const snippets: string[] = [];
+  for (const node of parsed.nodes) {
+    const raw = (node.text || node.desc || '').replace(/\s+/g, ' ').trim();
+    if (raw.length < 2) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    snippets.push(raw);
+    if (snippets.length >= 10) break;
+  }
+
+  if (snippets.length === 0) {
+    return `The active screen has no readable text elements right now, ${label}.`;
+  }
+
+  const pkg = parsed.package ? parsed.package.split('.').pop() || parsed.package : 'current screen';
+  return `Visible on ${pkg}, ${label}: ${snippets.join(', ')}.`;
 }
 
 /**
@@ -389,6 +751,195 @@ export function parseDictatedReplyCommand(
   }
 
   return null;
+}
+
+export interface ParsedAlarmOrTimerCommand {
+  kind: 'timer' | 'countdown' | 'alarm';
+  secondsFromNow: number;
+  hour: number;
+  minute: number;
+  label: string;
+  displayTarget: string;
+}
+
+function formatDurationParts(totalSeconds: number): string {
+  const clamped = Math.max(1, Math.round(totalSeconds));
+  const hrs = Math.floor(clamped / 3600);
+  const mins = Math.floor((clamped % 3600) / 60);
+  const secs = clamped % 60;
+  const parts: string[] = [];
+  if (hrs > 0) parts.push(`${hrs} ${hrs === 1 ? 'hour' : 'hours'}`);
+  if (mins > 0) parts.push(`${mins} ${mins === 1 ? 'minute' : 'minutes'}`);
+  if (secs > 0 || parts.length === 0) parts.push(`${secs} ${secs === 1 ? 'second' : 'seconds'}`);
+  return parts.join(' ');
+}
+
+function cleanAlarmLabel(rawTail: string | undefined, fallback: string): string {
+  if (!rawTail) return fallback;
+  const cleaned = rawTail
+    .trim()
+    .replace(/^(?:from\s+now|please|now)[,.\s]*/i, '')
+    .replace(/^(?:to|for|called|named|labeled|labelled|saying)\s+/i, '')
+    .replace(/[.!?]+$/, '')
+    .trim();
+  if (!cleaned || /^(?:am|pm|now|please|sachu)$/i.test(cleaned)) {
+    return fallback;
+  }
+  return cleaned;
+}
+
+export function parseAlarmOrTimerCommand(rawInput: string): ParsedAlarmOrTimerCommand | null {
+  const cleaned = rawInput
+    .trim()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you)\s+/i, '')
+    .replace(/\ba\.?\s*m\.?\b/gi, 'am')
+    .replace(/\bp\.?\s*m\.?\b/gi, 'pm')
+    .trim();
+  if (!cleaned) return null;
+
+  const lower = cleaned.toLowerCase();
+  if (/\b(remind|reminder|volume|cancel|delete|remove|stop|disable|turn\s+off)\b/.test(lower)) {
+    return null;
+  }
+
+  const isTimerWord = /\b(timer|countdown)\b/.test(lower);
+  const isAlarmOrWake =
+    /\balarm\b/.test(lower) || /^\s*wake\s+me(?:\s+up)?\s+(?:in|after|at)\b/i.test(cleaned);
+  if (!isTimerWord && !isAlarmOrWake) {
+    return null;
+  }
+
+  // 1. Relative countdown / timer ("set alarm after 15 seconds", "set timer for 5 minutes", "wake me up in 10 minutes")
+  const normalizedDurationText = cleaned
+    .replace(/\bhalf\s+an?\s+hour\b/gi, '30 minutes')
+    .replace(/\ban\s+hour\b/gi, '1 hour')
+    .replace(/\ba\s+minute\b/gi, '1 minute')
+    .replace(/\ba\s+second\b/gi, '1 second');
+
+  const durationRegex =
+    /(?:(?:after|in|for)\s+)?(\d+(?:\.\d+)?)\s*(hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec|[hms]\b)(?:\s*(?:and|,)?\s*(\d+(?:\.\d+)?)\s*(minutes?|mins?|min|seconds?|secs?|sec|[ms]\b))?(?:\s*(?:and|,)?\s*(\d+(?:\.\d+)?)\s*(seconds?|secs?|sec|s\b))?/i;
+  const durMatch = normalizedDurationText.match(durationRegex);
+
+  if (durMatch) {
+    const unitSeconds = (valStr: string | undefined, unitStr: string | undefined): number => {
+      if (!valStr || !unitStr) return 0;
+      const n = Number(valStr);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      const u = unitStr.toLowerCase();
+      if (u.startsWith('h')) return n * 3600;
+      if (u.startsWith('m')) return n * 60;
+      if (u.startsWith('s')) return n;
+      return 0;
+    };
+
+    const totalSec = Math.round(
+      unitSeconds(durMatch[1], durMatch[2]) +
+        unitSeconds(durMatch[3], durMatch[4]) +
+        unitSeconds(durMatch[5], durMatch[6])
+    );
+
+    // Avoid misinterpreting clock expressions like "6:30 am" or "for 7 am"
+    const fullMatched = durMatch[0];
+    const matchedEndIdx = (durMatch.index ?? 0) + fullMatched.length;
+    const afterMatch = normalizedDurationText.slice(matchedEndIdx).trim();
+    const looksLikeClockMeridiem = /^(am|pm)\b/i.test(afterMatch);
+
+    if (totalSec > 0 && !looksLikeClockMeridiem && !normalizedDurationText.includes(':')) {
+      const kind: 'timer' | 'countdown' = isTimerWord ? 'timer' : 'countdown';
+      const defaultLabel = kind === 'timer' ? 'Sachu Timer' : 'Sachu Alarm';
+      return {
+        kind,
+        secondsFromNow: totalSec,
+        hour: 0,
+        minute: 0,
+        label: cleanAlarmLabel(afterMatch.replace(/^(?:timer|alarm)\b/i, ''), defaultLabel),
+        displayTarget: formatDurationParts(totalSec),
+      };
+    }
+  }
+
+  // 2. Specific clock time ("set alarm for 6:30 AM", "set alarm for 7 am", "wake me up at 6:30", "alarm 19:30")
+  const clockMatch =
+    cleaned.match(/(?:alarm(?:\s+for|\s+at)?|wake\s+me(?:\s+up)?\s+at|\bfor|\bat)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b(.*)$/i) ??
+    cleaned.match(/\b(\d{1,2}):(\d{2})\s*(am|pm)?\b(.*)$/i);
+
+  if (clockMatch) {
+    const rawHour = Number(clockMatch[1]);
+    const minute = clockMatch[2] ? Number(clockMatch[2]) : 0;
+    const meridiem = (clockMatch[3] ?? '').toLowerCase();
+    const tail = clockMatch[4];
+
+    if (Number.isNaN(rawHour) || Number.isNaN(minute) || minute < 0 || minute > 59) {
+      return null;
+    }
+
+    let hour = rawHour;
+    if (meridiem === 'pm') {
+      if (hour < 1 || hour > 12) return null;
+      if (hour < 12) hour += 12;
+    } else if (meridiem === 'am') {
+      if (hour < 1 || hour > 12) return null;
+      if (hour === 12) hour = 0;
+    } else if (hour < 0 || hour > 23) {
+      return null;
+    }
+
+    const mm = String(minute).padStart(2, '0');
+    const displayTarget = meridiem
+      ? `${rawHour}:${mm} ${meridiem.toUpperCase()}`
+      : `${String(hour).padStart(2, '0')}:${mm}`;
+
+    return {
+      kind: 'alarm',
+      secondsFromNow: 0,
+      hour,
+      minute,
+      label: cleanAlarmLabel(tail, 'Sachu Alarm'),
+      displayTarget,
+    };
+  }
+
+  return null;
+}
+
+export function executeAlarmOrTimerCommand(
+  cmd: ParsedAlarmOrTimerCommand,
+  honorific = getStoredHonorific()
+): { ok: boolean; reply: string } {
+  const label = formatHonorificLabel(honorific);
+  const bridge = typeof window !== 'undefined' ? window.AndroidBridge : undefined;
+  const noun = cmd.kind === 'timer' ? 'Timer' : 'Alarm';
+
+  if (!bridge?.setAlarmOrTimer) {
+    return {
+      ok: false,
+      reply: `Unable to set ${noun.toLowerCase()} for ${cmd.displayTarget}, ${label}: real alarms and timers require the native Android APK bridge.`,
+    };
+  }
+
+  const started = bridge.setAlarmOrTimer(
+    cmd.kind,
+    cmd.secondsFromNow,
+    cmd.hour,
+    cmd.minute,
+    cmd.label
+  );
+
+  if (started === true) {
+    return {
+      ok: true,
+      reply: `${noun} set for ${cmd.displayTarget}, ${label}.`,
+    };
+  }
+
+  const errDetail = bridge.getLastAlarmError?.()?.trim();
+  return {
+    ok: false,
+    reply: errDetail
+      ? `Could not set ${noun.toLowerCase()} for ${cmd.displayTarget}: ${errDetail}`
+      : `Could not set ${noun.toLowerCase()} for ${cmd.displayTarget}. Grant Exact Alarm (Alarms & Reminders) permission and ensure a Clock app is installed, ${label}.`,
+  };
 }
 
 /**
@@ -728,17 +1279,31 @@ export async function routeAutonomousCommand(
     }
     const alarm = parseAlarmTimeFromText(input) ?? parseAlarmTimeFromText(`alarm ${input}`);
     if (alarm) {
-      if (bridge?.setMorningAlarm) {
-        bridge.setMorningAlarm(alarm.hour, alarm.minute, 'Sachu Morning Alarm');
-      } else if (bridge?.setSystemSetting) {
-        bridge.setSystemSetting('alarm', alarm.formatted);
+      let alarmOk = false;
+      let alarmErr = '';
+      if (bridge?.setAlarmOrTimer) {
+        alarmOk = bridge.setAlarmOrTimer('alarm', 0, alarm.hour, alarm.minute, 'Sachu Morning Alarm');
+        if (!alarmOk) {
+          alarmErr = bridge.getLastAlarmError?.()?.trim() || 'Exact Alarm permission or Clock app required.';
+        }
+      } else if (bridge?.setMorningAlarm) {
+        const res = parseActionStatus(
+          bridge.setMorningAlarm(alarm.hour, alarm.minute, 'Sachu Morning Alarm'),
+          'Unable to set morning alarm.'
+        );
+        alarmOk = res.ok;
+        alarmErr = res.message;
+      } else {
+        alarmErr = 'Native Android APK bridge is required to set alarms.';
       }
       return {
         handled: true,
         clearedSleepAlarmConfirm: true,
         routineMode: 'sleep',
         triggerSleepWindDown: true,
-        reply: `Alarm queued for ${alarm.formatted}, ${label}. Initiating sleep wind-down.`,
+        reply: alarmOk
+          ? `Alarm set for ${alarm.formatted}, ${label}. Initiating sleep wind-down.`
+          : `Could not set morning alarm for ${alarm.formatted} (${alarmErr}), ${label}. Initiating sleep wind-down.`,
       };
     }
   }
@@ -786,9 +1351,24 @@ export async function routeAutonomousCommand(
     };
   }
 
-  // 0a1c. Instant Screen Vision (ANALYZE_CURRENT_SCREEN)
+  // 0a1c. Instant Screen Read / Vision (READ_SCREEN_LOCAL or ANALYZE_CURRENT_SCREEN)
   if (
-    /\b(analyze my screen|analyse my screen|what'?s on my screen|what is on my screen|read my screen|scan my screen|summarize this|summarise this|summarize my screen|help me reply to this|draft a reply to this)\b/i.test(
+    /\b(read my screen|what'?s on my screen|what is on my screen|scan my screen)\b/i.test(input)
+  ) {
+    const honorific = getStoredHonorific();
+    if (!bridge?.getScreenNodesJson) {
+      return {
+        handled: true,
+        reply: `On-screen reading runs natively inside the Android APK with Accessibility enabled, ${formatHonorificLabel(honorific)}.`,
+      };
+    }
+    return {
+      handled: true,
+      reply: buildLocalScreenSummary(bridge.getScreenNodesJson(), honorific),
+    };
+  }
+  if (
+    /\b(analyze my screen|analyse my screen|summarize this|summarise this|summarize my screen|help me reply to this|draft a reply to this)\b/i.test(
       input
     )
   ) {
@@ -853,6 +1433,24 @@ export async function routeAutonomousCommand(
     };
   }
 
+  // 0a1d. Local Camera & Gallery Capture (+ optional WhatsApp photo dispatch)
+  const localCameraPlan = parseLocalCameraCapturePlan(input, getStoredHonorific());
+  if (localCameraPlan) {
+    return {
+      handled: true,
+      relayPlan: localCameraPlan,
+    };
+  }
+
+  // 0a1e. Local Recent Download / Movie File Deletion Prep
+  const localDeletePlan = parseLocalDownloadDeletePlan(input);
+  if (localDeletePlan) {
+    return {
+      handled: true,
+      relayPlan: localDeletePlan,
+    };
+  }
+
   // 0a2. Synthesized WhatsApp Voice Note ("send a voice message to [Contact] saying ...", "tell [Contact] on WhatsApp ...")
   const parsedVoiceNote = parseWhatsAppVoiceNoteCommand(input, getStoredHonorific());
   if (parsedVoiceNote) {
@@ -860,6 +1458,53 @@ export async function routeAutonomousCommand(
     return {
       handled: true,
       relayPlan: buildWhatsAppVoiceNotePlan(parsedVoiceNote, getStoredHonorific()),
+    };
+  }
+
+  // 0a2a. Zero-Cloud Direct WhatsApp & Chained UI Compiler ("open whatsapp search jasikh open the chat type hello and sent", "send hello to jasikh", "message jasikh hello")
+  const parsedDirectWa = parseDirectWhatsAppChainCommand(input);
+  if (parsedDirectWa) {
+    const label = formatHonorificLabel(getStoredHonorific());
+    saveSessionEntities({ lastContactName: parsedDirectWa.contactName });
+    if (bridge?.sendWhatsAppDirect) {
+      const rawRes = bridge.sendWhatsAppDirect(
+        parsedDirectWa.contactName,
+        parsedDirectWa.messageText
+      );
+      if (rawRes && rawRes.trim().startsWith('LOCKED:')) {
+        return { handled: true, reply: rawRes.trim() };
+      }
+      const status = parseActionStatus(
+        rawRes,
+        `Could not open WhatsApp for ${parsedDirectWa.contactName}.`
+      );
+      if (!status.ok) {
+        return { handled: true, reply: status.message };
+      }
+      return {
+        handled: true,
+        reply: `On it, ${label}. Opening WhatsApp to send "${parsedDirectWa.messageText}" to ${parsedDirectWa.contactName}.`,
+      };
+    }
+    if (bridge?.sendWhatsAppText) {
+      const rawRes = bridge.sendWhatsAppText(
+        parsedDirectWa.contactName,
+        parsedDirectWa.messageText
+      );
+      const status = parseActionStatus(
+        rawRes,
+        `Could not open WhatsApp for ${parsedDirectWa.contactName}.`
+      );
+      return {
+        handled: true,
+        reply: status.ok
+          ? `On it, ${label}. Opening WhatsApp to send "${parsedDirectWa.messageText}" to ${parsedDirectWa.contactName}.`
+          : status.message,
+      };
+    }
+    return {
+      handled: true,
+      reply: `Direct WhatsApp automation runs natively inside the Android APK (queued "${parsedDirectWa.messageText}" to ${parsedDirectWa.contactName}), ${label}.`,
     };
   }
 
@@ -1020,7 +1665,17 @@ export async function routeAutonomousCommand(
     };
   }
 
-  // 0a2e. Grouped Call & Notification Catch-Up Summary ("What did I miss?" / "Catch me up" / "Summarize notifications")
+  // 0a2d2. Real Android Alarms & Countdown Timers (with honest execution verification)
+  const parsedAlarmOrTimer = parseAlarmOrTimerCommand(input);
+  if (parsedAlarmOrTimer) {
+    const outcome = executeAlarmOrTimerCommand(parsedAlarmOrTimer, getStoredHonorific());
+    return {
+      handled: true,
+      reply: outcome.reply,
+    };
+  }
+
+  // 0a2e. Grouped Call & Notification Catch-Up Summary — 100% Local Execution
   if (parseCatchUpCommand(input)) {
     const honorific = getStoredHonorific();
     const label = formatHonorificLabel(honorific);
@@ -1046,16 +1701,9 @@ export async function routeAutonomousCommand(
       };
     }
 
-    if (!isDeviceOnline()) {
-      return {
-        handled: true,
-        reply: buildOfflineCatchUpBriefing(payload, honorific),
-      };
-    }
-
     return {
-      handled: false,
-      catchUpRequest: payload,
+      handled: true,
+      reply: buildOfflineCatchUpBriefing(payload, honorific),
     };
   }
 
@@ -1596,22 +2244,31 @@ export async function routeAutonomousCommand(
 
   const isMultiStepOpen =
     input.includes(',') ||
-    /\b(and|then|search|find|play|skip|forward|rewind|seek|scroll|click|tap|type|delete|remove|camera|selfie|photo|picture|pic|snap|capture|shutter|flip|send)\b/i.test(
+    /\b(and|then|search|find|play|skip|forward|rewind|seek|scroll|click|tap|type|delete|remove|camera|selfie|photo|picture|pic|snap|capture|shutter|flip|send|voice|audio|say|saying|tell|speak)\b/i.test(
       input
     );
   const openMatch = !isMultiStepOpen ? input.match(/^(?:open|launch)\s+(.+)$/i) : null;
   if (openMatch && !lower.includes('notifications') && !lower.includes('wifi') && !lower.includes('bluetooth')) {
     const query = openMatch[1].trim().toLowerCase();
-    if (bridge?.getInstalledApps && bridge.launchApp) {
-      const apps = safeParseJson<InstalledAppItem[]>(bridge.getInstalledApps(), []);
-      const match = apps.find((a) => a.name.toLowerCase().includes(query));
-      if (match) {
-        if (bridge.isDeviceLocked?.()) {
-          return { handled: true, reply: 'LOCKED: Please unlock your device first.' };
-        }
-        const ok = bridge.launchApp(match.packageName);
-        return { handled: true, reply: ok ? `Opening ${match.name}.` : `Unable to open ${match.name}.` };
+    const knownPkg = LOCAL_APP_PACKAGES[query];
+    if (bridge?.launchApp) {
+      if (bridge.isDeviceLocked?.()) {
+        return { handled: true, reply: 'LOCKED: Please unlock your device first.' };
       }
+      if (bridge.getInstalledApps) {
+        const apps = safeParseJson<InstalledAppItem[]>(bridge.getInstalledApps(), []);
+        const match = apps.find((a) => a.name.toLowerCase().includes(query));
+        if (match) {
+          const ok = bridge.launchApp(match.packageName);
+          return { handled: true, reply: ok ? `Opening ${match.name}.` : `Unable to open ${match.name}.` };
+        }
+      }
+      if (knownPkg) {
+        const ok = bridge.launchApp(knownPkg.packageName);
+        return { handled: true, reply: ok ? `Opening ${knownPkg.appName}.` : `Unable to open ${knownPkg.appName}.` };
+      }
+    } else if (knownPkg) {
+      return { handled: true, reply: `Opening ${knownPkg.appName} runs natively inside the Android APK.` };
     }
   }
 
@@ -1672,18 +2329,6 @@ export async function routeAutonomousCommand(
     return { handled: true, reply: parseActionStatus(bridge.setSystemSetting('bluetooth_panel', 'open'), 'Unable to open Bluetooth settings.').message };
   }
 
-  const alarmMatch = lower.match(/alarm(?:\s+for|\s+at)?\s+(\d{1,2}):(\d{2})/);
-  if (alarmMatch) {
-    if (!bridge?.setSystemSetting) return { handled: true, reply: 'Setting device alarms runs inside the Android APK.' };
-    return {
-      handled: true,
-      reply: parseActionStatus(
-        bridge.setSystemSetting('alarm', `${alarmMatch[1]}:${alarmMatch[2]}`),
-        'Unable to set alarm.'
-      ).message,
-    };
-  }
-
   // 12. Accessibility Global Navigation & Scroll Pilot
   const globalActions: Array<[RegExp, string, string]> = [
     [/^(?:go home|home screen)$/, 'home', 'Navigating home.'],
@@ -1712,6 +2357,15 @@ export async function routeAutonomousCommand(
     return {
       handled: true,
       reply: parsed.results?.[0]?.message || parsed.error || (parsed.ok ? `Scrolled ${dir}.` : `Unable to scroll ${dir}.`),
+    };
+  }
+
+  // 12b. Multi-step App Open + Search + Click Nth + Seek (100% local deterministic execution)
+  const localAppSearchPlan = parseLocalAppSearchPlan(input);
+  if (localAppSearchPlan) {
+    return {
+      handled: true,
+      relayPlan: localAppSearchPlan,
     };
   }
 
