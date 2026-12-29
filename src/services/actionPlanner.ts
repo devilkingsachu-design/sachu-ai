@@ -1,4 +1,5 @@
 import { callJsonPlanner } from './aiClient';
+import { formatHonorificLabel, getStoredHonorific } from '../config/branding';
 import type {
   ActionPlan,
   ActionStep,
@@ -6,9 +7,15 @@ import type {
   PendingConfirmation,
   PrepareDeleteResult,
   StoredSettings,
+  UserHonorific,
 } from '../types/assistant';
 
 const ALLOWED_STEP_TYPES = new Set<ActionStepType>([
+  'OPEN_APP',
+  'CAPTURE_GALLERY_PHOTO',
+  'CALL_AND_SPEAK_RELAY',
+  'UI_INTERACT',
+  'READ_SCREEN_AND_DECIDE',
   'open_app',
   'tap_search_and_type',
   'click_nth_result',
@@ -18,6 +25,22 @@ const ALLOWED_STEP_TYPES = new Set<ActionStepType>([
   'scroll',
   'wait_ms',
   'prepare_delete_recent_file',
+  'OPEN_CAMERA',
+  'SWITCH_SELFIE',
+  'CAPTURE_PHOTO',
+  'SEND_WHATSAPP_MEDIA',
+]);
+
+const ATOMIC_SEQUENCE_TYPES = new Set<ActionStepType>([
+  'OPEN_APP',
+  'CAPTURE_GALLERY_PHOTO',
+  'CALL_AND_SPEAK_RELAY',
+  'UI_INTERACT',
+  'READ_SCREEN_AND_DECIDE',
+  'OPEN_CAMERA',
+  'SWITCH_SELFIE',
+  'CAPTURE_PHOTO',
+  'SEND_WHATSAPP_MEDIA',
 ]);
 
 const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
@@ -26,22 +49,31 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
     isActionPlan: {
       type: 'BOOLEAN',
       description:
-        'True if the user wants Sachu AI to operate the phone (open apps, search, play/skip videos, tap/type/scroll, or find/delete a downloaded file). False for normal conversation, study help, or general questions.',
+        'True if the user wants Sachu AI to operate the phone (open apps, capture gallery photos/selfies, place speakerphone call-and-speak relays, click/type/scroll/back/home, inspect the screen dynamically, search, play/skip videos, or find/delete a downloaded file). False for pure conversation, study help, or general Q&A.',
     },
     spokenSummary: {
       type: 'STRING',
       description:
-        'One short, natural sentence to speak aloud summarizing what will execute (no markdown or emojis). Empty string if isActionPlan is false.',
+        'One brief, calm, Ultron-style confirmation sentence to speak aloud before executing (no markdown or emojis). Empty string if isActionPlan is false.',
     },
     steps: {
       type: 'ARRAY',
-      description: 'Ordered primitive steps to execute sequentially on Android.',
+      description: 'Ordered atomic actions for executeAutonomousTask.',
       items: {
         type: 'OBJECT',
         properties: {
-          type: {
+          action: {
             type: 'STRING',
             enum: [
+              'OPEN_APP',
+              'CAPTURE_GALLERY_PHOTO',
+              'CALL_AND_SPEAK_RELAY',
+              'UI_INTERACT',
+              'READ_SCREEN_AND_DECIDE',
+              'OPEN_CAMERA',
+              'SWITCH_SELFIE',
+              'CAPTURE_PHOTO',
+              'SEND_WHATSAPP_MEDIA',
               'open_app',
               'tap_search_and_type',
               'click_nth_result',
@@ -53,8 +85,19 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
               'prepare_delete_recent_file',
             ],
           },
+          type: { type: 'STRING' },
           appName: { type: 'STRING' },
           packageName: { type: 'STRING' },
+          lens: { type: 'STRING', enum: ['front', 'back'] },
+          saveToGallery: { type: 'BOOLEAN' },
+          shareToWhatsAppContact: { type: 'STRING' },
+          contactName: { type: 'STRING' },
+          spokenMessage: { type: 'STRING' },
+          intent: { type: 'STRING', enum: ['CLICK', 'TYPE', 'SCROLL', 'BACK', 'HOME'] },
+          targetText: { type: 'STRING' },
+          inputText: { type: 'STRING' },
+          goal: { type: 'STRING' },
+          contact: { type: 'STRING' },
           query: { type: 'STRING' },
           submit: { type: 'BOOLEAN' },
           index: { type: 'INTEGER' },
@@ -65,59 +108,106 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
           category: { type: 'STRING', enum: ['video', 'any'] },
           folder: { type: 'STRING' },
         },
-        required: ['type'],
+        required: ['action'],
       },
     },
   },
   required: ['isActionPlan', 'spokenSummary', 'steps'],
 };
 
-const PLANNER_SYSTEM_PROMPT = `You are the Autonomous Multi-Step Voice Action Planner for SACHU AI on Android.
+function buildPlannerSystemPrompt(honorific: UserHonorific = getStoredHonorific()): string {
+  const label = formatHonorificLabel(honorific);
+  const pronoun = label === "Ma'am" ? 'she' : 'he';
+  return `You are the Universal Autonomous Android Agent Planner for SACHU AI.
 You understand English, Tamil, and Tanglish (Romanized Tamil mixed with English).
+The active user honorific is "${label}" (third-person pronoun: "${pronoun}"). ALWAYS use "${label}" and "${pronoun}" in confirmations and phone call relay scripts.
 
-Decide if the user's request asks to control the Android phone or execute one or more UI/file actions.
-If it is a normal question, tutoring query, explanation, greeting, or conversation, return:
+Decide if the user's request asks to operate the Android device or execute one or more tasks across any app.
+If it is purely conversation, tutoring, explanation, or general Q&A, return:
 { "isActionPlan": false, "spokenSummary": "", "steps": [] }
 
-If it IS a device/app/file action request (including arbitrarily long multi-step commands), break it into an ordered "steps" array using ONLY these primitive actions:
-1. open_app — { type: "open_app", appName: "YouTube", packageName: "com.google.android.youtube" }
+Otherwise, break ANY natural language request into an ordered "steps" array using these atomic actions:
+1. OPEN_APP — { "action": "OPEN_APP", "appName": "YouTube", "packageName": "com.google.android.youtube" }
    Known packages: YouTube=com.google.android.youtube, Chrome=com.android.chrome, WhatsApp=com.whatsapp, Settings=com.android.settings, Maps=com.google.android.apps.maps, Spotify=com.spotify.music, Instagram=com.instagram.android, Telegram=org.telegram.messenger, Gmail=com.google.android.gm, Play Store=com.android.vending.
-2. tap_search_and_type — { type: "tap_search_and_type", query: "...", submit: true }
-3. click_nth_result — { type: "click_nth_result", index: 3 } (1-based index! "first"=1, "second"=2, "third"=3, etc.)
-4. seek_video_seconds — { type: "seek_video_seconds", seconds: 60 } (1 minute=60, 2 minutes=120, 30 seconds=30, rewind 10s=-10)
-5. click_text — { type: "click_text", text: "exact visible button or label" }
-6. type_text — { type: "type_text", text: "text to type into focused input" }
-7. scroll — { type: "scroll", direction: "down" | "up" }
-8. wait_ms — { type: "wait_ms", ms: 1500 }
-9. prepare_delete_recent_file — { type: "prepare_delete_recent_file", category: "video" | "any", folder: "Download" }
-   ALWAYS use prepare_delete_recent_file (never a blind click) whenever the user asks to find/delete a recently downloaded movie, video, or file!
+2. CAPTURE_GALLERY_PHOTO — { "action": "CAPTURE_GALLERY_PHOTO", "lens": "front" | "back", "saveToGallery": true, "shareToWhatsAppContact": "optional name" }
+   ALWAYS prefer CAPTURE_GALLERY_PHOTO when the user wants to take a photo or selfie and save it to Gallery and/or send it on WhatsApp! Use lens="front" for selfies, lens="back" otherwise.
+3. CALL_AND_SPEAK_RELAY — { "action": "CALL_AND_SPEAK_RELAY", "contactName": "Mom", "spokenMessage": "Hello, this is Sachu AI speaking. ${label} wanted me to inform you that ${pronoun} does not want dinner today." }
+   Use whenever the user asks to call someone and tell/inform/relay a message to them aloud! Write spokenMessage calmly, clearly, and politely in the third person introducing yourself as Sachu AI and referring to the user as "${label}" ("${pronoun}").
+4. UI_INTERACT — { "action": "UI_INTERACT", "intent": "CLICK" | "TYPE" | "SCROLL" | "BACK" | "HOME", "targetText": "...", "inputText": "..." }
+5. READ_SCREEN_AND_DECIDE — { "action": "READ_SCREEN_AND_DECIDE", "goal": "concise description of the goal to accomplish on the current app screen" }
+   Use for open-ended, unfamiliar, or multi-screen app tasks where Sachu AI should inspect live screen nodes and decide step-by-step until done!
+6. tap_search_and_type — { "action": "tap_search_and_type", "query": "...", "submit": true }
+7. click_nth_result — { "action": "click_nth_result", "index": 3 } (1-based index)
+8. seek_video_seconds — { "action": "seek_video_seconds", "seconds": 60 } (forward +, rewind -)
+9. wait_ms — { "action": "wait_ms", "ms": 1500 }
+10. prepare_delete_recent_file — { "action": "prepare_delete_recent_file", "category": "video" | "any", "folder": "Download" }
+   ALWAYS use prepare_delete_recent_file (never blind deletion) whenever asked to find/delete a recently downloaded movie/file.
+
+Tone for spokenSummary: calm, crisp, poised Ultron-style confirmation in one short sentence addressing "${label}" (e.g., "Understood, ${label}. Capturing a front-facing photo to your gallery and dispatching it to Mom on WhatsApp." or "Consider it done, ${label}. Calling Amma on speakerphone to deliver your message.").
 
 Examples:
-User: "open YouTube, search rathinamo song, play the third video, and skip 1 minute"
+User: "take a selfie and send it to Mom on WhatsApp"
 -> {
   "isActionPlan": true,
-  "spokenSummary": "Opening YouTube, searching rathinamo song, playing the third video, and skipping 1 minute.",
+  "spokenSummary": "Understood, ${label}. Capturing a selfie to your gallery and forwarding it to Mom on WhatsApp.",
   "steps": [
-    { "type": "open_app", "appName": "YouTube", "packageName": "com.google.android.youtube" },
-    { "type": "tap_search_and_type", "query": "rathinamo song", "submit": true },
-    { "type": "click_nth_result", "index": 3 },
-    { "type": "seek_video_seconds", "seconds": 60 }
+    { "action": "CAPTURE_GALLERY_PHOTO", "lens": "front", "saveToGallery": true, "shareToWhatsAppContact": "Mom" }
   ]
 }
 
-User: "find the movie I recently downloaded and delete it"
+User: "call Mom and tell her I don't want dinner today"
 -> {
   "isActionPlan": true,
-  "spokenSummary": "Checking your Downloads folder for the most recent video before asking for confirmation.",
+  "spokenSummary": "Understood, ${label}. Placing a speakerphone call to Mom and relaying your message once she answers.",
   "steps": [
-    { "type": "prepare_delete_recent_file", "category": "video", "folder": "Download" }
+    { "action": "CALL_AND_SPEAK_RELAY", "contactName": "Mom", "spokenMessage": "Hello, this is Sachu AI speaking. ${label} wanted me to inform you that ${pronoun} does not want dinner today." }
   ]
 }
 
-User: "What is Newton's second law?"
--> { "isActionPlan": false, "spokenSummary": "", "steps": [] }
+User: "open Settings and turn on Dark theme"
+-> {
+  "isActionPlan": true,
+  "spokenSummary": "At once, ${label}. Opening Settings and locating the Dark theme toggle.",
+  "steps": [
+    { "action": "OPEN_APP", "appName": "Settings", "packageName": "com.android.settings" },
+    { "action": "READ_SCREEN_AND_DECIDE", "goal": "Open Display settings and turn on Dark theme." }
+  ]
+}
 
 Always return valid JSON matching the exact schema.`;
+}
+
+const DYNAMIC_DECIDE_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  properties: {
+    done: { type: 'BOOLEAN', description: 'True when the goal is fully accomplished on screen or cannot progress further.' },
+    summary: { type: 'STRING', description: 'Brief calm status message if done is true.' },
+    nextAction: {
+      type: 'OBJECT',
+      properties: {
+        intent: { type: 'STRING', enum: ['CLICK', 'TYPE', 'SCROLL', 'BACK', 'HOME'] },
+        targetText: { type: 'STRING' },
+        inputText: { type: 'STRING' },
+        direction: { type: 'STRING', enum: ['down', 'up'] },
+      },
+    },
+  },
+  required: ['done', 'summary'],
+};
+
+const DYNAMIC_DECIDE_SYSTEM_PROMPT = `You are the live Android Screen Co-Pilot for SACHU AI.
+You receive:
+- The user's goal
+- Previously attempted actions
+- A compact JSON snapshot of visible Accessibility nodes on the current Android screen (text, contentDescription, viewId, clickable, editable, scrollable).
+
+Pick the single best next atomic action to move closer to the goal:
+- CLICK: set targetText to the exact visible text or contentDescription of the button/row to tap.
+- TYPE: set inputText (and optional targetText of the input field label/hint).
+- SCROLL: set direction to "down" or "up".
+- BACK / HOME: navigate back or home if stuck.
+If the goal is complete, return { "done": true, "summary": "..." }.
+Never loop infinitely on the exact same failed action. Return strictly valid JSON.`;
 
 function stripCodeFences(raw: string): string {
   const trimmed = raw.trim();
@@ -131,7 +221,88 @@ function stripCodeFences(raw: string): string {
 }
 
 function normalizeStep(raw: Record<string, unknown>): ActionStep | null {
-  const rawType = String(raw.type ?? raw.action ?? '').trim().toLowerCase() as ActionStepType;
+  const token = String(raw.action ?? raw.type ?? '').trim();
+  const upper = token.toUpperCase();
+  const lower = token.toLowerCase();
+
+  if (upper === 'OPEN_APP') {
+    const appName = typeof raw.appName === 'string' ? raw.appName.trim() : undefined;
+    const packageName = typeof raw.packageName === 'string' ? raw.packageName.trim() : undefined;
+    if (!appName && !packageName) return null;
+    return {
+      type: 'OPEN_APP',
+      action: 'OPEN_APP',
+      ...(appName ? { appName } : {}),
+      ...(packageName ? { packageName } : {}),
+    };
+  }
+
+  if (upper === 'CAPTURE_GALLERY_PHOTO') {
+    const lens: 'front' | 'back' = String(raw.lens ?? 'back').toLowerCase().includes('front') ? 'front' : 'back';
+    const shareToWhatsAppContact = String(raw.shareToWhatsAppContact ?? raw.contact ?? '').trim();
+    return {
+      type: 'CAPTURE_GALLERY_PHOTO',
+      action: 'CAPTURE_GALLERY_PHOTO',
+      lens,
+      saveToGallery: raw.saveToGallery !== false,
+      ...(shareToWhatsAppContact ? { shareToWhatsAppContact } : {}),
+    };
+  }
+
+  if (upper === 'CALL_AND_SPEAK_RELAY') {
+    const contactName = String(raw.contactName ?? raw.contact ?? raw.recipient ?? '').trim();
+    const spokenMessage = String(raw.spokenMessage ?? raw.message ?? raw.text ?? '').trim();
+    if (!contactName || !spokenMessage) return null;
+    return {
+      type: 'CALL_AND_SPEAK_RELAY',
+      action: 'CALL_AND_SPEAK_RELAY',
+      contactName,
+      spokenMessage,
+    };
+  }
+
+  if (upper === 'UI_INTERACT') {
+    const rawIntent = String(raw.intent ?? 'CLICK').trim().toUpperCase();
+    const intent = (['CLICK', 'TYPE', 'SCROLL', 'BACK', 'HOME'].includes(rawIntent)
+      ? rawIntent
+      : 'CLICK') as 'CLICK' | 'TYPE' | 'SCROLL' | 'BACK' | 'HOME';
+    const targetText = typeof raw.targetText === 'string' ? raw.targetText.trim() : undefined;
+    const inputText = typeof raw.inputText === 'string' ? raw.inputText : undefined;
+    const direction = String(raw.direction ?? 'down').toLowerCase() === 'up' ? 'up' : 'down';
+    return {
+      type: 'UI_INTERACT',
+      action: 'UI_INTERACT',
+      intent,
+      ...(targetText ? { targetText } : {}),
+      ...(inputText !== undefined ? { inputText } : {}),
+      ...(intent === 'SCROLL' ? { direction } : {}),
+    };
+  }
+
+  if (upper === 'READ_SCREEN_AND_DECIDE') {
+    const goal = String(raw.goal ?? raw.text ?? raw.query ?? '').trim();
+    if (!goal) return null;
+    return {
+      type: 'READ_SCREEN_AND_DECIDE',
+      action: 'READ_SCREEN_AND_DECIDE',
+      goal,
+    };
+  }
+
+  if (upper === 'OPEN_CAMERA' || upper === 'SWITCH_SELFIE' || upper === 'CAPTURE_PHOTO') {
+    const canonical = upper as ActionStepType;
+    return { type: canonical, action: canonical };
+  }
+  if (upper === 'SEND_WHATSAPP_MEDIA') {
+    const contact = String(raw.contact ?? raw.recipient ?? raw.to ?? raw.name ?? '').trim();
+    return {
+      type: 'SEND_WHATSAPP_MEDIA',
+      action: 'SEND_WHATSAPP_MEDIA',
+      ...(contact ? { contact } : {}),
+    };
+  }
+
+  const rawType = lower as ActionStepType;
   if (!ALLOWED_STEP_TYPES.has(rawType)) return null;
 
   switch (rawType) {
@@ -210,7 +381,7 @@ export async function planCommandWithAI(
 
   const rawJson = await callJsonPlanner({
     settings,
-    systemPrompt: PLANNER_SYSTEM_PROMPT,
+    systemPrompt: buildPlannerSystemPrompt(settings.honorific),
     userPrompt: clean,
     responseSchema: ACTION_PLAN_SCHEMA,
   });
@@ -323,6 +494,61 @@ export function parseOfflineActionPlan(rawInput: string): ActionPlan | null {
     };
   }
 
+  // 1a. Offline speakerphone Call & Speak Relay ("call Mom and tell her I don't want dinner today")
+  const callRelayMatch = input.match(
+    /^(?:call|ring|phone|dial)\s+([a-zA-Z0-9\s.'_-]+?)\s+(?:and|then)\s+(?:tell|inform|say(?:\s+to)?|let)\s+(?:him|her|them|that)?\s*(?:know\s+(?:that\s+)?)?(.+)$/i
+  );
+  if (callRelayMatch) {
+    const contactName = callRelayMatch[1].trim();
+    const rawMsg = callRelayMatch[2].replace(/^(?:him|her|them|that)\s+/i, '').trim();
+    if (contactName && rawMsg) {
+      const label = formatHonorificLabel(getStoredHonorific());
+      const polished = rawMsg.replace(/[.!?]+$/, '');
+      const spokenMessage = `Hello, this is Sachu AI speaking. ${label} wanted me to inform you that ${polished}.`;
+      return {
+        isActionPlan: true,
+        spokenSummary: `Understood, ${label}. Calling ${contactName} on speakerphone to relay your message once answered.`,
+        steps: [
+          {
+            type: 'CALL_AND_SPEAK_RELAY',
+            action: 'CALL_AND_SPEAK_RELAY',
+            contactName,
+            spokenMessage,
+          },
+        ],
+      };
+    }
+  }
+
+  // 1b. Offline camera -> direct gallery capture (+ optional WhatsApp share)
+  const mentionsCamera = /\b(camera|selfie|front camera|back camera|rear camera|photo|picture|pic|snap)\b/.test(lower);
+  const mentionsSelfie = /\b(selfie|front camera|flip(?:\s+camera)?|switch(?:\s+to)?\s+(?:front|selfie))\b/.test(lower);
+  const mentionsCapture = /\b(take|capture|snap|click|shoot)\s+(?:a\s+)?(?:selfie|photo|picture|pic|shot)\b/.test(lower);
+  const waSendMatch = input.match(
+    /(?:send|share)\s+(?:it|this|the\s+(?:photo|picture|pic|selfie|image))?\s*(?:to|with)\s+([a-zA-Z0-9\s.'_-]+?)\s+(?:on|via|in)\s+whatsapp\b/i
+  ) || input.match(
+    /(?:on|via)\s+whatsapp\s+(?:send|share)\s+(?:it|this|the\s+(?:photo|picture|pic|selfie|image))?\s*(?:to|with)\s+([a-zA-Z0-9\s.'_-]+?)$/i
+  );
+
+  if (mentionsCamera && (mentionsSelfie || mentionsCapture || waSendMatch || /\bopen\s+camera\b/.test(lower))) {
+    const lens: 'front' | 'back' = mentionsSelfie ? 'front' : 'back';
+    const contact = waSendMatch?.[1]?.replace(/[.,!?]+$/, '').trim();
+    const step: ActionStep = {
+      type: 'CAPTURE_GALLERY_PHOTO',
+      action: 'CAPTURE_GALLERY_PHOTO',
+      lens,
+      saveToGallery: true,
+      ...(contact ? { shareToWhatsAppContact: contact } : {}),
+    };
+    return {
+      isActionPlan: true,
+      spokenSummary: contact
+        ? `Understood. Capturing a ${lens} photo to your gallery and sending it to ${contact} on WhatsApp.`
+        : `Understood. Capturing a ${lens} photo directly to your gallery.`,
+      steps: [step],
+    };
+  }
+
   // 2. Multi-step app open + search (+ optional N-th result + optional seek)
   const openSearchMatch = input.match(
     /(?:open|launch)\s+([a-zA-Z0-9\s]+?)\s*(?:,|and|then)\s*(?:search(?:\s+for)?|find)\s+(.+?)(?:\s*(?:,|and|then)\s*(?:play|open|click|skip|forward|rewind|seek).*|$)/i
@@ -375,15 +601,15 @@ export function parseOfflineActionPlan(rawInput: string): ActionPlan | null {
 
 /**
  * Lightweight hint check so typed messages only invoke the planner call when they look
- * like a device/app/media/file command (while all mic/voice commands always go through the planner).
+ * like a device/app/media/file/call command (while all mic/voice commands always go through the planner).
  */
 export function looksLikeActionCommand(text: string): boolean {
   const lower = text.toLowerCase();
   return (
-    /\b(open|launch|search|find|play|skip|forward|rewind|seek|scroll|click|tap|press|type|delete|remove|download|downloaded|movie|video|youtube|chrome|whatsapp|instagram|spotify|telegram|gmail|settings|maps)\b/.test(
+    /\b(open|launch|search|find|play|skip|forward|rewind|seek|scroll|click|tap|press|type|delete|remove|download|downloaded|movie|video|youtube|chrome|whatsapp|instagram|spotify|telegram|gmail|settings|maps|camera|selfie|photo|picture|pic|snap|capture|shutter|flip|send|call|ring|dial|phone|inform|tell|gallery|back|home|screen)\b/.test(
       lower
     ) ||
-    /\b(thedu|odura|podu|pannu|click pannu|delete pannu|play pannu|open pannu)\b/.test(lower)
+    /\b(thedu|odura|podu|pannu|click pannu|delete pannu|play pannu|open pannu|photo edu|selfie edu|anuppu|call pannu|sollu)\b/.test(lower)
   );
 }
 
@@ -451,16 +677,115 @@ export function buildDeleteConfirmationFromResult(res: PrepareDeleteResult): Act
   };
 }
 
+function serializeStepsForBridge(steps: ActionStep[]): Array<Record<string, unknown>> {
+  return steps.map((step) => {
+    if (ATOMIC_SEQUENCE_TYPES.has(step.type)) {
+      const payload: Record<string, unknown> = { action: step.type };
+      if (step.appName) payload.appName = step.appName;
+      if (step.packageName) payload.packageName = step.packageName;
+      if (step.lens) payload.lens = step.lens;
+      if (step.saveToGallery !== undefined) payload.saveToGallery = step.saveToGallery;
+      if (step.shareToWhatsAppContact) payload.shareToWhatsAppContact = step.shareToWhatsAppContact;
+      if (step.contactName) payload.contactName = step.contactName;
+      if (step.spokenMessage) payload.spokenMessage = step.spokenMessage;
+      if (step.intent) payload.intent = step.intent;
+      if (step.targetText) payload.targetText = step.targetText;
+      if (step.inputText !== undefined) payload.inputText = step.inputText;
+      if (step.direction) payload.direction = step.direction;
+      if (step.goal) payload.goal = step.goal;
+      if (step.contact) payload.contact = step.contact;
+      return payload;
+    }
+    return { ...step, action: step.action ?? step.type };
+  });
+}
+
 /**
- * Executes a planned ActionPlan through window.AndroidBridge.executeActionPlan (or
- * prepareDeleteRecentFile for single-step file deletion confirmation gates).
+ * Dynamic Screen Co-Pilot loop: iteratively inspects live Accessibility nodes via
+ * `AndroidBridge.getScreenNodesJson()`, asks Gemini for the next UI action, and executes it
+ * via `AndroidBridge.performDynamicAction()` until the goal completes or max steps reached.
+ */
+export async function runDynamicScreenLoop(
+  goal: string,
+  settings: StoredSettings,
+  onProgress?: (msg: string) => void
+): Promise<string> {
+  const bridge = window.AndroidBridge;
+  if (!bridge?.getScreenNodesJson || !bridge?.performDynamicAction) {
+    return 'Dynamic screen inspection requires the updated Android APK with Accessibility enabled.';
+  }
+
+  const history: string[] = [];
+  const maxSteps = 8;
+
+  for (let i = 0; i < maxSteps; i++) {
+    const nodesJson = bridge.getScreenNodesJson();
+    if (!nodesJson || nodesJson.includes('"ok":false')) {
+      return 'Unable to read active screen elements. Confirm Accessibility Service is enabled.';
+    }
+
+    const userPrompt = JSON.stringify({
+      goal,
+      step: i + 1,
+      history,
+      screenNodes: safeParse<unknown>(nodesJson, {}),
+    });
+
+    let rawDecision: string;
+    try {
+      rawDecision = await callJsonPlanner({
+        settings,
+        systemPrompt: DYNAMIC_DECIDE_SYSTEM_PROMPT,
+        userPrompt,
+        responseSchema: DYNAMIC_DECIDE_SCHEMA,
+      });
+    } catch (err) {
+      return err instanceof Error ? err.message : 'Screen co-pilot decision failed.';
+    }
+
+    const decision = safeParse<{
+      done?: boolean;
+      summary?: string;
+      nextAction?: {
+        intent?: string;
+        targetText?: string;
+        inputText?: string;
+        direction?: string;
+      };
+    }>(stripCodeFences(rawDecision), { done: true, summary: 'Could not parse next UI step.' });
+
+    if (decision.done || !decision.nextAction?.intent) {
+      return decision.summary?.trim() || `Completed goal: ${goal}`;
+    }
+
+    const actionJson = JSON.stringify(decision.nextAction);
+    const execRes = safeParse<{ ok?: boolean; message?: string }>(
+      bridge.performDynamicAction(actionJson),
+      { ok: false, message: 'Dynamic action failed.' }
+    );
+    const desc = `${decision.nextAction.intent}${decision.nextAction.targetText ? ` "${decision.nextAction.targetText}"` : ''} -> ${execRes.ok ? 'OK' : execRes.message}`;
+    history.push(desc);
+    onProgress?.(execRes.message || `Step ${i + 1}: ${decision.nextAction.intent}`);
+
+    await new Promise((resolve) => window.setTimeout(resolve, 1300));
+  }
+
+  return `Reached maximum dynamic steps while attempting: ${goal}.`;
+}
+
+/**
+ * Executes a planned ActionPlan through window.AndroidBridge.executeAutonomousTask (with
+ * fallback to executeSequence / executeActionPlan on older APKs).
  */
 export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOutcome {
   const bridge = window.AndroidBridge;
 
   if (!bridge) {
     const previewSteps = plan.steps
-      .map((s, idx) => `${idx + 1}. ${s.type}${s.appName ? ` (${s.appName})` : ''}${s.query ? ` ("${s.query}")` : ''}${s.index ? ` (#${s.index})` : ''}${s.seconds ? ` (${s.seconds}s)` : ''}`)
+      .map(
+        (s, idx) =>
+          `${idx + 1}. ${s.type}${s.contactName ? ` (${s.contactName})` : ''}${s.shareToWhatsAppContact ? ` -> WhatsApp:${s.shareToWhatsAppContact}` : ''}${s.lens ? ` [${s.lens}]` : ''}${s.contact ? ` (${s.contact})` : ''}${s.appName ? ` (${s.appName})` : ''}${s.goal ? ` ("${s.goal}")` : ''}${s.query ? ` ("${s.query}")` : ''}${s.index ? ` (#${s.index})` : ''}${s.seconds ? ` (${s.seconds}s)` : ''}`
+      )
       .join(' · ');
     return {
       spokenReply: `${plan.spokenSummary} Install the Android APK with Accessibility enabled to run these steps automatically: ${previewSteps}`,
@@ -483,14 +808,16 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
     }
   }
 
-  if (!bridge.executeActionPlan) {
+  const executor = bridge.executeAutonomousTask ?? bridge.executeSequence ?? bridge.executeActionPlan;
+  if (!executor) {
     return {
       spokenReply:
-        'Update your Android APK wrapper to enable executeActionPlan for multi-step autonomous voice actions.',
+        'Update your Android APK wrapper to enable executeAutonomousTask for universal autonomous actions.',
     };
   }
 
-  const raw = bridge.executeActionPlan(JSON.stringify(plan.steps));
+  const serializedJson = JSON.stringify(serializeStepsForBridge(plan.steps));
+  const raw = executor.call(bridge, serializedJson);
   if (raw && raw.trim().startsWith('LOCKED:')) {
     return { spokenReply: raw.trim(), awaitingVerbalDelete: false };
   }
@@ -510,20 +837,21 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
     if (res.missingPermissions?.includes('Accessibility Service')) {
       return {
         spokenReply:
+          res.speak ||
           res.message ||
           'Accessibility Service is not enabled. Enable Sachu AI in Accessibility settings first.',
         pendingConfirmation: {
           id: `perm-a11y-${Date.now()}`,
           kind: 'open_permission_settings',
           title: 'Accessibility Service Required',
-          description: 'Enable Sachu AI in Android Accessibility settings to execute multi-step commands.',
+          description: 'Enable Sachu AI in Android Accessibility settings to execute autonomous multi-step commands.',
           confirmLabel: 'OPEN ACCESSIBILITY',
           payload: { target: 'accessibility' },
         },
       };
     }
     return {
-      spokenReply: res.message || 'Could not start the autonomous action plan.',
+      spokenReply: res.speak || res.message || 'Could not start the autonomous task plan.',
     };
   }
 

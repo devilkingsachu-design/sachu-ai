@@ -24,6 +24,7 @@ export const BRANDING = {
 export const STORAGE_KEYS = {
   GEMINI_API_KEY: 'user_gemini_api_key',
   OPENROUTER_API_KEY: 'user_openrouter_api_key',
+  ELEVENLABS_API_KEY: 'sachu_elevenlabs_api_key',
   USER_HONORIFIC: 'user_honorific',
   PRIMARY_PROVIDER: 'sachu_primary_provider',
   GEMINI_MODEL: 'sachu_gemini_model',
@@ -32,20 +33,38 @@ export const STORAGE_KEYS = {
   MANUAL_STEPS: 'sachu_manual_steps',
 } as const;
 
+export const ELEVENLABS_VOICES = {
+  sir: 'C6J5avpvCt5D3XfSKeaC', // Male — Ancient Beast
+  "ma'am": 'weA4Q36twV5kwSaTEL0Q', // Female
+} as const;
+
+export const ELEVENLABS_MODELS = ['eleven_flash_v2_5', 'eleven_turbo_v2_5'] as const;
+
+export function getVoiceIdForHonorific(honorific: 'sir' | "ma'am"): string {
+  return honorific === "ma'am" ? ELEVENLABS_VOICES["ma'am"] : ELEVENLABS_VOICES.sir;
+}
+
+export function formatHonorificLabel(honorific: 'sir' | "ma'am"): 'Sir' | "Ma'am" {
+  return honorific === "ma'am" ? "Ma'am" : 'Sir';
+}
+
 export function getStoredHonorific(): 'sir' | "ma'am" {
   try {
-    return localStorage.getItem(STORAGE_KEYS.USER_HONORIFIC) === "ma'am" ? "ma'am" : 'sir';
+    const raw = (localStorage.getItem(STORAGE_KEYS.USER_HONORIFIC) ?? '').trim().toLowerCase();
+    return raw === "ma'am" || raw === 'maam' || raw === 'madam' ? "ma'am" : 'sir';
   } catch {
     return 'sir';
   }
 }
 
 export function getGreetingMessage(honorific: 'sir' | "ma'am" = getStoredHonorific()): string {
-  return `Sachu Evo core online. How may I serve you, ${honorific}?`;
+  return `Sachu Evo core online. How may I serve you, ${formatHonorificLabel(honorific)}?`;
 }
 
 export function buildSystemPrompt(honorific: 'sir' | "ma'am" = getStoredHonorific()): string {
-  return `${BRANDING.SYSTEM_PROMPT} Always address the user respectfully as "${honorific}" in your responses (matching a refined JARVIS/Sachu AI assistant style).`;
+  const label = formatHonorificLabel(honorific);
+  const pronoun = label === "Ma'am" ? 'she' : 'he';
+  return `${BRANDING.SYSTEM_PROMPT} Always address the user respectfully as "${label}" in your responses (matching a refined JARVIS/Sachu AI assistant style). When speaking on the user's behalf in phone call relays or third-person scripts, say "${label}" and use the pronoun "${pronoun}" (for example: "Hello, this is Sachu AI speaking. ${label} wanted me to inform you that ${pronoun} ...").`;
 }
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';

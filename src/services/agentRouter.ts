@@ -12,6 +12,7 @@ import type {
 export interface AgentRouteResult {
   handled: boolean;
   reply?: string;
+  honorificChanged?: 'sir' | "ma'am";
   pendingConfirmation?: PendingConfirmation;
   /** True when waiting for verbal "Permission granted" / "Confirm delete" confirmation. */
   awaitingVerbalDelete?: boolean;
@@ -242,8 +243,32 @@ export async function routeAutonomousCommand(
 
   if (!input) return { handled: false };
 
-  // 0. Verbal Permission & Confirmation Gate for pending recent file deletion
+  // 0. Automatic Honorific & Linked ElevenLabs Voice Switch ("Sir" <-> "Ma'am")
   const normalizedConfirm = lower.replace(/[.,!?]/g, '').trim();
+  if (
+    /\b(call me sir|switch to sir|address me as sir|use male voice|switch to male voice|male voice)\b/.test(
+      normalizedConfirm
+    )
+  ) {
+    return {
+      handled: true,
+      honorificChanged: 'sir',
+      reply: 'Understood, Sir. Switching to my male voice profile.',
+    };
+  }
+  if (
+    /\b(call me ma'?am|call me madam|switch to ma'?am|switch to madam|address me as ma'?am|address me as madam|use female voice|switch to female voice|female voice)\b/.test(
+      normalizedConfirm
+    )
+  ) {
+    return {
+      handled: true,
+      honorificChanged: "ma'am",
+      reply: "Understood, Ma'am. Switching to my female voice profile.",
+    };
+  }
+
+  // 0a. Verbal Permission & Confirmation Gate for pending recent file deletion
   const isVerbalConfirmDelete =
     normalizedConfirm === 'permission granted' ||
     normalizedConfirm === 'confirm delete' ||
@@ -758,7 +783,7 @@ export async function routeAutonomousCommand(
 
   const isMultiStepOpen =
     input.includes(',') ||
-    /\b(and|then|search|find|play|skip|forward|rewind|seek|scroll|click|tap|type|delete|remove)\b/i.test(
+    /\b(and|then|search|find|play|skip|forward|rewind|seek|scroll|click|tap|type|delete|remove|camera|selfie|photo|picture|pic|snap|capture|shutter|flip|send)\b/i.test(
       input
     );
   const openMatch = !isMultiStepOpen ? input.match(/^(?:open|launch)\s+(.+)$/i) : null;

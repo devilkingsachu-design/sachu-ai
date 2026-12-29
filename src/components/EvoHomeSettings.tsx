@@ -11,7 +11,7 @@ import {
   SunMedium,
   Trash2,
 } from 'lucide-react';
-import { BRANDING, GEMINI_MODELS } from '../config/branding';
+import { BRANDING, GEMINI_MODELS, getVoiceIdForHonorific } from '../config/branding';
 import { validateApiKey } from '../services/aiClient';
 import type { AIProvider, GeminiModelId, StoredSettings, UserHonorific } from '../types/assistant';
 import { PermissionHub } from './PermissionHub';
@@ -39,6 +39,7 @@ export function EvoHomeSettings({
   const [activeTab, setActiveTab] = useState<'devices' | 'settings'>('settings');
   const [showGeminiKey, setShowGeminiKey] = useState(false);
   const [showOpenRouterKey, setShowOpenRouterKey] = useState(false);
+  const [showElevenLabsKey, setShowElevenLabsKey] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
@@ -310,17 +311,19 @@ export function EvoHomeSettings({
               </div>
             </section>
 
-            {/* c4) USER PROFILE HONORIFIC */}
+            {/* c4) USER PROFILE HONORIFIC & LINKED VOICE */}
             <section className="rounded-2xl border border-white/10 bg-[#0E1218] p-5">
               <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
                 USER PROFILE HONORIFIC
               </h2>
               <p className="mt-1 text-xs text-slate-400">
-                Choose how {BRANDING.ASSISTANT_FULL_NAME} addresses you in greetings and replies.
+                Choose how {BRANDING.ASSISTANT_FULL_NAME} addresses you. Switching honorific automatically updates the active ElevenLabs voice for replies and phone call relays.
               </p>
               <div className="mt-3.5 grid grid-cols-2 gap-3">
                 {(['sir', "ma'am"] as UserHonorific[]).map((option) => {
                   const selected = settings.honorific === option;
+                  const voiceLabel =
+                    option === 'sir' ? 'Male · Ancient Beast' : 'Female · ElevenLabs';
                   return (
                     <button
                       key={option}
@@ -329,20 +332,31 @@ export function EvoHomeSettings({
                       onClick={() => {
                         onUpdateSettings({ honorific: option });
                         onNotice(
-                          `Sachu AI will now address you as "${option === 'sir' ? 'Sir' : "Ma'am"}".`
+                          option === 'sir'
+                            ? 'Switched to "Sir" — Male ElevenLabs voice active.'
+                            : 'Switched to "Ma\'am" — Female ElevenLabs voice active.'
                         );
                       }}
-                      className={`h-11 cursor-pointer rounded-xl border px-3 text-xs font-medium transition-colors ${
+                      className={`flex h-14 cursor-pointer flex-col items-center justify-center rounded-xl border px-3 transition-colors ${
                         selected
                           ? 'border-cyan-200/80 bg-cyan-400/20 text-cyan-100'
                           : 'border-white/15 bg-black/50 text-slate-300 hover:border-white/30'
                       }`}
                     >
-                      {option === 'sir' ? 'Sir' : "Ma'am"}
+                      <span className="text-xs font-semibold">
+                        {option === 'sir' ? 'Sir' : "Ma'am"}
+                      </span>
+                      <span className="mt-0.5 text-[10px] opacity-80">{voiceLabel}</span>
                     </button>
                   );
                 })}
               </div>
+              <p className="mt-3 text-[11px] text-slate-400">
+                Active Voice ID:{' '}
+                <span className="font-mono text-cyan-200/90">
+                  {getVoiceIdForHonorific(settings.honorific)}
+                </span>
+              </p>
             </section>
 
             {/* d) PRIMARY AI PROVIDER */}
@@ -446,6 +460,40 @@ export function EvoHomeSettings({
                     {showOpenRouterKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
                 </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="settings-elevenlabs-key"
+                  className="mb-2 block text-[11px] font-semibold tracking-[0.16em] text-cyan-200"
+                >
+                  ELEVENLABS API KEY (VOICE &amp; CALL RELAY)
+                </label>
+                <div className="relative">
+                  <input
+                    id="settings-elevenlabs-key"
+                    type={showElevenLabsKey ? 'text' : 'password'}
+                    value={settings.elevenLabsApiKey}
+                    onChange={(e) => {
+                      onUpdateSettings({ elevenLabsApiKey: e.target.value });
+                    }}
+                    placeholder="Paste your ElevenLabs API key…"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="h-11 w-full rounded-xl border border-white/15 bg-black/60 pr-11 pl-4 text-sm text-white placeholder:text-slate-500 focus:border-cyan-300/60 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowElevenLabsKey((v) => !v)}
+                    aria-label={showElevenLabsKey ? 'Hide ElevenLabs API key' : 'Show ElevenLabs API key'}
+                    className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-slate-400 hover:text-white"
+                  >
+                    {showElevenLabsKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+                <p className="mt-1.5 text-[11px] text-slate-400">
+                  Stored locally and synced to Android for speakerphone call relays. Falls back to device voice if blank or offline.
+                </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5 pt-1">

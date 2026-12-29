@@ -1,9 +1,18 @@
 /**
- * Real-time browser voice engine:
+ * Real-time browser & hybrid voice engine:
  * - Microphone level telemetry via Web Audio API AnalyserNode
- * - Speech recognition via Web Speech API (SpeechRecognition / webkitSpeechRecognition)
- * - Spoken responses via SpeechSynthesis TTS with dynamic speech-reactive orb telemetry
+ * - Speech recognition via native Android SpeechRecognizer or Web Speech API
+ * - Spoken responses via ElevenLabs TTS (decoded into Web Audio AnalyserNode for
+ *   real-time 3D hologram audio sync) with clean fallback to native Android TTS
+ *   or browser SpeechSynthesis.
  */
+
+import {
+  ELEVENLABS_MODELS,
+  getStoredHonorific,
+  getVoiceIdForHonorific,
+} from '../config/branding';
+import type { UserHonorific } from '../types/assistant';
 
 export interface VoiceAudioTelemetry {
   /** Normalized AI speech energy [0..1] */
@@ -57,25 +66,72 @@ export class SachuVoiceEngine {
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private bins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(128));
 
+  // ElevenLabs Web Audio playback & real-time hologram sync
+  private speakAudioCtx: AudioContext | null = null;
+  private speakAnalyser: AnalyserNode | null = null;
+  private speakSource: AudioBufferSourceNode | null = null;
+  private speakBins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(128));
+  private speakAbortController: AbortController | null = null;
+  private speakRunId = 0;
+
+  private elevenLabsApiKey = '';
+  private honorific: UserHonorific = getStoredHonorific();
+  private activeVoiceId = getVoiceIdForHonorific(this.honorific);
+
   private isListening = false;
   private usingNativeRecognition = false;
   private isSpeaking = false;
+  private usingElevenLabsAudio = false;
   private muted = false;
   private speakStartMs = 0;
   private speakWordPulse = 0;
   private nativeTtsPollTimer: number | null = null;
 
+  setVoiceConfig(config: { apiKey?: string; honorific?: UserHonorific }): void {
+    if (config.apiKey !== undefined) {
+      this.elevenLabsApiKey = config.apiKey.trim();
+    }
+    if (config.honorific !== undefined) {
+      this.honorific = config.honorific === "ma'am" ? "ma'am" : 'sir';
+      this.activeVoiceId = getVoiceIdForHonorific(this.honorific);
+    }
+  }
+
   /**
-   * Samples live Web Audio API AnalyserNode (when listening) and rhythmic
-   * syllable cadence (when SpeechSynthesis TTS is speaking) with zero allocations.
+   * Samples live Web Audio API AnalyserNode (real ElevenLabs audio when speaking,
+   * real mic spectrum when listening) and falls back to rhythmic cadence only for
+   * native/browser SpeechSynthesis with zero allocations.
    */
   sampleTelemetry(out: VoiceAudioTelemetry): void {
     out.active = this.isListening || this.isSpeaking;
     out.isSpeaking = this.isSpeaking;
 
     if (this.isSpeaking && !this.muted) {
+      if (this.usingElevenLabsAudio && this.speakAnalyser) {
+        this.speakAnalyser.getByteFrequencyData(this.speakBins);
+        const len = this.speakBins.length;
+        const bassEnd = Math.max(1, Math.floor(len * 0.18));
+        const trebleStart = Math.floor(len * 0.45);
+        let sum = 0;
+        let bassSum = 0;
+        let trebleSum = 0;
+        for (let i = 0; i < len; i++) {
+          const v = this.speakBins[i] / 255;
+          sum += v;
+          if (i < bassEnd) bassSum += v;
+          if (i >= trebleStart) trebleSum += v;
+        }
+        const level = Math.min(1, (sum / len) * 2.8);
+        const bass = Math.min(1, (bassSum / bassEnd) * 2.2);
+        const treble = Math.min(1, (trebleSum / Math.max(1, len - trebleStart)) * 3.0);
+        out.speakLevel = level;
+        out.speakBass = bass;
+        out.speakTreble = treble;
+        out.listenLevel = 0;
+        return;
+      }
+
       const t = (performance.now() - this.speakStartMs) * 0.001;
-      // Smooth multi-harmonic vocal envelope reflecting active SpeechSynthesis cadence
       const env =
         0.52 +
         0.24 * Math.sin(t * 7.8) +
@@ -103,7 +159,6 @@ export class SachuVoiceEngine {
       }
       out.listenLevel = Math.min(1, (sum / len) * 3.0);
     } else if (this.isListening) {
-      // Gentle subtle pulse while native Android SpeechRecognizer handles mic hardware directly
       const t = performance.now() * 0.004;
       out.listenLevel = 0.22 + 0.1 * Math.sin(t);
     } else {
@@ -196,7 +251,6 @@ export class SachuVoiceEngine {
       return false;
     }
 
-    // Start Web Audio API AnalyserNode for real-time mic hologram sync (optional best-effort)
     try {
       if (navigator.mediaDevices?.getUserMedia) {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -333,25 +387,164 @@ export class SachuVoiceEngine {
     }
   }
 
-  speak(
-    text: string,
+  private cleanupSpeakAudio(): void {
+    this.usingElevenLabsAudio = false;
+    if (this.speakSource) {
+      try {
+        this.speakSource.onended = null;
+        this.speakSource.stop();
+      } catch {
+        // already stopped
+      }
+      try {
+        this.speakSource.disconnect();
+      } catch {
+        // ignore
+      }
+      this.speakSource = null;
+    }
+    if (this.speakAnalyser) {
+      try {
+        this.speakAnalyser.disconnect();
+      } catch {
+        // ignore
+      }
+      this.speakAnalyser = null;
+    }
+    if (this.speakAudioCtx) {
+      void this.speakAudioCtx.close().catch(() => {});
+      this.speakAudioCtx = null;
+    }
+  }
+
+  private canUseNetwork(): boolean {
+    if (typeof navigator !== 'undefined' && navigator.onLine === true) return true;
+    try {
+      return window.AndroidBridge?.isNetworkAvailable?.() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async playElevenLabsAudio(
+    cleaned: string,
+    runId: number,
+    callbacks: { onStart?: () => void; onEnd?: () => void }
+  ): Promise<boolean> {
+    const apiKey = this.elevenLabsApiKey.trim();
+    if (!apiKey || !this.canUseNetwork()) return false;
+
+    const voiceId = this.activeVoiceId || getVoiceIdForHonorific(this.honorific);
+    const controller = new AbortController();
+    this.speakAbortController = controller;
+
+    let audioBytes: ArrayBuffer | null = null;
+
+    for (const modelId of ELEVENLABS_MODELS) {
+      if (runId !== this.speakRunId || this.muted) return true;
+      try {
+        const res = await fetch(
+          `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+          {
+            method: 'POST',
+            headers: {
+              'xi-api-key': apiKey,
+              Accept: 'audio/mpeg',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              text: cleaned,
+              model_id: modelId,
+              voice_settings: {
+                stability: 0.45,
+                similarity_boost: 0.8,
+              },
+            }),
+            signal: controller.signal,
+          }
+        );
+
+        if (res.ok) {
+          audioBytes = await res.arrayBuffer();
+          break;
+        }
+        // Auth/quota errors won't succeed on fallback model
+        if (res.status === 401 || res.status === 402 || res.status === 429) {
+          break;
+        }
+      } catch {
+        if (controller.signal.aborted || runId !== this.speakRunId) {
+          return true;
+        }
+      }
+    }
+
+    if (this.speakAbortController === controller) {
+      this.speakAbortController = null;
+    }
+
+    if (runId !== this.speakRunId || this.muted) return true;
+    if (!audioBytes || audioBytes.byteLength === 0) return false;
+
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      if (runId !== this.speakRunId || this.muted) {
+        void ctx.close().catch(() => {});
+        return true;
+      }
+
+      const decoded = await ctx.decodeAudioData(audioBytes.slice(0));
+      if (runId !== this.speakRunId || this.muted) {
+        void ctx.close().catch(() => {});
+        return true;
+      }
+
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.68;
+
+      const source = ctx.createBufferSource();
+      source.buffer = decoded;
+      source.connect(analyser);
+      analyser.connect(ctx.destination);
+
+      this.speakAudioCtx = ctx;
+      this.speakAnalyser = analyser;
+      this.speakSource = source;
+      this.speakBins = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      this.usingElevenLabsAudio = true;
+      this.isSpeaking = true;
+      this.speakStartMs = performance.now();
+
+      source.onended = () => {
+        if (runId !== this.speakRunId) return;
+        this.isSpeaking = false;
+        this.cleanupSpeakAudio();
+        callbacks.onEnd?.();
+      };
+
+      callbacks.onStart?.();
+      source.start(0);
+      return true;
+    } catch {
+      this.cleanupSpeakAudio();
+      return false;
+    }
+  }
+
+  private speakFallbackTts(
+    cleaned: string,
     callbacks: { onStart?: () => void; onEnd?: () => void }
   ): void {
-    if (this.muted || typeof window === 'undefined') {
-      callbacks.onEnd?.();
-      return;
-    }
-
-    this.stopSpeaking();
-
-    const cleaned = text.replace(/[*_`#>\[\]]/g, '').trim();
-    if (!cleaned) {
-      callbacks.onEnd?.();
-      return;
-    }
-
-    // Prefer native Android TextToSpeech inside the compiled APK for guaranteed deep voice output
+    // Prefer native Android TextToSpeech inside the compiled APK
     if (typeof window.AndroidBridge?.speak === 'function') {
+      this.usingElevenLabsAudio = false;
       this.isSpeaking = true;
       this.speakStartMs = performance.now();
       this.speakWordPulse = 0.8;
@@ -409,21 +602,28 @@ export class SachuVoiceEngine {
 
     const utterance = new SpeechSynthesisUtterance(cleaned);
     utterance.rate = 0.95;
-    utterance.pitch = 0.85;
+    utterance.pitch = this.honorific === "ma'am" ? 1.06 : 0.8;
     utterance.volume = 1.0;
 
-    // Detect Tamil script vs English/Tanglish and prefer a deep, calm, authoritative voice
     const isTamilScript = /[\u0B80-\u0BFF]/.test(cleaned);
     const voices = window.speechSynthesis.getVoices();
     const preferred = isTamilScript
       ? voices.find((v) => v.lang.toLowerCase().startsWith('ta-in')) ||
         voices.find((v) => v.lang.toLowerCase().startsWith('ta'))
-      : voices.find((v) =>
-          /Google UK English Male|Daniel|Arthur|George|Brian|Ryan|Alex|David|Guy/i.test(v.name)
-        ) ||
-        voices.find((v) => v.lang.startsWith('en-GB')) ||
-        voices.find((v) => v.lang.startsWith('en-IN')) ||
-        voices.find((v) => v.lang.startsWith('en'));
+      : this.honorific === "ma'am"
+        ? voices.find((v) =>
+            /Google UK English Female|Samantha|Victoria|Karen|Moira|Zira|Aria|Jenny/i.test(v.name)
+          ) ||
+          voices.find((v) => v.lang.startsWith('en-GB')) ||
+          voices.find((v) => v.lang.startsWith('en-IN')) ||
+          voices.find((v) => v.lang.startsWith('en'))
+        : voices.find((v) =>
+            /Google UK English Male|Daniel|Arthur|George|Brian|Ryan|Alex|David|Guy/i.test(v.name)
+          ) ||
+          voices.find((v) => v.lang.startsWith('en-GB')) ||
+          voices.find((v) => v.lang.startsWith('en-IN')) ||
+          voices.find((v) => v.lang.startsWith('en'));
+
     if (preferred) {
       utterance.voice = preferred;
       utterance.lang = preferred.lang;
@@ -432,6 +632,7 @@ export class SachuVoiceEngine {
     }
 
     utterance.onstart = () => {
+      this.usingElevenLabsAudio = false;
       this.isSpeaking = true;
       this.speakStartMs = performance.now();
       this.speakWordPulse = 0.7;
@@ -454,9 +655,50 @@ export class SachuVoiceEngine {
     window.speechSynthesis.speak(utterance);
   }
 
+  speak(
+    text: string,
+    callbacks: { onStart?: () => void; onEnd?: () => void }
+  ): void {
+    if (this.muted || typeof window === 'undefined') {
+      callbacks.onEnd?.();
+      return;
+    }
+
+    this.stopSpeaking();
+
+    const cleaned = text.replace(/[*_`#>\[\]]/g, '').trim();
+    if (!cleaned) {
+      callbacks.onEnd?.();
+      return;
+    }
+
+    const runId = ++this.speakRunId;
+
+    if (this.elevenLabsApiKey.trim() && this.canUseNetwork()) {
+      callbacks.onStart?.();
+      void this.playElevenLabsAudio(cleaned, runId, callbacks).then((handled) => {
+        if (handled || runId !== this.speakRunId || this.muted) return;
+        this.speakFallbackTts(cleaned, callbacks);
+      });
+      return;
+    }
+
+    this.speakFallbackTts(cleaned, callbacks);
+  }
+
   stopSpeaking(): void {
+    this.speakRunId += 1;
     this.isSpeaking = false;
     this.speakWordPulse = 0;
+    if (this.speakAbortController) {
+      try {
+        this.speakAbortController.abort();
+      } catch {
+        // ignore abort race
+      }
+      this.speakAbortController = null;
+    }
+    this.cleanupSpeakAudio();
     if (this.nativeTtsPollTimer !== null) {
       window.clearInterval(this.nativeTtsPollTimer);
       this.nativeTtsPollTimer = null;

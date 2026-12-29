@@ -146,32 +146,6 @@ export function mountEnergyCoreScene(
   coreRoot.add(rings.group);
   scene.add(particles.group);
 
-  // Dead silhouette shown exclusively when Master Power is OFF (#16181d, opacity 0.2, zero glow/animation)
-  const deadSilhouetteGroup = new THREE.Group();
-  deadSilhouetteGroup.visible = false;
-  const deadSphereGeo = new THREE.SphereGeometry(0.95, 48, 36);
-  const deadSphereMat = new THREE.MeshBasicMaterial({
-    color: 0x16181d,
-    transparent: true,
-    opacity: 0.2,
-    depthWrite: false,
-  });
-  const deadSphere = new THREE.Mesh(deadSphereGeo, deadSphereMat);
-  deadSilhouetteGroup.add(deadSphere);
-
-  const deadRingGeo = new THREE.RingGeometry(1.18, 1.32, 72);
-  const deadRingMat = new THREE.MeshBasicMaterial({
-    color: 0x16181d,
-    transparent: true,
-    opacity: 0.2,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  const deadRing = new THREE.Mesh(deadRingGeo, deadRingMat);
-  deadRing.rotation.set(1.18, 0.22, -0.35);
-  deadSilhouetteGroup.add(deadRing);
-  scene.add(deadSilhouetteGroup);
-
   // Post-processing pipeline (volumetric 4K glow on GPUs; skipped on software WebGL for speed)
   let composer: EffectComposer | null = null;
   let bloomPass: UnrealBloomPass | null = null;
@@ -209,6 +183,10 @@ export function mountEnergyCoreScene(
   let expandedMode = wallpaperMode;
   let paused = false;
   let masterPowerOn = true;
+  let powerAnimProgress = 1.0; // 0 = dormant standby, 1 = full active
+  let powerAnimMode: 'idle' | 'igniting' | 'winding_down' = 'idle';
+  let powerAnimElapsed = 0;
+  let powerAnimFrom = 1.0;
   let currentStatus: AssistantStatus = 'READY';
   let dampedSpinSpeed = 0.008;
   let dampedBaseScale = wallpaperMode ? 0.84 : 0.62;
@@ -216,6 +194,10 @@ export function mountEnergyCoreScene(
   let lastViewShiftApplied = -1;
   let currentW = width;
   let currentH = height;
+
+  const easeOutCubic = (t: number) => 1 - Math.pow(1 - Math.min(1, Math.max(0, t)), 3);
+  const POWER_ON_DURATION = 1.2;
+  const POWER_OFF_DURATION = 1.0;
 
   // Unrestricted 360-degree trackball drag + smooth momentum inertia state
   let isDragging = false;
@@ -340,10 +322,7 @@ export function mountEnergyCoreScene(
       bloomPass.resolution.set(w, h);
     }
     if (!masterPowerOn && !contextLost) {
-      deadSilhouetteGroup.scale.setScalar(
-        wallpaperMode ? (w < 640 ? 0.84 : 0.96) : expandedMode ? 1.0 : w < 640 ? 0.56 : 0.62
-      );
-      renderer.render(scene, camera);
+      renderStandbyFrame();
     }
   };
   window.addEventListener('resize', onResize);
@@ -398,13 +377,28 @@ export function mountEnergyCoreScene(
     listenLevel: 0,
   };
 
-  const renderDeadFrame = () => {
+  const effAudio: AudioReactiveState = {
+    speakLevel: 0,
+    speakBass: 0,
+    speakTreble: 0,
+    listenLevel: 0,
+  };
+
+  const ZERO_AUDIO: AudioReactiveState = {
+    speakLevel: 0,
+    speakBass: 0,
+    speakTreble: 0,
+    listenLevel: 0,
+  };
+
+  const renderStandbyFrame = () => {
     if (contextLost || disposed) return;
-    coreRoot.visible = false;
-    particles.group.visible = false;
-    deadSilhouetteGroup.visible = true;
-    deadSilhouetteGroup.quaternion.copy(coreQuat);
-    const scale = wallpaperMode
+    coreRoot.visible = true;
+    particles.group.visible = true;
+    coreRoot.quaternion.copy(coreQuat);
+    coreRoot.position.y = 0;
+
+    const targetScale = wallpaperMode
       ? currentW < 640
         ? 0.84
         : 0.96
@@ -413,30 +407,92 @@ export function mountEnergyCoreScene(
         : currentW < 640
           ? 0.56
           : 0.62;
-    deadSilhouetteGroup.scale.setScalar(scale);
+    dampedBaseScale = targetScale;
+    coreRoot.scale.setScalar(targetScale);
+
+    const targetShift = expandedMode ? 0.0 : 0.24;
+    dampedViewShift = targetShift;
+    const shiftPx = Math.round(currentH * targetShift);
+    if (Math.abs(shiftPx) >= 1) {
+      camera.setViewOffset(currentW, currentH, 0, shiftPx, currentW, currentH);
+    } else {
+      camera.clearViewOffset();
+    }
+    lastViewShiftApplied = shiftPx;
+    camera.updateProjectionMatrix();
+
+    const pr = renderer.getPixelRatio();
+    // Freeze wave motion, particle drift, and ring rotation in dormant silver-slate (#64748b) standby mode
+    nucleus.update(0, pr, ZERO_AUDIO, 1.0);
+    contourMesh.update(0, pr, ZERO_AUDIO, 1.0);
+    filaments.update(0, pr, ZERO_AUDIO, 1.0);
+    rings.update(0, pr, ZERO_AUDIO, 1.0, 0);
+    particles.update(0, pr, ZERO_AUDIO, 1.0);
+
     if (bloomPass) {
-      bloomPass.strength = 0;
-      bloomPass.enabled = false;
+      bloomPass.enabled = !isSoftwareGl;
+      bloomPass.strength = 0.07;
     }
     if (opticalPass) {
       opticalPass.enabled = false;
     }
-    renderer.render(scene, camera);
+    if (composer) {
+      composer.render();
+    } else {
+      renderer.render(scene, camera);
+    }
   };
 
   const tick = () => {
     if (disposed) return;
-    if (!masterPowerOn) {
-      renderDeadFrame();
-      return;
-    }
 
     const now = performance.now();
     const dt = Math.min(0.1, (now - lastTime) * 0.001);
     lastTime = now;
-    elapsed += dt * speedScale;
 
-    if (sampleTelemetry) {
+    // Advance internal powerAnimProgress (0..1) using easeOutCubic
+    let ignitionFlash = 0;
+    let shockwavePulse = 0;
+    let ringBurst = 1.0;
+
+    if (powerAnimMode === 'igniting') {
+      powerAnimElapsed += dt;
+      const t = Math.min(1, powerAnimElapsed / POWER_ON_DURATION);
+      const eased = easeOutCubic(t);
+      powerAnimProgress = powerAnimFrom + (1.0 - powerAnimFrom) * eased;
+      // Bright white-cyan core flash peaking early and settling cleanly
+      ignitionFlash = Math.sin(Math.min(1, t / 0.42) * Math.PI) * (1 - t * 0.55);
+      // Outward energy shockwave across the particle sphere
+      shockwavePulse = Math.sin(eased * Math.PI) * (1 - t * 0.35);
+      // Brief high-velocity ring spin burst decaying to idle
+      ringBurst = 1.0 + Math.pow(1 - t, 2.2) * 3.4;
+      if (t >= 1) {
+        powerAnimProgress = 1.0;
+        powerAnimMode = 'idle';
+      }
+    } else if (powerAnimMode === 'winding_down') {
+      powerAnimElapsed += dt;
+      const t = Math.min(1, powerAnimElapsed / POWER_OFF_DURATION);
+      const eased = easeOutCubic(t);
+      powerAnimProgress = powerAnimFrom * (1.0 - eased);
+      ringBurst = powerAnimProgress;
+      if (t >= 1 || powerAnimProgress <= 0.001) {
+        powerAnimProgress = 0.0;
+        powerAnimMode = 'idle';
+        renderStandbyFrame();
+        return;
+      }
+    } else if (!masterPowerOn) {
+      powerAnimProgress = 0.0;
+      renderStandbyFrame();
+      return;
+    }
+
+    const standbyFactor = Math.min(1, Math.max(0, 1.0 - powerAnimProgress));
+    const motionScale = powerAnimProgress;
+    elapsed += dt * speedScale * motionScale;
+
+    if (masterPowerOn && sampleTelemetry) {
       sampleTelemetry(rawAudio);
     } else {
       rawAudio.speakLevel = 0;
@@ -471,26 +527,34 @@ export function mountEnergyCoreScene(
       dt
     );
 
+    // Inject Power-On ignition shockwave into existing audio uniforms (zero shader structure changes)
+    effAudio.speakLevel = Math.min(1.4, dampedAudio.speakLevel * motionScale + ignitionFlash * 0.95);
+    effAudio.speakBass = Math.min(1.4, dampedAudio.speakBass * motionScale + shockwavePulse * 0.9);
+    effAudio.speakTreble = Math.min(1.4, dampedAudio.speakTreble * motionScale + ignitionFlash * 0.85);
+    effAudio.listenLevel = dampedAudio.listenLevel * motionScale;
+
     // Exact seamless periodic phase in [0, 2*PI)
     const phase = ((elapsed % LOOP_DURATION) / LOOP_DURATION) * TWO_PI;
     const pr = renderer.getPixelRatio();
 
     if (!contextLost && !paused) {
-      // Continuous full 360-degree Y-axis rotation accelerating smoothly during THINKING & SPEAKING
+      // Continuous full 360-degree Y-axis rotation accelerating smoothly during THINKING/SPEAKING & Power-On burst
       const targetSpin =
-        currentStatus === 'THINKING'
-          ? 0.022
-          : currentStatus === 'SPEAKING'
-            ? 0.016
-            : currentStatus === 'LISTENING'
-              ? 0.011
-              : 0.008;
-      dampedSpinSpeed = THREE.MathUtils.damp(dampedSpinSpeed, targetSpin, 4.0, dt);
+        powerAnimMode === 'igniting'
+          ? 0.008 * ringBurst
+          : currentStatus === 'THINKING'
+            ? 0.022
+            : currentStatus === 'SPEAKING'
+              ? 0.016
+              : currentStatus === 'LISTENING'
+                ? 0.011
+                : 0.008;
+      dampedSpinSpeed = THREE.MathUtils.damp(dampedSpinSpeed, targetSpin * motionScale, 5.5, dt);
 
       if (!isDragging) {
         const frameScale = dt * 60.0;
         const autoY = dampedSpinSpeed * frameScale;
-        applyScreenRotation(velRotX * dt, velRotY * dt + autoY);
+        applyScreenRotation(velRotX * dt * motionScale, velRotY * dt * motionScale + autoY);
 
         const damping = Math.exp(-3.2 * dt);
         velRotX *= damping;
@@ -525,18 +589,31 @@ export function mountEnergyCoreScene(
             ? 0.56
             : 0.62;
       dampedBaseScale = THREE.MathUtils.damp(dampedBaseScale, targetBaseScale, 5.0, dt);
-      const scaleBreath = dampedBaseScale * (1.0 + dampedAudio.speakBass * 0.03 + dampedAudio.speakLevel * 0.018);
+      const shockScale = 1.0 + shockwavePulse * 0.14;
+      const scaleBreath =
+        dampedBaseScale *
+        shockScale *
+        (1.0 + effAudio.speakBass * 0.025 + effAudio.speakLevel * 0.015);
       coreRoot.scale.setScalar(scaleBreath);
 
       if (bloomPass) {
-        bloomPass.strength = 0.20 + dampedAudio.speakLevel * 0.14 + dampedAudio.listenLevel * 0.04;
+        bloomPass.enabled = !isSoftwareGl;
+        const baseBloom = THREE.MathUtils.lerp(0.07, 0.20, powerAnimProgress);
+        bloomPass.strength =
+          baseBloom +
+          ignitionFlash * 0.65 +
+          dampedAudio.speakLevel * 0.14 * motionScale +
+          dampedAudio.listenLevel * 0.04 * motionScale;
+      }
+      if (opticalPass) {
+        opticalPass.enabled = !isSoftwareGl && powerAnimProgress > 0.12;
       }
 
-      nucleus.update(phase, pr, dampedAudio);
-      contourMesh.update(phase, pr, dampedAudio);
-      filaments.update(phase, pr, dampedAudio);
-      rings.update(phase, pr, dampedAudio);
-      particles.update(phase, pr, dampedAudio);
+      nucleus.update(phase, pr, effAudio, standbyFactor);
+      contourMesh.update(phase, pr, effAudio, standbyFactor);
+      filaments.update(phase, pr, effAudio, standbyFactor);
+      rings.update(phase, pr, effAudio, standbyFactor, powerAnimMode === 'igniting' ? ringBurst : motionScale);
+      particles.update(phase, pr, effAudio, standbyFactor);
 
       if (composer) {
         composer.render();
@@ -579,34 +656,27 @@ export function mountEnergyCoreScene(
     },
     setMasterPower(enabled: boolean) {
       if (masterPowerOn === enabled) {
-        if (!enabled) renderDeadFrame();
+        if (!enabled && powerAnimMode === 'idle') renderStandbyFrame();
         return;
       }
       masterPowerOn = enabled;
-      if (!enabled) {
-        isDragging = false;
-        velRotX = 0;
-        velRotY = 0;
-        window.cancelAnimationFrame(frameId);
-        window.clearTimeout(frameId);
-        renderDeadFrame();
+      isDragging = false;
+      velRotX = 0;
+      velRotY = 0;
+      window.cancelAnimationFrame(frameId);
+      window.clearTimeout(frameId);
+
+      powerAnimFrom = powerAnimProgress;
+      powerAnimElapsed = 0;
+      powerAnimMode = enabled ? 'igniting' : 'winding_down';
+      coreRoot.visible = true;
+      particles.group.visible = true;
+      lastTime = performance.now();
+
+      if (isSoftwareGl) {
+        tick();
       } else {
-        deadSilhouetteGroup.visible = false;
-        coreRoot.visible = true;
-        particles.group.visible = true;
-        if (bloomPass) {
-          bloomPass.enabled = true;
-          bloomPass.strength = 0.20;
-        }
-        if (opticalPass) {
-          opticalPass.enabled = true;
-        }
-        lastTime = performance.now();
-        if (isSoftwareGl) {
-          tick();
-        } else {
-          frameId = window.requestAnimationFrame(tick);
-        }
+        frameId = window.requestAnimationFrame(tick);
       }
     },
     dispose() {
@@ -627,10 +697,6 @@ export function mountEnergyCoreScene(
       filaments.dispose();
       rings.dispose();
       particles.dispose();
-      deadSphereGeo.dispose();
-      deadSphereMat.dispose();
-      deadRingGeo.dispose();
-      deadRingMat.dispose();
 
       if (composer) {
         composer.dispose();

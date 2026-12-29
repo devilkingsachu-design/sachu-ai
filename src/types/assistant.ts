@@ -32,6 +32,7 @@ export interface ChatMessage {
 export interface StoredSettings {
   geminiKey: string;
   openRouterKey: string;
+  elevenLabsApiKey: string;
   provider: AIProvider;
   geminiModel: GeminiModelId;
   wakeWordEnabled: boolean;
@@ -47,6 +48,11 @@ export interface PermissionStatus {
   batteryOptimization: boolean;
   dndPolicy?: boolean;
   runtime: boolean;
+  callPhone?: boolean;
+  readContacts?: boolean;
+  camera?: boolean;
+  modifyAudioSettings?: boolean;
+  readPhoneState?: boolean;
 }
 
 export interface NotificationItem {
@@ -109,10 +115,30 @@ export type ActionStepType =
   | 'type_text'
   | 'scroll'
   | 'wait_ms'
-  | 'prepare_delete_recent_file';
+  | 'prepare_delete_recent_file'
+  | 'OPEN_CAMERA'
+  | 'SWITCH_SELFIE'
+  | 'CAPTURE_PHOTO'
+  | 'SEND_WHATSAPP_MEDIA'
+  | 'OPEN_APP'
+  | 'CAPTURE_GALLERY_PHOTO'
+  | 'CALL_AND_SPEAK_RELAY'
+  | 'UI_INTERACT'
+  | 'READ_SCREEN_AND_DECIDE';
 
 export interface ActionStep {
   type: ActionStepType;
+  action?: string;
+  contact?: string;
+  contactName?: string;
+  spokenMessage?: string;
+  lens?: 'front' | 'back';
+  saveToGallery?: boolean;
+  shareToWhatsAppContact?: string;
+  intent?: 'CLICK' | 'TYPE' | 'SCROLL' | 'BACK' | 'HOME';
+  targetText?: string;
+  inputText?: string;
+  goal?: string;
   appName?: string;
   packageName?: string;
   query?: string;
@@ -149,7 +175,7 @@ export interface PrepareDeleteResult {
 }
 
 export interface ActionPlanStatusEvent {
-  phase?: 'step_done' | 'step_failed' | 'plan_complete' | 'cancelled';
+  phase?: 'step_done' | 'step_failed' | 'plan_complete' | 'cancelled' | 'screen_decide_request';
   step?: number;
   total?: number;
   type?: string;
@@ -157,6 +183,8 @@ export interface ActionPlanStatusEvent {
   offlineStopped?: boolean;
   message?: string;
   speak?: string;
+  goal?: string;
+  screenNodes?: string;
   found?: boolean;
   needsPermission?: boolean;
   missingPermissions?: string[];
@@ -206,6 +234,10 @@ export interface AndroidBridgeAPI {
   performSystemAction?: (action: string) => boolean;
   runPilotAction?: (json: string) => string;
   executeActionPlan?: (stepsJson: string) => string;
+  executeSequence?: (stepsJson: string) => string;
+  executeAutonomousTask?: (taskPlanJson: string) => string;
+  getScreenNodesJson?: () => string;
+  performDynamicAction?: (actionJson: string) => string;
   prepareDeleteRecentFile?: (category: string) => string;
   confirmDeletePendingFile?: () => string;
   cancelDeletePendingFile?: () => string;
@@ -243,7 +275,8 @@ export interface AndroidBridgeAPI {
   navigateTo?: (place: string) => string;
   getClipboardText?: () => string;
 
-  // Native Android TextToSpeech
+  // Native Android TextToSpeech & ElevenLabs voice config sync
+  syncVoiceConfig?: (apiKey: string, voiceId: string, honorific: string) => void;
   speak?: (text: string) => void;
   stopSpeaking?: () => void;
   isSpeaking?: () => boolean;

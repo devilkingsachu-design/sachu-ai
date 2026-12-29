@@ -108,6 +108,7 @@ export function createContourMesh(): CoreComponent {
       uBass: { value: 0 },
       uTreble: { value: 0 },
       uListen: { value: 0 },
+      uStandby: { value: 0 },
     },
     vertexShader: /* glsl */ `
       ${SHARED_WAVE_GLSL}
@@ -117,6 +118,7 @@ export function createContourMesh(): CoreComponent {
       uniform float uBass;
       uniform float uTreble;
       uniform float uListen;
+      uniform float uStandby;
       attribute vec3 aDir;
       attribute vec4 aMeta;
       varying float vAlpha;
@@ -129,13 +131,14 @@ export function createContourMesh(): CoreComponent {
         float amp = aMeta.y;
         float layer = aMeta.z;
         float seed = aMeta.w;
+        float isLive = 1.0 - uStandby;
 
         // Outer echo shell ripples with a gentle lagging phase for liquid holographic depth
         float localPhase = layer > 1.5 ? uPhase - 0.22 : uPhase;
-        vec2 w = coreWaveField(aDir, localPhase);
+        vec2 w = coreWaveField(aDir, localPhase) * isLive;
 
-        float voiceAmp = amp * (1.0 + uSpeak * 0.42 + uBass * 0.35 + uListen * 0.14);
-        float voiceRadius = baseR * (1.0 + uBass * 0.065 + uSpeak * 0.03 - uListen * 0.015);
+        float voiceAmp = amp * (1.0 + uSpeak * 0.42 + uBass * 0.35 + uListen * 0.14) * isLive;
+        float voiceRadius = baseR * (1.0 + (uBass * 0.065 + uSpeak * 0.03 - uListen * 0.015) * isLive);
         float dispR = voiceRadius + w.x * voiceAmp;
         vec3 pos = aDir * dispR;
 
@@ -146,8 +149,8 @@ export function createContourMesh(): CoreComponent {
 
         // Traveling liquid-light wave pulse sweeping smoothly across latitude bands
         float lat = asin(clamp(aDir.y, -1.0, 1.0));
-        float scan = 0.5 + 0.5 * sin(lat * 5.0 - uPhase * 2.0 + w.x * 2.8);
-        float shimmer = 0.72 + 0.28 * sin(uPhase * 3.0 + seed * 2.0);
+        float scan = (0.5 + 0.5 * sin(lat * 5.0 - uPhase * 2.0 + w.x * 2.8)) * isLive;
+        float shimmer = mix(0.72 + 0.28 * sin(uPhase * 3.0 + seed * 2.0), 0.85, uStandby);
 
         // Front hemisphere reads razor-sharp; silhouette rim gleams brightly; back recedes softly
         float rimGlow = pow(1.0 - clamp(abs(facing), 0.0, 1.0), 2.2);
@@ -172,11 +175,13 @@ export function createContourMesh(): CoreComponent {
 
         // Reduce energy slightly on blurred out-of-focus dots so total light stays balanced
         vAlpha *= (1.0 - dofBlur * 0.38);
+        vAlpha *= mix(1.0, 0.48, uStandby);
 
         gl_Position = projectionMatrix * mvPos;
       }
     `,
     fragmentShader: /* glsl */ `
+      uniform float uStandby;
       varying float vAlpha;
       varying float vCrest;
       varying float vLayer;
@@ -200,8 +205,13 @@ export function createContourMesh(): CoreComponent {
         vec3 baseTone = vLayer > 1.5 ? cyanTint : mix(silver, cyanTint, 0.25);
         vec3 col = mix(baseTone, pureWhite, clamp(vCrest * 0.68 + core * 0.52, 0.0, 1.0));
 
+        vec3 standbyDark = vec3(0.290, 0.333, 0.408); // #4a5568
+        vec3 standbyLight = vec3(0.392, 0.455, 0.545); // #64748b
+        vec3 standbyCol = mix(standbyDark, standbyLight, clamp(vCrest * 0.5 + core * 0.5, 0.0, 1.0)) * 1.15;
+
+        vec3 outCol = mix(col, standbyCol, uStandby);
         float a = mask * vAlpha;
-        gl_FragColor = vec4(col * a, a);
+        gl_FragColor = vec4(outCol * a, a);
       }
     `,
     transparent: true,
@@ -226,6 +236,7 @@ export function createContourMesh(): CoreComponent {
       uSpeak: { value: 0 },
       uBass: { value: 0 },
       uListen: { value: 0 },
+      uStandby: { value: 0 },
     },
     vertexShader: /* glsl */ `
       ${SHARED_WAVE_GLSL}
@@ -233,6 +244,7 @@ export function createContourMesh(): CoreComponent {
       uniform float uSpeak;
       uniform float uBass;
       uniform float uListen;
+      uniform float uStandby;
       varying vec3 vNormal;
       varying vec3 vViewDir;
       varying vec3 vUnitDir;
@@ -242,13 +254,14 @@ export function createContourMesh(): CoreComponent {
       void main() {
         vec3 unitDir = normalize(position);
         vUnitDir = unitDir;
+        float isLive = 1.0 - uStandby;
         vec3 pos, norm;
         float crest;
-        float baseR = 1.54 * (1.0 + uBass * 0.065 + uSpeak * 0.03 - uListen * 0.015);
-        float amp = 0.35 * (1.0 + uSpeak * 0.42 + uBass * 0.32 + uListen * 0.14);
+        float baseR = 1.54 * (1.0 + (uBass * 0.065 + uSpeak * 0.03 - uListen * 0.015) * isLive);
+        float amp = 0.35 * (1.0 + uSpeak * 0.42 + uBass * 0.32 + uListen * 0.14) * isLive;
         evalCoreSurface(unitDir, uPhase, baseR, amp, pos, norm, crest);
         vDisp = length(pos) - 1.54;
-        vCrest = crest;
+        vCrest = crest * isLive;
 
         vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
         vNormal = normalize(normalMatrix * norm);
@@ -260,6 +273,7 @@ export function createContourMesh(): CoreComponent {
       uniform float uPhase;
       uniform float uSpeak;
       uniform float uListen;
+      uniform float uStandby;
       varying vec3 vNormal;
       varying vec3 vViewDir;
       varying vec3 vUnitDir;
@@ -281,7 +295,7 @@ export function createContourMesh(): CoreComponent {
 
         // Soft secondary meridian pulse line
         float lat = asin(clamp(vUnitDir.y, -1.0, 1.0));
-        float sweepBand = pow(0.5 + 0.5 * sin(lat * 4.0 - uPhase * 2.0 + vDisp * 4.0), 6.0);
+        float sweepBand = pow(0.5 + 0.5 * sin(lat * 4.0 - uPhase * 2.0 + vDisp * 4.0), 6.0) * (1.0 - uStandby);
 
         vec3 iceCyan = vec3(0.45, 0.88, 1.0);
         vec3 silverWhite = vec3(0.92, 0.97, 1.0);
@@ -289,7 +303,12 @@ export function createContourMesh(): CoreComponent {
         vec3 col = mix(iceCyan, silverWhite, clamp(isoLine * 0.72 + vCrest * 0.38 + uSpeak * 0.25, 0.0, 1.0));
         float alpha = (fresnel * 0.38 + isoLine * (0.14 + 0.14 * fresnel + 0.1 * sweepBand) + vCrest * fresnel * 0.16) * (1.0 + uSpeak * 0.48 + uListen * 0.2);
 
-        gl_FragColor = vec4(col * alpha, alpha);
+        vec3 standbyCol = mix(vec3(0.32, 0.37, 0.45), vec3(0.392, 0.455, 0.545), isoLine * 0.65 + fresnel * 0.35);
+        float standbyAlpha = (fresnel * 0.32 + isoLine * 0.12) * 0.45;
+
+        vec3 outCol = mix(col, standbyCol, uStandby);
+        float outAlpha = mix(alpha, standbyAlpha, uStandby);
+        gl_FragColor = vec4(outCol * outAlpha, outAlpha);
       }
     `,
     transparent: true,
@@ -312,12 +331,14 @@ export function createContourMesh(): CoreComponent {
       uSpeak: { value: 0 },
       uBass: { value: 0 },
       uListen: { value: 0 },
+      uStandby: { value: 0 },
     },
     vertexShader: shellMat.vertexShader,
     fragmentShader: /* glsl */ `
       uniform float uPhase;
       uniform float uSpeak;
       uniform float uListen;
+      uniform float uStandby;
       varying vec3 vNormal;
       varying vec3 vViewDir;
       varying vec3 vUnitDir;
@@ -329,7 +350,11 @@ export function createContourMesh(): CoreComponent {
         float fresnel = pow(1.0 - ndotv, 2.8);
         vec3 col = mix(vec3(0.18, 0.62, 0.86), vec3(0.68, 0.9, 1.0), vCrest);
         float alpha = fresnel * (0.13 + 0.05 * sin(uPhase * 2.0 + vDisp * 3.0)) * (1.0 + uSpeak * 0.45 + uListen * 0.15);
-        gl_FragColor = vec4(col * alpha, alpha);
+        vec3 standbyCol = vec3(0.290, 0.333, 0.408);
+        float standbyAlpha = fresnel * 0.11;
+        vec3 outCol = mix(col, standbyCol, uStandby);
+        float outAlpha = mix(alpha, standbyAlpha, uStandby);
+        gl_FragColor = vec4(outCol * outAlpha, outAlpha);
       }
     `,
     transparent: true,
@@ -345,23 +370,33 @@ export function createContourMesh(): CoreComponent {
 
   return {
     group,
-    update(phase: number, pixelRatio: number, audio: AudioReactiveState = ZERO_AUDIO) {
+    update(phase: number, pixelRatio: number, audio: AudioReactiveState = ZERO_AUDIO, standby: boolean | number = false) {
+      const sb = typeof standby === 'number' ? Math.min(1, Math.max(0, standby)) : standby ? 1.0 : 0.0;
+      const live = 1.0 - sb;
+      const speak = audio.speakLevel * live;
+      const bass = audio.speakBass * live;
+      const treble = audio.speakTreble * live;
+      const listen = audio.listenLevel * live;
+
       dotMat.uniforms.uPhase.value = phase;
       dotMat.uniforms.uPixelRatio.value = pixelRatio;
-      dotMat.uniforms.uSpeak.value = audio.speakLevel;
-      dotMat.uniforms.uBass.value = audio.speakBass;
-      dotMat.uniforms.uTreble.value = audio.speakTreble;
-      dotMat.uniforms.uListen.value = audio.listenLevel;
+      dotMat.uniforms.uSpeak.value = speak;
+      dotMat.uniforms.uBass.value = bass;
+      dotMat.uniforms.uTreble.value = treble;
+      dotMat.uniforms.uListen.value = listen;
+      dotMat.uniforms.uStandby.value = sb;
 
       shellMat.uniforms.uPhase.value = phase;
-      shellMat.uniforms.uSpeak.value = audio.speakLevel;
-      shellMat.uniforms.uBass.value = audio.speakBass;
-      shellMat.uniforms.uListen.value = audio.listenLevel;
+      shellMat.uniforms.uSpeak.value = speak;
+      shellMat.uniforms.uBass.value = bass;
+      shellMat.uniforms.uListen.value = listen;
+      shellMat.uniforms.uStandby.value = sb;
 
       backMat.uniforms.uPhase.value = phase;
-      backMat.uniforms.uSpeak.value = audio.speakLevel;
-      backMat.uniforms.uBass.value = audio.speakBass;
-      backMat.uniforms.uListen.value = audio.listenLevel;
+      backMat.uniforms.uSpeak.value = speak;
+      backMat.uniforms.uBass.value = bass;
+      backMat.uniforms.uListen.value = listen;
+      backMat.uniforms.uStandby.value = sb;
     },
     dispose() {
       geometries.forEach((g) => g.dispose());

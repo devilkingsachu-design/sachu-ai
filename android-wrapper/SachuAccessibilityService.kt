@@ -1,21 +1,36 @@
 package com.sachu.assistant
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ContentUris
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.provider.ContactsContract
+import android.provider.MediaStore
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.ceil
 
@@ -96,6 +111,9 @@ class SachuAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var activePlanId: Long = 0L
+
+    @Volatile
+    private var lastStatusCallback: ((JSONObject) -> Unit)? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -751,6 +769,7 @@ class SachuAccessibilityService : AccessibilityService() {
 
         cancelActivePlan()
         val planId = activePlanId
+        lastStatusCallback = onStatus
         val total = steps.length()
         val handler = ensureRunner()
 
@@ -867,6 +886,27 @@ class SachuAccessibilityService : AccessibilityService() {
                 if (!ok) {
                     allOk = false
                     break
+                }
+
+                // Ensure ~1.6s pacing between consecutive screen-transition steps in chained sequences
+                if (i < total - 1 && type in setOf("open_camera", "switch_selfie", "capture_photo", "send_whatsapp_media")) {
+                    val delayMs = when (type) {
+                        "capture_photo" -> 2000L // allow MediaStore to finish saving the captured image
+                        "open_camera" -> 1800L
+                        else -> 1600L
+                    }
+                    if (!sleepCancellable(delayMs, planId)) {
+                        onStatus(
+                            JSONObject().apply {
+                                put("phase", "cancelled")
+                                put("step", i + 1)
+                                put("total", total)
+                                put("ok", false)
+                                put("message", "Previous action plan cancelled.")
+                            }
+                        )
+                        return@post
+                    }
                 }
             }
 
@@ -1031,8 +1071,748 @@ class SachuAccessibilityService : AccessibilityService() {
                 val speakMsg = parsed.optString("speak").ifEmpty { parsed.optString("message", "Checked recent downloads.") }
                 Triple(ok, speakMsg, parsed)
             }
+            "open_camera" -> {
+                val (ok, msg) = openCamera()
+                Triple(ok, msg, null)
+            }
+            "switch_selfie" -> {
+                val (ok, msg) = switchToSelfieCamera(planId)
+                Triple(ok, msg, null)
+            }
+            "capture_photo" -> {
+                val (ok, msg) = captureCameraPhoto(planId)
+                Triple(ok, msg, null)
+            }
+            "send_whatsapp_media" -> {
+                val contact = step.optString("contact")
+                    .ifEmpty { step.optString("recipient") }
+                    .ifEmpty { step.optString("to") }
+                    .ifEmpty { step.optString("name") }
+                val (ok, msg) = sendLatestPhotoOnWhatsApp(contact, planId)
+                Triple(ok, msg, null)
+            }
+            "capture_gallery_photo" -> {
+                val lens = step.optString("lens", "back")
+                val saveToGallery = step.optBoolean("saveToGallery", true)
+                val shareContact = step.optString("shareToWhatsAppContact")
+                    .ifEmpty { step.optString("contact") }
+                val (ok, msg) = launchDirectGalleryCapture(lens, saveToGallery, shareContact)
+                Triple(ok, msg, null)
+            }
+            "call_and_speak_relay" -> {
+                val contactName = step.optString("contactName")
+                    .ifEmpty { step.optString("contact") }
+                val spokenMessage = step.optString("spokenMessage")
+                    .ifEmpty { step.optString("message") }
+                    .ifEmpty { step.optString("text") }
+                val (ok, msg) = executeCallAndSpeakRelay(contactName, spokenMessage, planId)
+                Triple(ok, msg, null)
+            }
+            "ui_interact" -> {
+                val resJson = performDynamicAction(step.toString())
+                val parsed = try { JSONObject(resJson) } catch (_: Exception) { JSONObject() }
+                Triple(parsed.optBoolean("ok", false), parsed.optString("message", "UI interaction finished."), null)
+            }
+            "read_screen_and_decide" -> {
+                val goal = step.optString("goal").ifEmpty { step.optString("text") }
+                val nodesJson = getScreenNodesJson()
+                val cb = lastStatusCallback
+                cb?.invoke(
+                    JSONObject().apply {
+                        put("phase", "screen_decide_request")
+                        put("goal", goal)
+                        put("screenNodes", nodesJson)
+                        put("ok", true)
+                        put("message", "Inspecting screen to complete: $goal")
+                    }
+                )
+                Triple(true, "Screen inspection started for: $goal", null)
+            }
             else -> Triple(false, "Unknown action step type: '$type'.", null)
         }
+    }
+
+    // --- Universal Autonomous Agent Helpers ---
+
+    /**
+     * Launches CameraCaptureActivity to capture a high-resolution photo directly into
+     * MediaStore (`DCIM/SachuAI`) and optionally forward it to WhatsApp via Accessibility.
+     */
+    private fun launchDirectGalleryCapture(
+        lens: String,
+        saveToGallery: Boolean,
+        shareToWhatsAppContact: String
+    ): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            return false to "CAMERA permission is required for direct gallery capture."
+        }
+        return try {
+            val intent = CameraCaptureActivity.createIntent(
+                context = this,
+                lens = lens,
+                saveToGallery = saveToGallery,
+                shareToWhatsAppContact = shareToWhatsAppContact
+            )
+            startActivity(intent)
+            val label = if (lens.equals("front", true)) "front" else "rear"
+            if (shareToWhatsAppContact.isNotBlank()) {
+                true to "Launching $label camera capture to gallery and WhatsApp ($shareToWhatsAppContact)."
+            } else {
+                true to "Launching $label camera capture directly to gallery."
+            }
+        } catch (e: Exception) {
+            false to "Failed to launch CameraCaptureActivity: ${e.message}"
+        }
+    }
+
+    /**
+     * Public async entry point invoked by CameraCaptureActivity immediately after saving
+     * a newly captured photo URI to MediaStore (`DCIM/SachuAI`).
+     */
+    fun shareImageUriOnWhatsAppAsync(imageUri: Uri, contactName: String) {
+        val handler = ensureRunner()
+        val planId = activePlanId
+        handler.post {
+            val (ok, msg) = shareSpecificImageUriOnWhatsApp(imageUri, contactName, planId)
+            AndroidBridge.speakFromService(this, msg)
+            lastStatusCallback?.invoke(
+                JSONObject().apply {
+                    put("phase", if (ok) "step_done" else "step_failed")
+                    put("type", "CAPTURE_GALLERY_PHOTO")
+                    put("ok", ok)
+                    put("message", msg)
+                }
+            )
+        }
+    }
+
+    /**
+     * Resolves a contact via ContactsContract, places a speakerphone call via ACTION_CALL,
+     * waits for answer (TelephonyCallback / PhoneStateListener + dialer 00:01 timer),
+     * waits 1.5s, and speaks `spokenMessage` at max volume (or alerts if unanswered in 25s).
+     */
+    private fun executeCallAndSpeakRelay(
+        contactName: String,
+        spokenMessage: String,
+        planId: Long
+    ): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        }
+        val cleanName = contactName.trim()
+        val cleanMsg = spokenMessage.trim()
+        if (cleanName.isEmpty() || cleanMsg.isEmpty()) {
+            return false to "Contact name and spoken message are required for call relay."
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            return false to "CALL_PHONE permission is required to place speakerphone relay calls."
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return false to "READ_CONTACTS permission is required to resolve $cleanName."
+        }
+
+        val resolved = resolveContactEntry(cleanName)
+            ?: return false to "Could not find a contact matching $cleanName."
+        val (displayName, phoneNumber) = resolved
+
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val telephonyManager = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+        val answered = AtomicBoolean(false)
+        val endedEarly = AtomicBoolean(false)
+        val sawOffHook = AtomicBoolean(false)
+
+        var modernCallback: Any? = null
+        @Suppress("DEPRECATION")
+        var legacyListener: PhoneStateListener? = null
+
+        val hasPhoneState = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (telephonyManager != null && hasPhoneState) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                        override fun onCallStateChanged(state: Int) {
+                            when (state) {
+                                TelephonyManager.CALL_STATE_OFFHOOK -> sawOffHook.set(true)
+                                TelephonyManager.CALL_STATE_IDLE -> {
+                                    if (sawOffHook.get()) endedEarly.set(true)
+                                }
+                            }
+                        }
+                    }
+                    telephonyManager.registerTelephonyCallback(mainExecutor, cb)
+                    modernCallback = cb
+                } else {
+                    @Suppress("DEPRECATION")
+                    val listener = object : PhoneStateListener() {
+                        @Deprecated("Deprecated in Java")
+                        override fun onCallStateChanged(state: Int, phoneNumberArg: String?) {
+                            when (state) {
+                                TelephonyManager.CALL_STATE_OFFHOOK -> sawOffHook.set(true)
+                                TelephonyManager.CALL_STATE_IDLE -> {
+                                    if (sawOffHook.get()) endedEarly.set(true)
+                                }
+                            }
+                        }
+                    }
+                    mainHandler.post {
+                        @Suppress("DEPRECATION")
+                        telephonyManager.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+                    }
+                    legacyListener = listener
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Call state listener setup failed: ${e.message}")
+            }
+        }
+
+        return try {
+            val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(phoneNumber)}")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(callIntent)
+
+            // Wait briefly for dialer to launch, then force speakerphone ON
+            if (!sleepCancellable(1500L, planId)) return false to "Call relay cancelled."
+            enableSpeakerphone(audioManager)
+
+            val timerRegex = Regex("\\b\\d{1,2}:\\d{2}\\b")
+            val deadline = System.currentTimeMillis() + 25_000L
+            while (System.currentTimeMillis() < deadline) {
+                if (isPlanCancelled(planId)) return false to "Call relay cancelled."
+                if (endedEarly.get()) {
+                    return false to "Call to $displayName ended before the message could be delivered."
+                }
+                enableSpeakerphone(audioManager)
+
+                val root = safeRoot()
+                if (root != null) {
+                    val hasTimer = findNodeMatchingRegex(root, timerRegex)
+                    if (hasTimer) {
+                        answered.set(true)
+                        break
+                    }
+                    // Tap dialer Speaker button if visible and not yet active
+                    val speakerBtn = findMatchingActionNode(
+                        root,
+                        terms = listOf("speaker"),
+                        idHints = listOf("audioButton", "speaker"),
+                        excludeTerms = listOf("mute", "bluetooth", "end", "hang")
+                    )
+                    if (speakerBtn != null && !speakerBtn.isSelected && !speakerBtn.isChecked) {
+                        clickNodeOrAncestor(speakerBtn)
+                    }
+                }
+                if (!sleepCancellable(500L, planId)) return false to "Call relay cancelled."
+            }
+
+            if (!answered.get()) {
+                val alert = "The call to $displayName was not answered within 25 seconds."
+                AndroidBridge.speakFromService(this, alert)
+                return false to alert
+            }
+
+            // Wait 1.5s after pickup, confirm speakerphone ON, and speak at max volume
+            if (!sleepCancellable(1500L, planId)) return false to "Call relay cancelled."
+            enableSpeakerphone(audioManager)
+            AndroidBridge.speakRelayAtMaxVolume(this, cleanMsg)
+            true to "Connected to $displayName on speakerphone and delivered your message."
+        } catch (e: Exception) {
+            false to "Failed to place speakerphone relay call: ${e.message}"
+        } finally {
+            if (telephonyManager != null && hasPhoneState) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && modernCallback is TelephonyCallback) {
+                        telephonyManager.unregisterTelephonyCallback(modernCallback)
+                    } else if (legacyListener != null) {
+                        mainHandler.post {
+                            @Suppress("DEPRECATION")
+                            telephonyManager.listen(legacyListener, PhoneStateListener.LISTEN_NONE)
+                        }
+                    }
+                } catch (_: Exception) {
+                    // ignore cleanup race
+                }
+            }
+        }
+    }
+
+    private fun enableSpeakerphone(audioManager: AudioManager?) {
+        if (audioManager == null) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val speaker = audioManager.availableCommunicationDevices
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                if (speaker != null) {
+                    audioManager.setCommunicationDevice(speaker)
+                }
+            }
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = true
+        } catch (e: Exception) {
+            Log.w(TAG, "enableSpeakerphone failed: ${e.message}")
+        }
+    }
+
+    private fun resolveContactEntry(nameQuery: String): Pair<String, String>? {
+        return try {
+            val lowerQuery = nameQuery.trim().lowercase(Locale.ROOT)
+            val cursor = contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                ),
+                null,
+                null,
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+            )
+            var partial: Pair<String, String>? = null
+            cursor?.use {
+                while (it.moveToNext()) {
+                    val name = it.getString(0)?.trim().orEmpty()
+                    val num = it.getString(1)?.trim().orEmpty()
+                    if (name.isEmpty() || num.isEmpty()) continue
+                    val lowerName = name.lowercase(Locale.ROOT)
+                    if (lowerName == lowerQuery) {
+                        return name to num
+                    }
+                    if (partial == null && (lowerName.contains(lowerQuery) || lowerQuery.contains(lowerName))) {
+                        partial = name to num
+                    }
+                }
+            }
+            partial
+        } catch (e: Exception) {
+            Log.e(TAG, "resolveContactEntry failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun findNodeMatchingRegex(node: AccessibilityNodeInfo?, regex: Regex, depth: Int = 0): Boolean {
+        if (node == null || depth > 22 || !node.isVisibleToUser) return false
+        val txt = node.text?.toString().orEmpty()
+        val desc = node.contentDescription?.toString().orEmpty()
+        if (regex.containsMatchIn(txt) || regex.containsMatchIn(desc)) return true
+        for (i in 0 until node.childCount) {
+            if (findNodeMatchingRegex(node.getChild(i), regex, depth + 1)) return true
+        }
+        return false
+    }
+
+    /**
+     * Serializes the active window's visible Accessibility nodes into a compact JSON snapshot
+     * (capped at 120 nodes) for the Gemini Dynamic Screen Co-Pilot loop.
+     */
+    fun getScreenNodesJson(): String {
+        val root = safeRoot() ?: return JSONObject().apply {
+            put("ok", false)
+            put("error", "No active screen window available.")
+        }.toString()
+
+        val nodes = JSONArray()
+        fun collect(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 18 || nodes.length() >= 120 || !node.isVisibleToUser) return
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val viewId = node.viewIdResourceName.orEmpty().substringAfterLast('/')
+            if (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable || node.isEditable || node.isScrollable) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                nodes.put(
+                    JSONObject().apply {
+                        if (text.isNotEmpty()) put("text", text.take(80))
+                        if (desc.isNotEmpty()) put("desc", desc.take(80))
+                        if (viewId.isNotEmpty()) put("id", viewId.take(40))
+                        put("clickable", node.isClickable)
+                        if (node.isEditable) put("editable", true)
+                        if (node.isScrollable) put("scrollable", true)
+                        if (node.isCheckable) put("checked", node.isChecked)
+                        put("bounds", "${rect.left},${rect.top},${rect.right},${rect.bottom}")
+                    }
+                )
+            }
+            for (i in 0 until node.childCount) {
+                collect(node.getChild(i), depth + 1)
+            }
+        }
+        collect(root, 0)
+
+        return JSONObject().apply {
+            put("ok", true)
+            put("package", root.packageName?.toString().orEmpty())
+            put("nodeCount", nodes.length())
+            put("nodes", nodes)
+        }.toString()
+    }
+
+    /**
+     * Executes a single dynamic UI step chosen by Gemini (`CLICK`, `TYPE`, `SCROLL`, `BACK`, `HOME`).
+     */
+    fun performDynamicAction(actionJson: String): String {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("message", AndroidBridge.POWER_OFF_ERROR_MESSAGE)
+            }.toString()
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("message", AndroidBridge.LOCKED_ERROR_MESSAGE)
+            }.toString()
+        }
+        return try {
+            val obj = JSONObject(actionJson)
+            val intent = obj.optString("intent").ifEmpty { obj.optString("action") }.trim().uppercase(Locale.ROOT)
+            val targetText = obj.optString("targetText").ifEmpty { obj.optString("text") }.trim()
+            val inputText = obj.optString("inputText")
+            val direction = obj.optString("direction", "down")
+
+            val (ok, msg) = when (intent) {
+                "CLICK" -> clickByText(targetText, confirmed = true)
+                "TYPE" -> {
+                    if (targetText.isNotEmpty()) {
+                        clickByText(targetText, confirmed = true)
+                        try { Thread.sleep(300L) } catch (_: InterruptedException) {}
+                    }
+                    inputText(inputText.ifEmpty { targetText })
+                }
+                "SCROLL" -> scroll(direction)
+                "BACK" -> {
+                    val done = performGlobalNavigation("back")
+                    done to if (done) "Navigated back." else "Back action failed."
+                }
+                "HOME" -> {
+                    val done = performGlobalNavigation("home")
+                    done to if (done) "Navigated home." else "Home action failed."
+                }
+                else -> false to "Unsupported dynamic intent: $intent"
+            }
+
+            JSONObject().apply {
+                put("ok", ok)
+                put("message", msg)
+            }.toString()
+        } catch (e: Exception) {
+            JSONObject().apply {
+                put("ok", false)
+                put("message", e.message ?: "Failed to perform dynamic action.")
+            }.toString()
+        }
+    }
+
+    // --- Camera & WhatsApp Media Automation Helpers ---
+
+    private fun openCamera(): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        }
+        return try {
+            val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            if (intent.resolveActivity(packageManager) != null) {
+                startActivity(intent)
+                true to "Opened camera."
+            } else {
+                val fallback = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (fallback.resolveActivity(packageManager) != null) {
+                    startActivity(fallback)
+                    true to "Opened camera."
+                } else {
+                    val (ok, msg, _) = resolveAndOpenApp("camera", "")
+                    ok to msg
+                }
+            }
+        } catch (e: Exception) {
+            false to "Failed to open camera: ${e.message}"
+        }
+    }
+
+    private fun switchToSelfieCamera(planId: Long): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        }
+        val matchTerms = listOf("switch camera", "front camera", "flip", "selfie")
+        val matchIds = listOf("front_back_switcher", "camera_switch", "switch_camera", "toggle_camera", "flip_camera")
+
+        val deadline = System.currentTimeMillis() + 5000L
+        while (System.currentTimeMillis() < deadline) {
+            if (isPlanCancelled(planId)) return false to "Action plan cancelled."
+            val root = safeRoot()
+            if (root != null) {
+                val node = findMatchingActionNode(root, matchTerms, matchIds, excludeTerms = listOf("video", "record", "shutter", "capture"))
+                if (node != null && clickNodeOrAncestor(node)) {
+                    return true to "Switched to selfie camera."
+                }
+            }
+            if (!sleepCancellable(300L, planId)) return false to "Action plan cancelled."
+        }
+        return false to "Could not find the selfie or camera flip button on screen."
+    }
+
+    private fun captureCameraPhoto(planId: Long): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        }
+        val matchTerms = listOf("shutter", "take photo", "take picture", "capture")
+        val matchIds = listOf("shutter_button", "btn_shutter", "camera_shutter", "take_photo", "capture_button", "shutter")
+
+        val deadline = System.currentTimeMillis() + 5000L
+        while (System.currentTimeMillis() < deadline) {
+            if (isPlanCancelled(planId)) return false to "Action plan cancelled."
+            val root = safeRoot()
+            if (root != null) {
+                val node = findMatchingActionNode(root, matchTerms, matchIds, excludeTerms = listOf("switch", "flip", "selfie", "front camera", "video"))
+                if (node != null && clickNodeOrAncestor(node)) {
+                    return true to "Captured photo."
+                }
+            }
+            if (!sleepCancellable(300L, planId)) return false to "Action plan cancelled."
+        }
+        return false to "Could not find the camera shutter button to take a photo."
+    }
+
+    private fun queryLatestImageUri(): Uri? {
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DATE_ADDED,
+            MediaStore.Images.Media.DATE_MODIFIED
+        )
+        return try {
+            contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                } else {
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "queryLatestImageUri failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun resolveWhatsAppPackage(): String? {
+        val candidates = listOf("com.whatsapp", "com.whatsapp.w4b")
+        return candidates.firstOrNull { pkg ->
+            packageManager.getLaunchIntentForPackage(pkg) != null
+        }
+    }
+
+    private fun sendLatestPhotoOnWhatsApp(contactName: String, planId: Long): Pair<Boolean, String> {
+        val imageUri = queryLatestImageUri()
+            ?: return false to "No recent photo found in MediaStore. Check Photos/Storage permission."
+        return shareSpecificImageUriOnWhatsApp(imageUri, contactName, planId)
+    }
+
+    private fun shareSpecificImageUriOnWhatsApp(
+        imageUri: Uri,
+        contactName: String,
+        planId: Long
+    ): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        }
+
+        val targetPkg = resolveWhatsAppPackage()
+            ?: return false to "WhatsApp is not installed on this device."
+
+        return try {
+            try {
+                grantUriPermission(targetPkg, imageUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
+                // ignore if provider rejects explicit pre-grant; FLAG_GRANT_READ_URI_PERMISSION still applies
+            }
+
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/*"
+                setPackage(targetPkg)
+                putExtra(Intent.EXTRA_STREAM, imageUri)
+                clipData = ClipData.newRawUri("photo", imageUri)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(shareIntent)
+
+            val cleanContact = contactName.trim()
+            if (cleanContact.isEmpty()) {
+                return true to "Opened WhatsApp share screen with your latest photo."
+            }
+
+            waitForPackageWindow(targetPkg, 6000L, planId)
+            if (isPlanCancelled(planId)) return false to "Action plan cancelled."
+
+            // Step 1: Search for the requested contact inside WhatsApp's share picker
+            val (searched, searchMsg) = tapSearchAndType(cleanContact, submit = false, planId = planId)
+            if (!searched) {
+                return false to "Opened WhatsApp, but could not search for $cleanContact: $searchMsg"
+            }
+
+            if (!sleepCancellable(1500L, planId)) return false to "Action plan cancelled."
+
+            // Step 2: Select the matching contact row
+            var contactClicked = false
+            val rowDeadline = System.currentTimeMillis() + 4500L
+            val lowerContact = cleanContact.lowercase(Locale.ROOT)
+            while (System.currentTimeMillis() < rowDeadline) {
+                if (isPlanCancelled(planId)) return false to "Action plan cancelled."
+                val root = safeRoot()
+                if (root != null) {
+                    val rowNode = findContactRowNode(root, lowerContact)
+                    if (rowNode != null && clickNodeOrAncestor(rowNode)) {
+                        contactClicked = true
+                        break
+                    }
+                }
+                if (!sleepCancellable(350L, planId)) return false to "Action plan cancelled."
+            }
+
+            if (!contactClicked) {
+                return false to "Could not find WhatsApp contact matching $cleanContact."
+            }
+
+            // Step 3: Tap WhatsApp's green Next / Forward FAB to open the media preview screen
+            if (!sleepCancellable(1200L, planId)) return false to "Action plan cancelled."
+            val nextFab = waitForWhatsAppSendButton(planId, 3000L)
+            if (nextFab != null) {
+                clickNodeOrAncestor(nextFab)
+            }
+
+            // Step 4: Wait for media caption/preview screen and tap final Send button
+            if (!sleepCancellable(1800L, planId)) return false to "Action plan cancelled."
+            val finalSend = waitForWhatsAppSendButton(planId, 4000L)
+            if (finalSend != null && clickNodeOrAncestor(finalSend)) {
+                true to "Sent the photo to $cleanContact on WhatsApp."
+            } else {
+                false to "Selected $cleanContact on WhatsApp, but could not find the Send button."
+            }
+        } catch (e: Exception) {
+            false to "Failed to share photo on WhatsApp: ${e.message}"
+        }
+    }
+
+    private fun findMatchingActionNode(
+        root: AccessibilityNodeInfo,
+        terms: List<String>,
+        idHints: List<String>,
+        excludeTerms: List<String> = emptyList()
+    ): AccessibilityNodeInfo? {
+        val matches = mutableListOf<Pair<Int, AccessibilityNodeInfo>>()
+        collectActionNodesRecursive(root, terms, idHints, excludeTerms, matches, 0)
+        matches.sortBy { it.first }
+        return matches.firstOrNull()?.second
+    }
+
+    private fun collectActionNodesRecursive(
+        node: AccessibilityNodeInfo?,
+        terms: List<String>,
+        idHints: List<String>,
+        excludeTerms: List<String>,
+        out: MutableList<Pair<Int, AccessibilityNodeInfo>>,
+        depth: Int
+    ) {
+        if (node == null || depth > 25 || out.size > 25) return
+        if (node.isVisibleToUser && node.isEnabled) {
+            val desc = node.contentDescription?.toString().orEmpty().trim().lowercase(Locale.ROOT)
+            val text = node.text?.toString().orEmpty().trim().lowercase(Locale.ROOT)
+            val id = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+            val combined = "$desc $text"
+
+            val excluded = excludeTerms.any { combined.contains(it) || id.contains(it) }
+            if (!excluded) {
+                val exactTermHit = terms.any { desc == it || text == it }
+                val partialTermHit = terms.any { desc.contains(it) || text.contains(it) }
+                val idHit = idHints.any { id.contains(it) }
+                if (exactTermHit || partialTermHit || idHit) {
+                    val score = when {
+                        exactTermHit && node.isClickable -> 0
+                        idHit && node.isClickable -> 1
+                        partialTermHit && node.isClickable -> 2
+                        exactTermHit -> 3
+                        idHit -> 4
+                        else -> 5
+                    }
+                    out.add(score to node)
+                }
+            }
+        }
+        for (i in 0 until node.childCount) {
+            collectActionNodesRecursive(node.getChild(i), terms, idHints, excludeTerms, out, depth + 1)
+        }
+    }
+
+    private fun findContactRowNode(node: AccessibilityNodeInfo?, lowerContact: String, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > 25 || !node.isVisibleToUser) return null
+        if (!node.isEditable && node.isEnabled) {
+            val text = node.text?.toString().orEmpty().trim().lowercase(Locale.ROOT)
+            val desc = node.contentDescription?.toString().orEmpty().trim().lowercase(Locale.ROOT)
+            if (text.contains(lowerContact) || desc.contains(lowerContact)) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                // Ignore the top search bar itself
+                if (rect.top > dp(90)) {
+                    return node
+                }
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val found = findContactRowNode(node.getChild(i), lowerContact, depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun waitForWhatsAppSendButton(planId: Long, timeoutMs: Long): AccessibilityNodeInfo? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (isPlanCancelled(planId)) return null
+            val root = safeRoot()
+            if (root != null) {
+                val btn = findMatchingActionNode(
+                    root,
+                    terms = listOf("send", "next"),
+                    idHints = listOf(":id/send", "send_button", "fab"),
+                    excludeTerms = listOf("voice", "emoji", "sticker", "search")
+                )
+                if (btn != null) return btn
+            }
+            if (!sleepCancellable(300L, planId)) return null
+        }
+        return null
     }
 
     // --- Node search & heuristic helpers ---

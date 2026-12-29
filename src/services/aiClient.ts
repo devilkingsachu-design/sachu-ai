@@ -4,7 +4,9 @@ import {
   OPENROUTER_DEFAULT_MODEL,
   STORAGE_KEYS,
   buildSystemPrompt,
+  formatHonorificLabel,
   getStoredHonorific,
+  getVoiceIdForHonorific,
 } from '../config/branding';
 import type {
   AIProvider,
@@ -29,9 +31,22 @@ export function isProxyGenerationDisabled(message: string): boolean {
  * Loads user-owned settings strictly from device localStorage.
  * Zero default API keys are ever hardcoded or bundled.
  */
+export function syncCurrentVoiceConfig(settings: Pick<StoredSettings, 'elevenLabsApiKey' | 'honorific'>): void {
+  try {
+    const apiKey = (settings.elevenLabsApiKey ?? '').trim();
+    const honorific = settings.honorific === "ma'am" ? "ma'am" : 'sir';
+    const voiceId = getVoiceIdForHonorific(honorific);
+    const label = formatHonorificLabel(honorific);
+    window.AndroidBridge?.syncVoiceConfig?.(apiKey, voiceId, label);
+  } catch {
+    // ignore bridge sync errors outside APK
+  }
+}
+
 export function loadStoredSettings(): StoredSettings {
   const geminiKey = (localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ?? '').trim();
   const openRouterKey = (localStorage.getItem(STORAGE_KEYS.OPENROUTER_API_KEY) ?? '').trim();
+  const elevenLabsApiKey = (localStorage.getItem(STORAGE_KEYS.ELEVENLABS_API_KEY) ?? '').trim();
   const rawProvider = localStorage.getItem(STORAGE_KEYS.PRIMARY_PROVIDER);
   const provider: AIProvider =
     rawProvider === 'openrouter' || rawProvider === 'gemini'
@@ -67,6 +82,7 @@ export function loadStoredSettings(): StoredSettings {
   return {
     geminiKey,
     openRouterKey,
+    elevenLabsApiKey,
     provider,
     geminiModel,
     wakeWordEnabled,
@@ -85,6 +101,11 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
     const val = next.openRouterKey.trim();
     if (val) localStorage.setItem(STORAGE_KEYS.OPENROUTER_API_KEY, val);
     else localStorage.removeItem(STORAGE_KEYS.OPENROUTER_API_KEY);
+  }
+  if (next.elevenLabsApiKey !== undefined) {
+    const val = next.elevenLabsApiKey.trim();
+    if (val) localStorage.setItem(STORAGE_KEYS.ELEVENLABS_API_KEY, val);
+    else localStorage.removeItem(STORAGE_KEYS.ELEVENLABS_API_KEY);
   }
   if (next.provider !== undefined) {
     localStorage.setItem(STORAGE_KEYS.PRIMARY_PROVIDER, next.provider);
@@ -109,11 +130,21 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
   if (next.honorific !== undefined) {
     localStorage.setItem(STORAGE_KEYS.USER_HONORIFIC, next.honorific);
   }
+  if (next.elevenLabsApiKey !== undefined || next.honorific !== undefined) {
+    const apiKey =
+      next.elevenLabsApiKey !== undefined
+        ? next.elevenLabsApiKey.trim()
+        : (localStorage.getItem(STORAGE_KEYS.ELEVENLABS_API_KEY) ?? '').trim();
+    const honorific = next.honorific !== undefined ? next.honorific : getStoredHonorific();
+    syncCurrentVoiceConfig({ elevenLabsApiKey: apiKey, honorific });
+  }
 }
 
 export function clearStoredKeys(): void {
   localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
   localStorage.removeItem(STORAGE_KEYS.OPENROUTER_API_KEY);
+  localStorage.removeItem(STORAGE_KEYS.ELEVENLABS_API_KEY);
+  syncCurrentVoiceConfig({ elevenLabsApiKey: '', honorific: getStoredHonorific() });
 }
 
 function parseDataUrl(dataUrl: string): { mimeType: string; base64: string } | null {

@@ -61,6 +61,7 @@ export function createFilaments(): CoreComponent {
         uSpeak: { value: 0 },
         uBass: { value: 0 },
         uListen: { value: 0 },
+        uStandby: { value: 0 },
       },
       vertexShader: /* glsl */ `
         ${SHARED_WAVE_GLSL}
@@ -69,6 +70,7 @@ export function createFilaments(): CoreComponent {
         uniform float uSpeak;
         uniform float uBass;
         uniform float uListen;
+        uniform float uStandby;
         varying vec2 vUv;
         varying vec3 vNormal;
         varying vec3 vViewDir;
@@ -77,13 +79,14 @@ export function createFilaments(): CoreComponent {
 
         void main() {
           vUv = uv;
+          float isLive = 1.0 - uStandby;
           float baseLen = length(position);
           vec3 dir = position / max(baseLen, 0.0001);
-          vec2 w = coreWaveField(dir, uPhase);
+          vec2 w = coreWaveField(dir, uPhase) * isLive;
           vCrest = w.y;
 
-          float amp = uWaveInfluence * (1.0 + uSpeak * 0.48 + uBass * 0.35 + uListen * 0.14);
-          vec3 displaced = position + dir * (w.x * amp + uBass * 0.07);
+          float amp = uWaveInfluence * (1.0 + uSpeak * 0.48 + uBass * 0.35 + uListen * 0.14) * isLive;
+          vec3 displaced = position + dir * (w.x * amp + uBass * 0.07 * isLive);
           vec4 mvPos = modelViewMatrix * vec4(displaced, 1.0);
           vNormal = normalize(normalMatrix * normal);
           vViewDir = normalize(-mvPos.xyz);
@@ -100,6 +103,7 @@ export function createFilaments(): CoreComponent {
         uniform float uCyanShift;
         uniform float uSpeak;
         uniform float uListen;
+        uniform float uStandby;
         varying vec2 vUv;
         varying vec3 vNormal;
         varying vec3 vViewDir;
@@ -130,7 +134,13 @@ export function createFilaments(): CoreComponent {
           vec3 col = mix(baseCol, whiteHot, clamp(pulse * 0.72 + beamCore * 0.28 + uSpeak * 0.22, 0.0, 1.0));
 
           float alpha = energy * uIntensity * (1.0 + uSpeak * 0.36) * depthFade;
-          gl_FragColor = vec4(col * alpha, alpha);
+
+          vec3 standbyCol = mix(vec3(0.290, 0.333, 0.408), vec3(0.392, 0.455, 0.545), uCyanShift * 0.5 + beamCore * 0.5);
+          float standbyAlpha = 0.24 * beamCore * depthFade;
+
+          vec3 outCol = mix(col, standbyCol, uStandby);
+          float outAlpha = mix(alpha, standbyAlpha, uStandby);
+          gl_FragColor = vec4(outCol * outAlpha, outAlpha);
         }
       `,
       transparent: true,
@@ -201,39 +211,45 @@ export function createFilaments(): CoreComponent {
   const webMat = new THREE.ShaderMaterial({
     uniforms: {
       uPhase: { value: 0 },
+      uStandby: { value: 0 },
     },
     vertexShader: /* glsl */ `
       ${SHARED_WAVE_GLSL}
       uniform float uPhase;
+      uniform float uStandby;
       attribute float aProgress;
       attribute vec2 aSeed;
       varying float vAlpha;
       varying float vCrest;
 
       void main() {
+        float isLive = 1.0 - uStandby;
         float baseR = length(position);
         vec3 dir = position / max(baseR, 0.0001);
-        vec2 w = coreWaveField(dir, uPhase);
+        vec2 w = coreWaveField(dir, uPhase) * isLive;
         vec3 displaced = dir * (baseR + w.x * 0.34);
 
         vec4 mvPos = modelViewMatrix * vec4(displaced, 1.0);
         gl_Position = projectionMatrix * mvPos;
 
         float sweep = 0.5 + 0.5 * sin(aProgress * 6.2831853 * 2.0 - uPhase * 2.0 * aSeed.y + aSeed.x);
-        float glow = pow(sweep, 3.0);
+        float glow = pow(sweep, 3.0) * isLive;
         float depthFade = smoothstep(8.2, 3.5, -mvPos.z);
 
         vCrest = w.y;
-        vAlpha = (0.045 + glow * 0.28 + w.y * 0.08) * (0.3 + 0.7 * depthFade);
+        vAlpha = mix(0.045 + glow * 0.28 + w.y * 0.08, 0.09, uStandby) * (0.3 + 0.7 * depthFade);
       }
     `,
     fragmentShader: /* glsl */ `
+      uniform float uStandby;
       varying float vAlpha;
       varying float vCrest;
 
       void main() {
         vec3 col = mix(vec3(0.55, 0.9, 1.0), vec3(0.95, 0.99, 1.0), vCrest * 0.7 + 0.2);
-        gl_FragColor = vec4(col * vAlpha, vAlpha);
+        vec3 standbyCol = vec3(0.392, 0.455, 0.545);
+        vec3 outCol = mix(col, standbyCol, uStandby);
+        gl_FragColor = vec4(outCol * vAlpha, vAlpha);
       }
     `,
     transparent: true,
@@ -248,16 +264,19 @@ export function createFilaments(): CoreComponent {
 
   return {
     group,
-    update(phase: number, _pixelRatio: number, audio: AudioReactiveState = ZERO_AUDIO) {
+    update(phase: number, _pixelRatio: number, audio: AudioReactiveState = ZERO_AUDIO, standby: boolean | number = false) {
+      const sb = typeof standby === 'number' ? Math.min(1, Math.max(0, standby)) : standby ? 1.0 : 0.0;
+      const live = 1.0 - sb;
       for (const m of materials) {
         if (m instanceof THREE.ShaderMaterial) {
           if (m.uniforms.uPhase) m.uniforms.uPhase.value = phase;
-          if (m.uniforms.uSpeak) m.uniforms.uSpeak.value = audio.speakLevel;
-          if (m.uniforms.uBass) m.uniforms.uBass.value = audio.speakBass;
-          if (m.uniforms.uListen) m.uniforms.uListen.value = audio.listenLevel;
+          if (m.uniforms.uSpeak) m.uniforms.uSpeak.value = audio.speakLevel * live;
+          if (m.uniforms.uBass) m.uniforms.uBass.value = audio.speakBass * live;
+          if (m.uniforms.uListen) m.uniforms.uListen.value = audio.listenLevel * live;
+          if (m.uniforms.uStandby) m.uniforms.uStandby.value = sb;
         }
       }
-      group.rotation.y = phase * 0.0;
+      group.rotation.y = 0;
     },
     dispose() {
       geometries.forEach((g) => g.dispose());

@@ -20,6 +20,7 @@ import android.hardware.camera2.CameraManager
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -54,6 +55,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
@@ -74,6 +76,11 @@ class AndroidBridge(
         const val LOCKED_ERROR_MESSAGE = "LOCKED: Please unlock your device first."
         const val POWER_OFF_ERROR_MESSAGE = "SYSTEM OFFLINE: Master Power is turned off."
         const val KEY_MASTER_POWER_ON = "master_power_on"
+        const val KEY_ELEVENLABS_API_KEY = "elevenlabs_api_key"
+        const val KEY_ELEVENLABS_VOICE_ID = "elevenlabs_voice_id"
+        const val KEY_USER_HONORIFIC = "user_honorific"
+        const val VOICE_ID_MALE = "C6J5avpvCt5D3XfSKeaC"
+        const val VOICE_ID_FEMALE = "weA4Q36twV5kwSaTEL0Q"
 
         @Volatile
         var pendingDeleteFile: String? = null
@@ -83,6 +90,23 @@ class AndroidBridge(
 
         @Volatile
         var pendingDeleteSize: String? = null
+
+        @Volatile
+        private var activeInstance: WeakReference<AndroidBridge>? = null
+
+        fun speakFromService(context: Context, text: String) {
+            if (!isMasterPowerOn(context)) return
+            val bridge = activeInstance?.get()
+            if (bridge != null) {
+                bridge.speak(text)
+            }
+        }
+
+        fun speakRelayAtMaxVolume(context: Context, text: String) {
+            if (!isMasterPowerOn(context)) return
+            val bridge = activeInstance?.get() ?: return
+            bridge.speakAtMaxVolumeInternal(text)
+        }
 
         fun isMasterPowerOn(context: Context): Boolean {
             return try {
@@ -139,6 +163,27 @@ class AndroidBridge(
             }
         }
 
+        fun isAccessibilityServiceEnabled(context: Context): Boolean {
+            if (SachuAccessibilityService.instance != null) return true
+            return try {
+                val enabledServices = Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ).orEmpty()
+                if (enabledServices.isBlank()) return false
+                val normalized = enabledServices.lowercase(Locale.ROOT)
+                val component = ComponentName(context, SachuAccessibilityService::class.java)
+                val fullName = component.flattenToString().lowercase(Locale.ROOT)
+                val shortName = component.flattenToShortString().lowercase(Locale.ROOT)
+                val pkgName = context.packageName.lowercase(Locale.ROOT)
+                normalized.contains(fullName) ||
+                    normalized.contains(shortName) ||
+                    normalized.contains(pkgName)
+            } catch (_: Exception) {
+                false
+            }
+        }
+
         fun formatFileSize(bytes: Long): String {
             return when {
                 bytes < 1024L -> "$bytes B"
@@ -176,7 +221,7 @@ class AndroidBridge(
                 return LOCKED_ERROR_MESSAGE
             }
             val allFilesOk = isAllFilesPermissionGranted(context)
-            val accessibilityOk = SachuAccessibilityService.instance != null
+            val accessibilityOk = isAccessibilityServiceEnabled(context)
             val missing = mutableListOf<String>()
             if (!allFilesOk) missing.add("All Files Storage Manager")
             if (!accessibilityOk) missing.add("Accessibility Service")
@@ -317,6 +362,10 @@ class AndroidBridge(
     @Volatile
     private var ttsSpeaking = false
     @Volatile
+    private var relayAudioPlaying = false
+    @Volatile
+    private var relayMediaPlayer: MediaPlayer? = null
+    @Volatile
     private var pendingSpeech: String? = null
 
     @Volatile
@@ -329,6 +378,7 @@ class AndroidBridge(
     private var nativeListeningTriedOnlineFallback = false
 
     init {
+        activeInstance = WeakReference(this)
         mainHandler.post {
             try {
                 tts = TextToSpeech(context.applicationContext, this)
@@ -347,7 +397,7 @@ class AndroidBridge(
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
                 setAudioAttributes(attrs)
-                setPitch(0.85f)
+                setPitch(getFallbackTtsPitch())
                 setSpeechRate(0.95f)
                 setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
@@ -380,7 +430,40 @@ class AndroidBridge(
         }
     }
 
-    // --- 0. Native Android TextToSpeech (deep authoritative Sachu AI tone) ---
+    // --- 0. Unified ElevenLabs Voice Sync & Native Android TextToSpeech Fallback ---
+
+    @JavascriptInterface
+    fun syncVoiceConfig(apiKey: String, voiceId: String, honorific: String) {
+        val cleanKey = apiKey.trim()
+        val normalizedHonorific = honorific.trim().lowercase(Locale.ROOT)
+        val isFemale = normalizedHonorific == "ma'am" ||
+            normalizedHonorific == "maam" ||
+            normalizedHonorific == "madam"
+        val canonicalHonorific = if (isFemale) "Ma'am" else "Sir"
+        val resolvedVoiceId = voiceId.trim().ifEmpty {
+            if (isFemale) VOICE_ID_FEMALE else VOICE_ID_MALE
+        }
+        prefs.edit()
+            .putString(KEY_ELEVENLABS_API_KEY, cleanKey)
+            .putString(KEY_ELEVENLABS_VOICE_ID, resolvedVoiceId)
+            .putString(KEY_USER_HONORIFIC, canonicalHonorific)
+            .apply()
+    }
+
+    private fun isFemaleHonorific(): Boolean {
+        val raw = prefs.getString(KEY_USER_HONORIFIC, "Sir").orEmpty().trim().lowercase(Locale.ROOT)
+        return raw == "ma'am" || raw == "maam" || raw == "madam"
+    }
+
+    private fun getFallbackTtsPitch(): Float {
+        return if (isFemaleHonorific()) 1.06f else 0.80f
+    }
+
+    private fun getActiveVoiceId(): String {
+        val saved = prefs.getString(KEY_ELEVENLABS_VOICE_ID, "").orEmpty().trim()
+        if (saved.isNotEmpty()) return saved
+        return if (isFemaleHonorific()) VOICE_ID_FEMALE else VOICE_ID_MALE
+    }
 
     @JavascriptInterface
     fun speak(text: String) {
@@ -422,7 +505,7 @@ class AndroidBridge(
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
             engine.setAudioAttributes(attrs)
-            engine.setPitch(0.85f)
+            engine.setPitch(getFallbackTtsPitch())
             engine.setSpeechRate(0.95f)
             ttsSpeaking = true
             val utteranceId = "sachu_${System.currentTimeMillis()}"
@@ -433,11 +516,191 @@ class AndroidBridge(
         }
     }
 
+    private fun fetchElevenLabsAudioBytes(text: String, apiKey: String, voiceId: String): ByteArray? {
+        val models = arrayOf("eleven_flash_v2_5", "eleven_turbo_v2_5")
+        val safeVoiceId = Uri.encode(voiceId)
+        for (modelId in models) {
+            var conn: HttpURLConnection? = null
+            try {
+                val endpoint = URL("https://api.elevenlabs.io/v1/text-to-speech/$safeVoiceId")
+                if (!endpoint.protocol.equals("https", ignoreCase = true) ||
+                    !endpoint.host.equals("api.elevenlabs.io", ignoreCase = true)
+                ) {
+                    return null
+                }
+                conn = (endpoint.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 10_000
+                    readTimeout = 20_000
+                    doOutput = true
+                    doInput = true
+                    useCaches = false
+                    instanceFollowRedirects = false
+                    setRequestProperty("xi-api-key", apiKey)
+                    setRequestProperty("Accept", "audio/mpeg")
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                }
+                val payload = JSONObject().apply {
+                    put("text", text)
+                    put("model_id", modelId)
+                    put(
+                        "voice_settings",
+                        JSONObject().apply {
+                            put("stability", 0.45)
+                            put("similarity_boost", 0.80)
+                        }
+                    )
+                }.toString()
+                conn.outputStream.use { out ->
+                    out.write(payload.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    if (bytes.isNotEmpty()) return bytes
+                } else if (code == 401 || code == 402 || code == 429) {
+                    Log.w("SachuTTS", "ElevenLabs relay stopped (HTTP $code) — falling back to TTS")
+                    return null
+                } else {
+                    Log.w("SachuTTS", "ElevenLabs model $modelId returned HTTP $code")
+                }
+            } catch (e: Exception) {
+                Log.w("SachuTTS", "ElevenLabs relay fetch failed ($modelId): ${e.message}")
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return null
+    }
+
+    private fun boostSpeakerphoneVolume() {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (am != null) {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = true
+                val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
+                val maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxVoice, 0)
+            }
+        } catch (e: Exception) {
+            Log.w("SachuTTS", "Unable to boost call relay volume: ${e.message}")
+        }
+    }
+
+    private fun releaseRelayMediaPlayer() {
+        relayAudioPlaying = false
+        val player = relayMediaPlayer
+        relayMediaPlayer = null
+        if (player != null) {
+            try {
+                player.setOnCompletionListener(null)
+                player.setOnErrorListener(null)
+                if (player.isPlaying) {
+                    player.stop()
+                }
+            } catch (_: Exception) {
+                // ignore stop race
+            }
+            try {
+                player.release()
+            } catch (_: Exception) {
+                // ignore release race
+            }
+        }
+    }
+
+    private fun fallbackRelayToNativeTts(cleaned: String) {
+        mainHandler.post {
+            boostSpeakerphoneVolume()
+            if (ttsReady && tts != null) {
+                speakInternal(cleaned)
+            } else {
+                pendingSpeech = cleaned
+            }
+        }
+    }
+
+    private fun speakAtMaxVolumeInternal(text: String) {
+        val cleaned = text.replace(Regex("[*_`#>\\[\\]]"), "").trim()
+        if (cleaned.isEmpty()) return
+
+        val apiKey = prefs.getString(KEY_ELEVENLABS_API_KEY, "").orEmpty().trim()
+        val voiceId = getActiveVoiceId()
+
+        if (apiKey.isEmpty() || !checkNetworkAvailable(context)) {
+            fallbackRelayToNativeTts(cleaned)
+            return
+        }
+
+        Thread {
+            val audioBytes = fetchElevenLabsAudioBytes(cleaned, apiKey, voiceId)
+            if (audioBytes == null || audioBytes.isEmpty() || !isMasterPowerOn(context)) {
+                if (isMasterPowerOn(context)) {
+                    fallbackRelayToNativeTts(cleaned)
+                }
+                return@Thread
+            }
+
+            val cacheFile = try {
+                File(context.cacheDir, "sachu_relay.mp3").also { file ->
+                    FileOutputStream(file).use { it.write(audioBytes) }
+                }
+            } catch (e: Exception) {
+                Log.w("SachuTTS", "Failed to write relay MP3: ${e.message}")
+                fallbackRelayToNativeTts(cleaned)
+                return@Thread
+            }
+
+            mainHandler.post {
+                if (!isMasterPowerOn(context)) {
+                    cacheFile.delete()
+                    return@post
+                }
+                boostSpeakerphoneVolume()
+                releaseRelayMediaPlayer()
+                try {
+                    val attrs = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                    val player = MediaPlayer().apply {
+                        setAudioAttributes(attrs)
+                        setDataSource(cacheFile.absolutePath)
+                        setVolume(1.0f, 1.0f)
+                        setOnCompletionListener {
+                            releaseRelayMediaPlayer()
+                            cacheFile.delete()
+                        }
+                        setOnErrorListener { _, _, _ ->
+                            releaseRelayMediaPlayer()
+                            cacheFile.delete()
+                            fallbackRelayToNativeTts(cleaned)
+                            true
+                        }
+                        prepare()
+                        start()
+                    }
+                    relayMediaPlayer = player
+                    relayAudioPlaying = true
+                } catch (e: Exception) {
+                    Log.w("SachuTTS", "ElevenLabs MediaPlayer relay failed: ${e.message}")
+                    releaseRelayMediaPlayer()
+                    cacheFile.delete()
+                    fallbackRelayToNativeTts(cleaned)
+                }
+            }
+        }.start()
+    }
+
     @JavascriptInterface
     fun stopSpeaking() {
         pendingSpeech = null
         ttsSpeaking = false
         mainHandler.post {
+            releaseRelayMediaPlayer()
             try {
                 tts?.stop()
             } catch (_: Exception) {
@@ -448,7 +711,7 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun isSpeaking(): Boolean {
-        return ttsSpeaking || (try { tts?.isSpeaking == true } catch (_: Exception) { false })
+        return relayAudioPlaying || ttsSpeaking || (try { tts?.isSpeaking == true } catch (_: Exception) { false })
     }
 
     fun release() {
@@ -456,6 +719,7 @@ class AndroidBridge(
         pendingSpeech = null
         ttsSpeaking = false
         mainHandler.post {
+            releaseRelayMediaPlayer()
             try {
                 tts?.stop()
                 tts?.shutdown()
@@ -881,15 +1145,22 @@ class AndroidBridge(
         val runtimeGranted = (context as? MainActivity)?.hasAllCoreRuntimePermissions() ?: false
 
         return JSONObject().apply {
-            put("accessibility", SachuAccessibilityService.instance != null)
+            put("accessibility", isAccessibilityServiceEnabled())
             put("notifications", enabledListeners.contains(context.packageName))
             put("allFiles", allFilesGranted)
             put("writeSettings", writeSettingsGranted)
             put("batteryOptimization", batteryExempt)
             put("dndPolicy", dndAccess)
             put("runtime", runtimeGranted)
+            put("callPhone", hasPermission(Manifest.permission.CALL_PHONE))
+            put("readContacts", hasPermission(Manifest.permission.READ_CONTACTS))
+            put("camera", hasPermission(Manifest.permission.CAMERA))
+            put("modifyAudioSettings", hasPermission(Manifest.permission.MODIFY_AUDIO_SETTINGS))
+            put("readPhoneState", hasPermission(Manifest.permission.READ_PHONE_STATE))
         }.toString()
     }
+
+    private fun isAccessibilityServiceEnabled(): Boolean = isAccessibilityServiceEnabled(context)
 
     @JavascriptInterface
     fun setDefaultAssistant() {
@@ -1101,12 +1372,17 @@ class AndroidBridge(
             }
 
             val service = SachuAccessibilityService.instance
-                ?: return JSONObject().apply {
+            if (service == null) {
+                val msg = "Accessibility permission is not enabled yet. Please turn on Sachu AI in Android Accessibility settings so I can execute this sequence."
+                speak(msg)
+                return JSONObject().apply {
                     put("ok", false)
                     put("needsPermission", true)
                     put("missingPermissions", JSONArray().put("Accessibility Service"))
-                    put("message", "Accessibility Service is not enabled. Enable Sachu AI in Accessibility settings so I can execute multi-step actions.")
+                    put("message", msg)
+                    put("speak", msg)
                 }.toString()
+            }
 
             val (started, count) = service.executeActionPlanAsync(steps.toString()) { statusObj ->
                 emitActionPlanStatus(statusObj)
@@ -1125,6 +1401,60 @@ class AndroidBridge(
         } catch (e: Exception) {
             statusJson(false, e.message ?: "Failed to execute action plan.")
         }
+    }
+
+    /**
+     * Executes an ordered JSON array of atomic device automation actions sequentially
+     * (e.g., OPEN_CAMERA -> SWITCH_SELFIE -> CAPTURE_PHOTO -> SEND_WHATSAPP_MEDIA).
+     */
+    @JavascriptInterface
+    fun executeSequence(stepsJson: String): String {
+        return executeActionPlan(stepsJson)
+    }
+
+    /**
+     * Universal Autonomous Task Executor: runs dynamic multi-step plans including
+     * OPEN_APP, CAPTURE_GALLERY_PHOTO, CALL_AND_SPEAK_RELAY, UI_INTERACT, and READ_SCREEN_AND_DECIDE.
+     */
+    @JavascriptInterface
+    fun executeAutonomousTask(taskPlanJson: String): String {
+        return executeActionPlan(taskPlanJson)
+    }
+
+    /**
+     * Returns a compact JSON snapshot of the active window's Accessibility node hierarchy
+     * for the dynamic Gemini Screen Co-Pilot loop.
+     */
+    @JavascriptInterface
+    fun getScreenNodesJson(): String {
+        if (!isMasterPowerOn(context)) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", POWER_OFF_ERROR_MESSAGE)
+            }.toString()
+        }
+        val service = SachuAccessibilityService.instance
+            ?: return JSONObject().apply {
+                put("ok", false)
+                put("error", "Accessibility Service is not enabled.")
+            }.toString()
+        return service.getScreenNodesJson()
+    }
+
+    /**
+     * Executes a single dynamic UI step (CLICK, TYPE, SCROLL, BACK, HOME) chosen by Gemini.
+     */
+    @JavascriptInterface
+    fun performDynamicAction(actionJson: String): String {
+        if (!isMasterPowerOn(context)) {
+            return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        }
+        if (isDeviceLocked(context)) {
+            return statusJson(false, LOCKED_ERROR_MESSAGE)
+        }
+        val service = SachuAccessibilityService.instance
+            ?: return statusJson(false, "Accessibility Service is not enabled.")
+        return service.performDynamicAction(actionJson)
     }
 
     /**

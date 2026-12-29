@@ -28,6 +28,7 @@ import {
   loadStoredSettings,
   saveStoredSettings,
   sendAssistantMessage,
+  syncCurrentVoiceConfig,
 } from './services/aiClient';
 import { SachuVoiceEngine } from './services/voiceEngine';
 import { SachuWakeWordListener } from './services/wakeWord';
@@ -44,6 +45,7 @@ import {
   looksLikeActionCommand,
   parseOfflineActionPlan,
   planCommandWithAI,
+  runDynamicScreenLoop,
 } from './services/actionPlanner';
 import { ScreenWakeLockManager } from './audio/wakeLock';
 import type {
@@ -191,6 +193,11 @@ export default function App() {
 
   useEffect(() => {
     settingsRef.current = settings;
+    voiceEngineRef.current?.setVoiceConfig({
+      apiKey: settings.elevenLabsApiKey,
+      honorific: settings.honorific,
+    });
+    syncCurrentVoiceConfig(settings);
   }, [settings]);
 
   useEffect(() => {
@@ -242,6 +249,11 @@ export default function App() {
   // Mount Three.js harmonic particle sphere & voice/wake-lock engines once
   useEffect(() => {
     const voiceEngine = new SachuVoiceEngine();
+    voiceEngine.setVoiceConfig({
+      apiKey: settingsRef.current.elevenLabsApiKey,
+      honorific: settingsRef.current.honorific,
+    });
+    syncCurrentVoiceConfig(settingsRef.current);
     const wakeWord = new SachuWakeWordListener();
     const wakeLock = new ScreenWakeLockManager();
     voiceEngineRef.current = voiceEngine;
@@ -371,6 +383,30 @@ export default function App() {
           },
         ]);
         if (msg) showNotice(msg);
+        return;
+      }
+
+      if (payload.phase === 'screen_decide_request' && payload.goal) {
+        void (async () => {
+          const resultMsg = await runDynamicScreenLoop(
+            payload.goal ?? '',
+            settingsRef.current,
+            (stepMsg) => showNotice(stepMsg)
+          );
+          if (resultMsg) {
+            showNotice(resultMsg);
+            window.AndroidBridge?.speak?.(resultMsg);
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `copilot-${Date.now()}`,
+                role: 'assistant',
+                text: resultMsg,
+                timestamp: formatTimestamp(),
+              },
+            ]);
+          }
+        })();
         return;
       }
 
@@ -577,7 +613,13 @@ export default function App() {
     setLiveCallActive(false);
     liveCallRef.current = false;
     clearStoredKeys();
-    setSettings((prev) => ({ ...prev, geminiKey: '', openRouterKey: '' }));
+    setSettings((prev) => ({
+      ...prev,
+      geminiKey: '',
+      openRouterKey: '',
+      elevenLabsApiKey: '',
+    }));
+    voiceEngineRef.current?.setVoiceConfig({ apiKey: '' });
     setPreviewInfoNote(null);
     voiceEngineRef.current?.stopListening();
     voiceEngineRef.current?.stopSpeaking();
@@ -796,6 +838,15 @@ export default function App() {
           }
           if (routed.pendingConfirmation) {
             setPendingConfirmation(routed.pendingConfirmation);
+          }
+          if (routed.honorificChanged) {
+            const nextHonorific = routed.honorificChanged;
+            handleUpdateSettings({ honorific: nextHonorific });
+            voiceEngine?.setVoiceConfig({ honorific: nextHonorific });
+            syncCurrentVoiceConfig({
+              elevenLabsApiKey: settingsRef.current.elevenLabsApiKey,
+              honorific: nextHonorific,
+            });
           }
           if (routed.handled && routed.reply) {
             speakAndAppend(routed.reply);

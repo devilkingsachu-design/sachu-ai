@@ -51,11 +51,13 @@ export function createFloatingParticles(): CoreComponent {
       uPhase: { value: 0 },
       uPixelRatio: { value: 1 },
       uSpeak: { value: 0 },
+      uStandby: { value: 0 },
     },
     vertexShader: /* glsl */ `
       uniform float uPhase;
       uniform float uPixelRatio;
       uniform float uSpeak;
+      uniform float uStandby;
       attribute vec4 aOrbit;
       attribute vec4 aSeed;
       varying float vAlpha;
@@ -63,9 +65,10 @@ export function createFloatingParticles(): CoreComponent {
       varying float vBlur;
 
       void main() {
-        float r = aOrbit.x + sin(uPhase * 2.0 + aSeed.y) * 0.12;
-        float a = aOrbit.y + uPhase * aSeed.x;
-        float bob = sin(uPhase * 2.0 + aSeed.y * 1.5) * 0.18;
+        float isLive = 1.0 - uStandby;
+        float r = aOrbit.x + sin(uPhase * 2.0 + aSeed.y) * 0.12 * isLive;
+        float a = aOrbit.y + uPhase * aSeed.x * isLive;
+        float bob = sin(uPhase * 2.0 + aSeed.y * 1.5) * 0.18 * isLive;
 
         vec3 p = vec3(cos(a) * r, bob, sin(a) * r);
 
@@ -85,8 +88,8 @@ export function createFloatingParticles(): CoreComponent {
         float dof = clamp(abs(dist - 5.0) / 3.0, 0.0, 1.0);
         vBlur = dof;
 
-        float twinkle = 0.45 + 0.55 * sin(uPhase * 2.0 + aSeed.y * 2.0);
-        vAlpha = twinkle * (0.28 + 0.62 * (1.0 - dof * 0.48)) * (1.0 + uSpeak * 0.45);
+        float twinkle = mix(0.45 + 0.55 * sin(uPhase * 2.0 + aSeed.y * 2.0), 0.78, uStandby);
+        vAlpha = twinkle * (0.28 + 0.62 * (1.0 - dof * 0.48)) * (1.0 + uSpeak * 0.45) * mix(1.0, 0.45, uStandby);
         vTint = aSeed.w;
 
         float ptSize = (18.0 * aSeed.z * (1.0 + dof * 0.9) * (1.0 + uSpeak * 0.16)) * uPixelRatio / max(1.1, dist);
@@ -94,6 +97,7 @@ export function createFloatingParticles(): CoreComponent {
       }
     `,
     fragmentShader: /* glsl */ `
+      uniform float uStandby;
       varying float vAlpha;
       varying float vTint;
       varying float vBlur;
@@ -111,9 +115,11 @@ export function createFloatingParticles(): CoreComponent {
         vec3 cyan = vec3(0.62, 0.93, 1.0);
         vec3 white = vec3(1.0, 1.0, 1.0);
         vec3 col = mix(cyan, white, vTint * 0.6 + glow * 0.4);
+        vec3 standbyCol = mix(vec3(0.290, 0.333, 0.408), vec3(0.392, 0.455, 0.545), vTint * 0.5 + glow * 0.5);
 
+        vec3 outCol = mix(col, standbyCol, uStandby);
         float a = mask * vAlpha;
-        gl_FragColor = vec4(col * a, a);
+        gl_FragColor = vec4(outCol * a, a);
       }
     `,
     transparent: true,
@@ -155,33 +161,37 @@ export function createFloatingParticles(): CoreComponent {
     uniforms: {
       uPhase: { value: 0 },
       uPixelRatio: { value: 1 },
+      uStandby: { value: 0 },
     },
     vertexShader: /* glsl */ `
       uniform float uPhase;
       uniform float uPixelRatio;
+      uniform float uStandby;
       attribute vec4 aSeed;
       varying float vAlpha;
       varying float vTint;
 
       void main() {
+        float isLive = 1.0 - uStandby;
         vec3 p = position;
-        p.x += sin(uPhase + aSeed.w) * aSeed.x;
-        p.y += cos(uPhase + aSeed.w * 1.3) * aSeed.y;
-        p.z += sin(uPhase + aSeed.w * 0.7) * 0.14;
+        p.x += sin(uPhase + aSeed.w) * aSeed.x * isLive;
+        p.y += cos(uPhase + aSeed.w * 1.3) * aSeed.y * isLive;
+        p.z += sin(uPhase + aSeed.w * 0.7) * 0.14 * isLive;
 
         vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
         gl_Position = projectionMatrix * mvPos;
 
         float dist = -mvPos.z;
-        float twinkle = 0.4 + 0.6 * sin(uPhase * 2.0 + aSeed.w * 3.0);
+        float twinkle = mix(0.4 + 0.6 * sin(uPhase * 2.0 + aSeed.w * 3.0), 0.7, uStandby);
         float nearFade = smoothstep(0.8, 2.2, dist);
-        vAlpha = twinkle * nearFade * 0.34;
+        vAlpha = twinkle * nearFade * mix(0.34, 0.16, uStandby);
         vTint = fract(aSeed.w * 2.13);
 
         gl_PointSize = clamp((24.0 * aSeed.z) * uPixelRatio / max(1.2, dist), 1.5, 22.0 * uPixelRatio);
       }
     `,
     fragmentShader: /* glsl */ `
+      uniform float uStandby;
       varying float vAlpha;
       varying float vTint;
 
@@ -195,8 +205,10 @@ export function createFloatingParticles(): CoreComponent {
         float mask = mix(bokeh, core, 0.55);
 
         vec3 col = mix(vec3(0.55, 0.88, 1.0), vec3(0.95, 0.99, 1.0), vTint * 0.7);
+        vec3 standbyCol = mix(vec3(0.290, 0.333, 0.408), vec3(0.392, 0.455, 0.545), vTint * 0.6);
+        vec3 outCol = mix(col, standbyCol, uStandby);
         float a = mask * vAlpha;
-        gl_FragColor = vec4(col * a, a);
+        gl_FragColor = vec4(outCol * a, a);
       }
     `,
     transparent: true,
@@ -211,13 +223,17 @@ export function createFloatingParticles(): CoreComponent {
 
   return {
     group,
-    update(phase: number, pixelRatio: number, audio: AudioReactiveState = ZERO_AUDIO) {
+    update(phase: number, pixelRatio: number, audio: AudioReactiveState = ZERO_AUDIO, standby: boolean | number = false) {
+      const sb = typeof standby === 'number' ? Math.min(1, Math.max(0, standby)) : standby ? 1.0 : 0.0;
+      const live = 1.0 - sb;
       innerMat.uniforms.uPhase.value = phase;
       innerMat.uniforms.uPixelRatio.value = pixelRatio;
-      innerMat.uniforms.uSpeak.value = audio.speakLevel;
+      innerMat.uniforms.uSpeak.value = audio.speakLevel * live;
+      innerMat.uniforms.uStandby.value = sb;
       outerMat.uniforms.uPhase.value = phase;
       outerMat.uniforms.uPixelRatio.value = pixelRatio;
-      group.rotation.y = phase * 0.0;
+      outerMat.uniforms.uStandby.value = sb;
+      group.rotation.y = 0;
     },
     dispose() {
       geometries.forEach((g) => g.dispose());

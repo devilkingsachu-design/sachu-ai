@@ -85,6 +85,8 @@ class MainActivity : Activity() {
         Manifest.permission.CALL_PHONE,
         Manifest.permission.READ_CALL_LOG,
         Manifest.permission.ANSWER_PHONE_CALLS,
+        Manifest.permission.READ_PHONE_STATE,
+        Manifest.permission.MODIFY_AUDIO_SETTINGS,
         Manifest.permission.READ_CALENDAR,
         Manifest.permission.WRITE_CALENDAR,
         Manifest.permission.ACCESS_FINE_LOCATION,
@@ -625,6 +627,7 @@ class MainActivity : Activity() {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             list.add(Manifest.permission.POST_NOTIFICATIONS)
+            list.add(Manifest.permission.READ_MEDIA_IMAGES)
         }
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
             list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
@@ -650,6 +653,7 @@ class MainActivity : Activity() {
             Manifest.permission.READ_CONTACTS,
             Manifest.permission.READ_SMS,
             Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.READ_CALENDAR,
             Manifest.permission.ACCESS_FINE_LOCATION
         )

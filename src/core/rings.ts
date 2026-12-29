@@ -28,6 +28,7 @@ export function createOrbitRings(): CoreComponent {
         uHighlight: { value: arcHighlight },
         uSpeak: { value: 0 },
         uListen: { value: 0 },
+        uStandby: { value: 0 },
       },
       vertexShader: /* glsl */ `
         varying float vAngle;
@@ -47,6 +48,7 @@ export function createOrbitRings(): CoreComponent {
         uniform float uHighlight;
         uniform float uSpeak;
         uniform float uListen;
+        uniform float uStandby;
         varying float vAngle;
         varying float vDepth;
 
@@ -55,7 +57,13 @@ export function createOrbitRings(): CoreComponent {
           float depthFade = smoothstep(9.0, 3.0, vDepth) * 0.72 + 0.28;
           float a = uOpacity * mix(0.6, 1.0, glint * uHighlight) * depthFade * (1.0 + uSpeak * 0.6 + uListen * 0.24);
           vec3 col = mix(uColor, vec3(1.0), pow(glint, 3.0) * 0.45 + uSpeak * 0.2);
-          gl_FragColor = vec4(col * a, a);
+
+          vec3 standbyCol = mix(vec3(0.32, 0.37, 0.45), vec3(0.392, 0.455, 0.545), depthFade);
+          float standbyAlpha = 0.45 * depthFade;
+
+          vec3 outCol = mix(col, standbyCol, uStandby);
+          float outAlpha = mix(a, standbyAlpha, uStandby);
+          gl_FragColor = vec4(outCol * outAlpha, outAlpha);
         }
       `,
       transparent: true,
@@ -156,7 +164,7 @@ export function createOrbitRings(): CoreComponent {
       geometries.push(nodeGeo);
 
       const nodeMat = new THREE.ShaderMaterial({
-        uniforms: { uPixelRatio: { value: 1 }, uSpeak: { value: 0 } },
+        uniforms: { uPixelRatio: { value: 1 }, uSpeak: { value: 0 }, uStandby: { value: 0 } },
         vertexShader: /* glsl */ `
           uniform float uPixelRatio;
           uniform float uSpeak;
@@ -167,12 +175,15 @@ export function createOrbitRings(): CoreComponent {
           }
         `,
         fragmentShader: /* glsl */ `
+          uniform float uStandby;
           void main() {
             vec2 c = gl_PointCoord - 0.5;
             float d = length(c) * 2.0;
             if (d > 1.0) discard;
             float g = exp(-d * d * 4.8);
-            gl_FragColor = vec4(vec3(0.95, 0.99, 1.0) * g * 0.92, g * 0.92);
+            vec3 outCol = mix(vec3(0.95, 0.99, 1.0), vec3(0.392, 0.455, 0.545), uStandby);
+            float outAlpha = g * mix(0.92, 0.45, uStandby);
+            gl_FragColor = vec4(outCol * outAlpha, outAlpha);
           }
         `,
         transparent: true,
@@ -189,19 +200,31 @@ export function createOrbitRings(): CoreComponent {
 
   return {
     group,
-    update(phase: number, pixelRatio: number, audio: AudioReactiveState = ZERO_AUDIO) {
-      for (const item of items) {
-        item.spinAngle += 0.014 * item.speed;
-        item.pivot.rotation.y = item.spinAngle;
-        item.pivot.rotation.x += item.tiltSpeedX;
-        item.pivot.rotation.z += item.tiltSpeedZ;
+    update(
+      phase: number,
+      pixelRatio: number,
+      audio: AudioReactiveState = ZERO_AUDIO,
+      standby: boolean | number = false,
+      ringSpeedScale?: number
+    ) {
+      const sb = typeof standby === 'number' ? Math.min(1, Math.max(0, standby)) : standby ? 1.0 : 0.0;
+      const live = 1.0 - sb;
+      const speedMult = ringSpeedScale !== undefined ? ringSpeedScale : live;
+      if (Math.abs(speedMult) > 1e-4) {
+        for (const item of items) {
+          item.spinAngle += 0.014 * item.speed * speedMult;
+          item.pivot.rotation.y = item.spinAngle;
+          item.pivot.rotation.x += item.tiltSpeedX * speedMult;
+          item.pivot.rotation.z += item.tiltSpeedZ * speedMult;
+        }
       }
       for (const m of materials) {
         if (m instanceof THREE.ShaderMaterial) {
           if (m.uniforms.uPhase) m.uniforms.uPhase.value = phase;
           if (m.uniforms.uPixelRatio) m.uniforms.uPixelRatio.value = pixelRatio;
-          if (m.uniforms.uSpeak) m.uniforms.uSpeak.value = audio.speakLevel;
-          if (m.uniforms.uListen) m.uniforms.uListen.value = audio.listenLevel;
+          if (m.uniforms.uSpeak) m.uniforms.uSpeak.value = audio.speakLevel * live;
+          if (m.uniforms.uListen) m.uniforms.uListen.value = audio.listenLevel * live;
+          if (m.uniforms.uStandby) m.uniforms.uStandby.value = sb;
         }
       }
     },
