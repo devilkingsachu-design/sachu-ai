@@ -26,7 +26,7 @@ class CallRejectActionReceiver : BroadcastReceiver() {
 
         // Dismiss the incoming call notification
         try {
-            val manager = context.getSystemService(Context.ANDROID_ID.javaClass.let { Context.NOTIFICATION_SERVICE }) as? android.app.NotificationManager
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
             manager?.cancel(IncomingCallReceiver.NOTIFICATION_ID)
         } catch (_: Exception) {
         }
