@@ -186,6 +186,12 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
         }
 
         fun hide(context: Context) {
+            val inst = instance
+            if (inst != null) {
+                inst.mainHandler.post {
+                    inst.stopAllAndFinish()
+                }
+            }
             try {
                 context.stopService(Intent(context, FloatingHologramService::class.java))
             } catch (_: Exception) {
@@ -199,6 +205,7 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
     private var hologramView: MiniHologramView? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var dismissRunnable: Runnable? = null
+    private var idleDismissRunnable: Runnable? = null
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -262,15 +269,18 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                     override fun onDone(utteranceId: String?) {
                         ttsSpeaking = false
                         mainHandler.post {
-                            if (continuousListeningEnabled && AndroidBridge.isMasterPowerOn(this@FloatingHologramService)) {
+                            if (continuousListeningEnabled && AndroidBridge.isMasterPowerOn(this@FloatingHologramService) && isTaskActive()) {
                                 applyVisualState(OverlayState.LISTENING, "Listening")
                                 mainHandler.postDelayed({
-                                    if (continuousListeningEnabled && !ttsSpeaking) {
+                                    if (continuousListeningEnabled && !ttsSpeaking && isTaskActive()) {
                                         startRecognizerInternal()
+                                        scheduleIdleAutoDismiss(8000L)
+                                    } else {
+                                        stopAllAndFinish()
                                     }
                                 }, RESUME_LISTENING_DELAY_MS)
                             } else {
-                                applyVisualState(OverlayState.SCANNING, currentStatusLabel)
+                                stopAllAndFinish()
                             }
                         }
                     }
@@ -279,12 +289,17 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                     override fun onError(utteranceId: String?) {
                         ttsSpeaking = false
                         mainHandler.post {
-                            if (continuousListeningEnabled && AndroidBridge.isMasterPowerOn(this@FloatingHologramService)) {
+                            if (continuousListeningEnabled && AndroidBridge.isMasterPowerOn(this@FloatingHologramService) && isTaskActive()) {
                                 mainHandler.postDelayed({
-                                    if (continuousListeningEnabled && !ttsSpeaking) {
+                                    if (continuousListeningEnabled && !ttsSpeaking && isTaskActive()) {
                                         startRecognizerInternal()
+                                        scheduleIdleAutoDismiss(8000L)
+                                    } else {
+                                        stopAllAndFinish()
                                     }
                                 }, RESUME_LISTENING_DELAY_MS)
+                            } else {
+                                stopAllAndFinish()
                             }
                         }
                     }
@@ -399,6 +414,13 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             currentState = state
             currentStatusLabel = statusText
 
+            val a11y = SachuAccessibilityService.instance
+            val topPkg = a11y?.safeRoot()?.packageName?.toString()
+            if (topPkg != null && SachuAccessibilityService.isFinancialOrPaymentPackage(topPkg)) {
+                stopAllAndFinish()
+                return@post
+            }
+
             val wm = windowManager ?: return@post
             val existing = hologramView
             if (existing != null) {
@@ -407,6 +429,7 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                 existing.animate().alpha(TARGET_ALPHA).setDuration(180L).start()
                 isShowing = true
                 updateForegroundNotification()
+                scheduleIdleAutoDismiss(8000L)
                 return@post
             }
 
@@ -447,6 +470,7 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                 isShowing = true
                 orb.animate().alpha(TARGET_ALPHA).setDuration(260L).start()
                 updateForegroundNotification()
+                scheduleIdleAutoDismiss(8000L)
             } catch (_: Exception) {
                 hologramView = null
                 isShowing = false
@@ -537,15 +561,27 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                 override fun onResults(results: Bundle?) {
                     recognizerActive = false
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                    handleVoiceCommandMatches(matches)
-                    scheduleNextContinuousCycle(delayMs = if (ttsSpeaking) 650L else 350L)
+                    if (matches.isNotEmpty()) {
+                        handleVoiceCommandMatches(matches)
+                    }
+                    if (continuousListeningEnabled && isTaskActive()) {
+                        scheduleNextContinuousCycle(delayMs = if (ttsSpeaking) 650L else 350L)
+                        scheduleIdleAutoDismiss(8000L)
+                    } else {
+                        stopAllAndFinish()
+                    }
                 }
 
                 override fun onError(error: Int) {
                     recognizerActive = false
+                    if (!isTaskActive()) {
+                        stopAllAndFinish()
+                        return
+                    }
                     if (!continuousListeningEnabled || ttsSpeaking) return
                     val retryDelay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 900L else 450L
                     scheduleNextContinuousCycle(retryDelay)
+                    scheduleIdleAutoDismiss(8000L)
                 }
             })
 
@@ -686,7 +722,12 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun stopAllAndFinish() {
+        dismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        dismissRunnable = null
+        idleDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        idleDismissRunnable = null
         continuousListeningEnabled = false
+        recognizerActive = false
         ttsSpeaking = false
         pendingSpeakText = null
         mainHandler.post {
@@ -696,7 +737,8 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             } catch (_: Exception) {
                 // ignore
             }
-            fadeOutAndStop()
+            removeOverlayImmediate()
+            stopSelf()
         }
     }
 
@@ -720,6 +762,8 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
     private fun removeOverlayImmediate() {
         dismissRunnable?.let { mainHandler.removeCallbacks(it) }
         dismissRunnable = null
+        idleDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        idleDismissRunnable = null
         hologramView?.stopAnimation()
         val view = hologramView
         hologramView = null
@@ -731,6 +775,24 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                 // Ignore if already detached
             }
         }
+    }
+
+    private fun isTaskActive(): Boolean {
+        val a11y = SachuAccessibilityService.instance ?: return false
+        return a11y.isAnyTaskActive()
+    }
+
+    private fun scheduleIdleAutoDismiss(timeoutMs: Long = 8000L) {
+        idleDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (!isTaskActive() && !ttsSpeaking && !recognizerActive) {
+                stopAllAndFinish()
+            } else if (isTaskActive()) {
+                scheduleIdleAutoDismiss(4000L)
+            }
+        }
+        idleDismissRunnable = r
+        mainHandler.postDelayed(r, timeoutMs)
     }
 
     private fun createNotificationChannel() {

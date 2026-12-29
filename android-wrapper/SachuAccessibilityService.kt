@@ -133,6 +133,34 @@ class SachuAccessibilityService : AccessibilityService() {
             instance?.scheduleWhatsAppAutoSendPoll()
         }
 
+        private val EXPLICIT_FINANCIAL_PACKAGES = setOf(
+            "com.google.android.apps.nbu.paisa.user",
+            "com.phonepe.app",
+            "net.one97.paytm",
+            "in.org.npci.upiapp",
+            "com.dreamplug.androidapp",
+            "com.mobikwik_new",
+            "com.freecharge.android",
+            "com.paypal.android.p2pmobile",
+            "com.csam.icici.bank.imobile",
+            "com.sbi.lotusintouch",
+            "com.snapwork.hdfc",
+            "com.axis.mobile",
+            "com.kotak.bank.mobile",
+            "com.fss.indus"
+        )
+
+        private val FINANCIAL_KEYWORDS = listOf(
+            "upi", "pay", "paisa", "bank", "wallet", "finance", "netbanking"
+        )
+
+        fun isFinancialOrPaymentPackage(pkg: String): Boolean {
+            val clean = pkg.trim().lowercase(Locale.ROOT)
+            if (clean.isEmpty()) return false
+            if (EXPLICIT_FINANCIAL_PACKAGES.contains(clean)) return true
+            return FINANCIAL_KEYWORDS.any { clean.contains(it) }
+        }
+
         private val SENSITIVE_KEYWORDS = listOf(
             "send", "pay", "buy", "purchase", "checkout", "place order",
             "delete", "remove permanently", "uninstall", "transfer", "confirm payment"
@@ -287,8 +315,13 @@ class SachuAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString() ?: return
+        if (isFinancialOrPaymentPackage(pkg)) {
+            FloatingHologramService.hide(this)
+            return
+        }
         if (!AndroidBridge.isMasterPowerOn(this)) return
-        val eventPkg = event?.packageName?.toString().orEmpty()
+        val eventPkg = pkg
 
         if (pendingVoiceNoteAutoSend) {
             if (pendingVoiceNoteAutoSendExpiryMs > 0L &&
@@ -1757,6 +1790,17 @@ class SachuAccessibilityService : AccessibilityService() {
 
     // --- Universal Autonomous Agent Helpers ---
 
+    fun isAnyTaskActive(): Boolean {
+        return activePlanId != 0L ||
+            orderState != OrderState.IDLE ||
+            travelState != TravelState.IDLE ||
+            pendingVoiceStage > 0 ||
+            pendingVoiceNoteAutoSend ||
+            pendingWhatsAppAutoSend ||
+            !pendingAutoSendText.isNullOrBlank() ||
+            voiceNoteAutomationRunning.get()
+    }
+
     fun isAwaitingOrderConfirmation(): Boolean {
         return orderState == OrderState.AWAITING_ORDER_CONFIRMATION &&
             System.currentTimeMillis() <= orderConfirmationExpiryMs
@@ -2564,10 +2608,10 @@ class SachuAccessibilityService : AccessibilityService() {
                 finishAtTravelSecurityOrPaymentScreen(honorific)
             } else {
                 travelState = TravelState.IDLE
-                FloatingHologramService.speakAndListen(
+                FloatingHologramService.hide(this)
+                AndroidBridge.speakFromService(
                     this,
-                    "$honorific, I have prepared your selection on $pendingTravelAppLabel. Review seat or passenger details and complete payment manually.",
-                    listenAfter = true
+                    "$honorific, I have prepared your selection on $pendingTravelAppLabel. Review seat or passenger details and complete payment manually."
                 )
             }
         }
