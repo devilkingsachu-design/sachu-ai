@@ -42,6 +42,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
 import android.util.Base64
@@ -81,6 +82,142 @@ class AndroidBridge(
         const val KEY_USER_HONORIFIC = "user_honorific"
         const val VOICE_ID_MALE = "C6J5avpvCt5D3XfSKeaC"
         const val VOICE_ID_FEMALE = "weA4Q36twV5kwSaTEL0Q"
+
+        /**
+         * Normalizes a raw contact phone value into ONE clean dialable number (max 13 chars).
+         * Prevents dialing concatenated multi-number strings (e.g., 28+ digits).
+         */
+        fun normalizeSinglePhoneNumber(raw: String): String? {
+            val firstChunk = raw.trim()
+                .split(Regex("[,;\\n\\r|/]+"))
+                .firstOrNull { chunk -> chunk.count { it.isDigit() } >= 10 }
+                ?: return null
+            val stripped = firstChunk.replace(Regex("[^+0-9]"), "")
+            val hasLeadingPlus = stripped.startsWith("+")
+            val digits = stripped.replace("+", "")
+            if (digits.length < 10) return null
+
+            val normalized = when {
+                hasLeadingPlus && digits.length in 10..12 -> "+$digits"
+                digits.length == 10 -> "+91$digits"
+                digits.length == 11 && digits.startsWith("0") -> "+91${digits.drop(1)}"
+                digits.length == 12 && digits.startsWith("91") -> "+$digits"
+                else -> "+91${digits.takeLast(10)}"
+            }
+            return if (isDialablePhoneLength(normalized)) normalized else null
+        }
+
+        fun isDialablePhoneLength(number: String): Boolean {
+            return number.length in 10..14 && number.all { it.isDigit() || it == '+' }
+        }
+
+        private val CALL_MESSAGE_SEPARATOR_REGEX = Regex(
+            "\\b(?:and\\s+tell|and\\s+inform|and\\s+say|and\\s+ask|to\\s+tell|to\\s+inform|to\\s+say|to\\s+ask|tell\\s+(?:him|her|them)|inform\\s+(?:him|her|them)|say\\s+to\\s+(?:him|her|them)|let\\s+(?:him|her|them)\\s+know|ask\\s+(?:him|her|them)|let\\s+know|tell|inform|say)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        data class ParsedCallCommand(
+            val contactName: String,
+            val rawMessage: String?,
+            val spokenMessage: String?,
+            val isRelay: Boolean
+        )
+
+        fun rewriteFirstPersonToThirdPerson(rawMessage: String, honorific: String): String {
+            val lowerH = honorific.trim().lowercase(Locale.ROOT)
+            val isFemale = lowerH == "ma'am" || lowerH == "maam" || lowerH == "madam"
+            val subj = if (isFemale) "she" else "he"
+            val poss = if (isFemale) "her" else "his"
+            val obj = if (isFemale) "her" else "him"
+            return rawMessage.trim()
+                .replace(Regex("[.!?]+$"), "")
+                .replace(Regex("\\bI['’]m\\b", RegexOption.IGNORE_CASE), "$subj's")
+                .replace(Regex("\\bI\\s+am\\b", RegexOption.IGNORE_CASE), "$subj is")
+                .replace(Regex("\\bI['’]ll\\b", RegexOption.IGNORE_CASE), "$subj'll")
+                .replace(Regex("\\bI['’]ve\\b", RegexOption.IGNORE_CASE), "$subj has")
+                .replace(Regex("\\bI['’]d\\b", RegexOption.IGNORE_CASE), "$subj'd")
+                .replace(Regex("\\bI\\s+don['’]t\\b", RegexOption.IGNORE_CASE), "$subj doesn't")
+                .replace(Regex("\\bI\\s+do\\s+not\\b", RegexOption.IGNORE_CASE), "$subj does not")
+                .replace(Regex("\\bI\\s+can['’]t\\b", RegexOption.IGNORE_CASE), "$subj cannot")
+                .replace(Regex("\\bI\\s+won['’]t\\b", RegexOption.IGNORE_CASE), "$subj won't")
+                .replace(Regex("\\bI\\s+want\\b", RegexOption.IGNORE_CASE), "$subj wants")
+                .replace(Regex("\\bI\\s+need\\b", RegexOption.IGNORE_CASE), "$subj needs")
+                .replace(Regex("\\bI\\s+will\\b", RegexOption.IGNORE_CASE), "$subj will")
+                .replace(Regex("\\bI\\b"), subj)
+                .replace(Regex("\\bi\\b"), subj)
+                .replace(Regex("\\bmy\\b", RegexOption.IGNORE_CASE), poss)
+                .replace(Regex("\\bme\\b", RegexOption.IGNORE_CASE), obj)
+                .replace(Regex("\\s{2,}"), " ")
+                .trim()
+        }
+
+        fun formatRelaySpokenMessage(rawMessage: String, honorific: String): String {
+            val lowerH = honorific.trim().lowercase(Locale.ROOT)
+            val isFemale = lowerH == "ma'am" || lowerH == "maam" || lowerH == "madam"
+            val label = if (isFemale) "Ma'am" else "Sir"
+            val pronounCap = if (isFemale) "She" else "He"
+            val formatted = rewriteFirstPersonToThirdPerson(rawMessage, label)
+            return "Hello, this is Sachu AI speaking on behalf of $label. $pronounCap wanted me to inform you that $formatted."
+        }
+
+        /**
+         * Splits a call request into ONLY contactName (before first message separator)
+         * and spokenMessage (after separator) so full sentences are never searched as contacts.
+         */
+        fun parseCallRelayCommand(input: String, honorific: String = "Sir"): ParsedCallCommand? {
+            val trimmed = input.trim()
+            if (trimmed.isEmpty()) return null
+            val body = trimmed.replace(Regex("^call\\s+", RegexOption.IGNORE_CASE), "").trim()
+            if (body.isEmpty()) return null
+            val match = CALL_MESSAGE_SEPARATOR_REGEX.find(body)
+            if (match == null) {
+                val cleanContact = body.replace(Regex("[.!?]+$"), "").trim()
+                if (cleanContact.isEmpty()) return null
+                return ParsedCallCommand(cleanContact, null, null, false)
+            }
+            val contactName = body.substring(0, match.range.first)
+                .trim()
+                .replace(Regex("[,:.\\s-]+$"), "")
+                .replace(Regex("\\b(?:and|to)\\s*$", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("[,:.\\s-]+$"), "")
+                .trim()
+            var rawMsg = body.substring(match.range.last + 1).trim()
+                .replace(Regex("^[\\s,:;-]+"), "")
+            var prev = ""
+            while (rawMsg != prev) {
+                prev = rawMsg
+                rawMsg = rawMsg.replace(Regex("^(?:that|him|her|them)\\b[\\s,]*", RegexOption.IGNORE_CASE), "").trim()
+            }
+            rawMsg = rawMsg.replace(Regex("[.!?]+$"), "").trim()
+            if (contactName.isEmpty()) return null
+            if (rawMsg.isEmpty()) return ParsedCallCommand(contactName, null, null, false)
+            return ParsedCallCommand(
+                contactName = contactName,
+                rawMessage = rawMsg,
+                spokenMessage = formatRelaySpokenMessage(rawMsg, honorific),
+                isRelay = true
+            )
+        }
+
+        fun enableSpeakerphoneOnAudioManager(context: Context) {
+            try {
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val speaker = am.availableCommunicationDevices
+                        .firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    if (speaker != null) {
+                        am.setCommunicationDevice(speaker)
+                    }
+                }
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = true
+                val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
+            } catch (e: Exception) {
+                Log.w("SachuTTS", "enableSpeakerphoneOnAudioManager failed: ${e.message}")
+            }
+        }
 
         @Volatile
         var pendingDeleteFile: String? = null
@@ -358,15 +495,20 @@ class AndroidBridge(
     @Volatile
     private var tts: TextToSpeech? = null
     @Volatile
-    private var ttsReady = false
+    private var isTtsReady = false
+    @Volatile
+    private var cachedMaleVoice: Voice? = null
+    @Volatile
+    private var cachedFemaleVoice: Voice? = null
+    @Volatile
+    private var currentHonorific: String = "Sir"
     @Volatile
     private var ttsSpeaking = false
     @Volatile
     private var relayAudioPlaying = false
     @Volatile
     private var relayMediaPlayer: MediaPlayer? = null
-    @Volatile
-    private var pendingSpeech: String? = null
+    private val pendingSpeechQueue = ArrayDeque<Pair<String, Boolean>>()
 
     @Volatile
     private var speechRecognizer: SpeechRecognizer? = null
@@ -379,26 +521,32 @@ class AndroidBridge(
 
     init {
         activeInstance = WeakReference(this)
+        currentHonorific = if (isFemaleHonorific()) "Ma'am" else "Sir"
         mainHandler.post {
-            try {
-                tts = TextToSpeech(context.applicationContext, this)
-            } catch (e: Exception) {
-                Log.e("SachuTTS", "Failed to initialize TextToSpeech: ${e.message}")
-            }
+            initTtsOnce()
+        }
+    }
+
+    private fun initTtsOnce() {
+        if (tts != null) return
+        try {
+            tts = TextToSpeech(context.applicationContext, this)
+        } catch (e: Exception) {
+            Log.e("SachuTTS", "Failed to initialize TextToSpeech: ${e.message}")
         }
     }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            ttsReady = true
+            isTtsReady = true
             tts?.apply {
                 val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
                 setAudioAttributes(attrs)
-                setPitch(getFallbackTtsPitch())
-                setSpeechRate(0.95f)
+                cacheOfflineEnglishVoices(this)
+                applyHonorificVoiceSettings(this)
                 setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         ttsSpeaking = true
@@ -419,18 +567,112 @@ class AndroidBridge(
                     }
                 })
             }
-            val queued = pendingSpeech
-            pendingSpeech = null
-            if (!queued.isNullOrBlank()) {
-                speakInternal(queued)
+            val queued = mutableListOf<Pair<String, Boolean>>()
+            synchronized(pendingSpeechQueue) {
+                while (pendingSpeechQueue.isNotEmpty()) {
+                    queued.add(pendingSpeechQueue.removeFirst())
+                }
+            }
+            for ((msg, maxVol) in queued) {
+                if (maxVol) {
+                    maxMusicVolume()
+                }
+                speakInternal(msg, queueMode = TextToSpeech.QUEUE_ADD, maxVolume = maxVol)
             }
         } else {
-            ttsReady = false
+            isTtsReady = false
             Log.e("SachuTTS", "TextToSpeech init failed with status=$status")
         }
     }
 
     // --- 0. Unified ElevenLabs Voice Sync & Native Android TextToSpeech Fallback ---
+
+    private fun cacheOfflineEnglishVoices(engine: TextToSpeech) {
+        try {
+            val maleIds = listOf(
+                "en-in-x-end",
+                "en-in-x-ene",
+                "en-gb-x-gbb",
+                "en-gb-x-gbd",
+                "en-us-x-iom",
+                "en-us-x-iol",
+                "male",
+                "man"
+            )
+            val femaleIds = listOf(
+                "en-in-x-ena",
+                "en-in-x-enc",
+                "en-gb-x-gba",
+                "en-gb-x-gbc",
+                "en-us-x-iog",
+                "en-us-x-sfg",
+                "female",
+                "woman"
+            )
+            val offlineEnglish = engine.voices.orEmpty().filter { v ->
+                v.locale?.language.equals("en", ignoreCase = true) && !v.isNetworkConnectionRequired
+            }
+
+            fun pickBest(ids: List<String>, exclude: List<String>): Voice? {
+                for (token in ids) {
+                    val match = offlineEnglish.firstOrNull { v ->
+                        val lower = v.name.lowercase(Locale.ROOT)
+                        lower.contains(token) && exclude.none { lower.contains(it) }
+                    }
+                    if (match != null) return match
+                }
+                return null
+            }
+
+            cachedMaleVoice = pickBest(maleIds, exclude = listOf("female", "woman"))
+            cachedFemaleVoice = pickBest(femaleIds, exclude = listOf("male"))
+                ?: offlineEnglish.firstOrNull { v ->
+                    v.name != cachedMaleVoice?.name && !v.name.lowercase(Locale.ROOT).contains("male")
+                }
+
+            Log.i(
+                "SachuTTS",
+                "Cached offline voices -> male=${cachedMaleVoice?.name}, female=${cachedFemaleVoice?.name}"
+            )
+        } catch (e: Exception) {
+            Log.w("SachuTTS", "Failed to cache offline TTS voices: ${e.message}")
+        }
+    }
+
+    private fun applyHonorificVoiceSettings(engine: TextToSpeech) {
+        val isFemale = currentHonorific == "Ma'am" || isFemaleHonorific()
+        if (isFemale) {
+            cachedFemaleVoice?.let { engine.voice = it }
+            engine.setPitch(1.08f)
+            engine.setSpeechRate(1.00f)
+        } else {
+            cachedMaleVoice?.let { engine.voice = it }
+            engine.setPitch(0.72f)
+            engine.setSpeechRate(0.92f)
+        }
+    }
+
+    @JavascriptInterface
+    fun setHonorific(honorific: String) {
+        val normalizedHonorific = honorific.trim().lowercase(Locale.ROOT)
+        val isFemale = normalizedHonorific == "ma'am" ||
+            normalizedHonorific == "maam" ||
+            normalizedHonorific == "madam"
+        val canonicalHonorific = if (isFemale) "Ma'am" else "Sir"
+        currentHonorific = canonicalHonorific
+        val resolvedVoiceId = if (isFemale) VOICE_ID_FEMALE else VOICE_ID_MALE
+        prefs.edit()
+            .putString(KEY_USER_HONORIFIC, canonicalHonorific)
+            .putString(KEY_ELEVENLABS_VOICE_ID, resolvedVoiceId)
+            .apply()
+        mainHandler.post {
+            tts?.let { engine ->
+                if (isTtsReady) {
+                    applyHonorificVoiceSettings(engine)
+                }
+            }
+        }
+    }
 
     @JavascriptInterface
     fun syncVoiceConfig(apiKey: String, voiceId: String, honorific: String) {
@@ -440,6 +682,7 @@ class AndroidBridge(
             normalizedHonorific == "maam" ||
             normalizedHonorific == "madam"
         val canonicalHonorific = if (isFemale) "Ma'am" else "Sir"
+        currentHonorific = canonicalHonorific
         val resolvedVoiceId = voiceId.trim().ifEmpty {
             if (isFemale) VOICE_ID_FEMALE else VOICE_ID_MALE
         }
@@ -448,6 +691,13 @@ class AndroidBridge(
             .putString(KEY_ELEVENLABS_VOICE_ID, resolvedVoiceId)
             .putString(KEY_USER_HONORIFIC, canonicalHonorific)
             .apply()
+        mainHandler.post {
+            tts?.let { engine ->
+                if (isTtsReady) {
+                    applyHonorificVoiceSettings(engine)
+                }
+            }
+        }
     }
 
     private fun isFemaleHonorific(): Boolean {
@@ -456,7 +706,7 @@ class AndroidBridge(
     }
 
     private fun getFallbackTtsPitch(): Float {
-        return if (isFemaleHonorific()) 1.06f else 0.80f
+        return if (currentHonorific == "Ma'am" || isFemaleHonorific()) 1.08f else 0.72f
     }
 
     private fun getActiveVoiceId(): String {
@@ -465,51 +715,99 @@ class AndroidBridge(
         return if (isFemaleHonorific()) VOICE_ID_FEMALE else VOICE_ID_MALE
     }
 
+    private fun maxMusicVolume() {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
+        } catch (e: Exception) {
+            Log.w("SachuTTS", "Unable to maximize STREAM_MUSIC volume: ${e.message}")
+        }
+    }
+
     @JavascriptInterface
     fun speak(text: String) {
+        speakTextInternal(text, maxVolume = false)
+    }
+
+    @JavascriptInterface
+    fun speakText(text: String) {
+        speakTextInternal(text, maxVolume = false)
+    }
+
+    private fun speakTextInternal(text: String, maxVolume: Boolean) {
         if (!isMasterPowerOn(context)) return
         val cleaned = text.replace(Regex("[*_`#>\\[\\]]"), "").trim()
         if (cleaned.isEmpty()) return
         mainHandler.post {
-            if (!ttsReady || tts == null) {
-                pendingSpeech = cleaned
-                if (tts == null) {
-                    try {
-                        tts = TextToSpeech(context.applicationContext, this)
-                    } catch (e: Exception) {
-                        Log.e("SachuTTS", "Failed to restart TextToSpeech: ${e.message}")
+            if (maxVolume) {
+                maxMusicVolume()
+            }
+            if (!isTtsReady || tts == null) {
+                synchronized(pendingSpeechQueue) {
+                    if (pendingSpeechQueue.size >= 8) {
+                        pendingSpeechQueue.removeFirst()
                     }
+                    pendingSpeechQueue.addLast(cleaned to maxVolume)
                 }
+                initTtsOnce()
                 return@post
             }
-            speakInternal(cleaned)
+            speakInternal(cleaned, queueMode = TextToSpeech.QUEUE_FLUSH, maxVolume = maxVolume)
         }
     }
 
-    private fun speakInternal(cleaned: String) {
+    private fun speakInternal(
+        cleaned: String,
+        queueMode: Int = TextToSpeech.QUEUE_FLUSH,
+        maxVolume: Boolean = false
+    ) {
         val engine = tts ?: return
         try {
-            val isTamil = Regex("[\\u0B80-\\u0BFF]").containsMatchIn(cleaned)
-            val targetLocale = if (isTamil) {
-                Locale("ta", "IN")
-            } else {
-                val ukResult = engine.isLanguageAvailable(Locale.UK)
-                if (ukResult >= TextToSpeech.LANG_AVAILABLE) Locale.UK else Locale.US
+            if (queueMode == TextToSpeech.QUEUE_FLUSH) {
+                engine.stop()
             }
-            val langResult = engine.setLanguage(targetLocale)
-            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-                engine.setLanguage(Locale.getDefault())
+            if (maxVolume) {
+                maxMusicVolume()
             }
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
             engine.setAudioAttributes(attrs)
-            engine.setPitch(getFallbackTtsPitch())
-            engine.setSpeechRate(0.95f)
+
+            if (cachedMaleVoice == null && cachedFemaleVoice == null) {
+                cacheOfflineEnglishVoices(engine)
+            }
+
+            val isTamil = Regex("[\\u0B80-\\u0BFF]").containsMatchIn(cleaned)
+            val isFemale = currentHonorific == "Ma'am" || isFemaleHonorific()
+            if (isTamil) {
+                val langResult = engine.setLanguage(Locale("ta", "IN"))
+                if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    engine.setLanguage(Locale.getDefault())
+                }
+                // Apply pitch & rate AFTER setLanguage because setLanguage resets pitch
+                engine.setPitch(if (isFemale) 1.08f else 0.72f)
+                engine.setSpeechRate(if (isFemale) 1.00f else 0.92f)
+            } else {
+                // Assign voice FIRST, then pitch & speechRate (setting voice resets pitch on Android)
+                if (isFemale) {
+                    cachedFemaleVoice?.let { engine.voice = it }
+                    engine.setPitch(1.08f)
+                    engine.setSpeechRate(1.00f)
+                } else {
+                    cachedMaleVoice?.let { engine.voice = it }
+                    engine.setPitch(0.72f)
+                    engine.setSpeechRate(0.92f)
+                }
+            }
+
             ttsSpeaking = true
-            val utteranceId = "sachu_${System.currentTimeMillis()}"
-            engine.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            }
+            engine.speak(cleaned, queueMode, params, "sachu_utterance")
         } catch (e: Exception) {
             ttsSpeaking = false
             Log.e("SachuTTS", "speak() failed: ${e.message}")
@@ -576,12 +874,9 @@ class AndroidBridge(
 
     private fun boostSpeakerphoneVolume() {
         try {
+            enableSpeakerphoneOnAudioManager(context)
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             if (am != null) {
-                @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = true
-                val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
                 val maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
                 am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxVoice, 0)
             }
@@ -615,10 +910,16 @@ class AndroidBridge(
     private fun fallbackRelayToNativeTts(cleaned: String) {
         mainHandler.post {
             boostSpeakerphoneVolume()
-            if (ttsReady && tts != null) {
-                speakInternal(cleaned)
+            if (isTtsReady && tts != null) {
+                speakInternal(cleaned, queueMode = TextToSpeech.QUEUE_FLUSH, maxVolume = true)
             } else {
-                pendingSpeech = cleaned
+                synchronized(pendingSpeechQueue) {
+                    if (pendingSpeechQueue.size >= 8) {
+                        pendingSpeechQueue.removeFirst()
+                    }
+                    pendingSpeechQueue.addLast(cleaned to true)
+                }
+                initTtsOnce()
             }
         }
     }
@@ -697,7 +998,9 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun stopSpeaking() {
-        pendingSpeech = null
+        synchronized(pendingSpeechQueue) {
+            pendingSpeechQueue.clear()
+        }
         ttsSpeaking = false
         mainHandler.post {
             releaseRelayMediaPlayer()
@@ -716,7 +1019,9 @@ class AndroidBridge(
 
     fun release() {
         stopNativeListening()
-        pendingSpeech = null
+        synchronized(pendingSpeechQueue) {
+            pendingSpeechQueue.clear()
+        }
         ttsSpeaking = false
         mainHandler.post {
             releaseRelayMediaPlayer()
@@ -727,7 +1032,7 @@ class AndroidBridge(
                 // Ignore shutdown errors
             }
             tts = null
-            ttsReady = false
+            isTtsReady = false
         }
     }
 
@@ -1694,14 +1999,41 @@ class AndroidBridge(
         }
         val query = numberOrName.trim()
         if (query.isEmpty()) return statusJson(false, "Contact name or number is required.")
-        val targetNumber = if (query.any { it.isDigit() }) query else resolveContactNumber(query)
-            ?: return statusJson(false, "Could not find contact '$query'.")
+        val honorific = prefs.getString(KEY_USER_HONORIFIC, "Sir").orEmpty()
+        val parsed = parseCallRelayCommand(query, honorific)
+            ?: return statusJson(false, "Contact name or number is required.")
+
+        // Never treat a full call+message sentence as a contact name — dispatch CALL_AND_SPEAK_RELAY instead
+        if (parsed.isRelay && !parsed.spokenMessage.isNullOrBlank()) {
+            val plan = JSONArray().put(
+                JSONObject().apply {
+                    put("action", "CALL_AND_SPEAK_RELAY")
+                    put("contactName", parsed.contactName)
+                    put("spokenMessage", parsed.spokenMessage)
+                }
+            )
+            return executeAutonomousTask(plan.toString())
+        }
+
+        val cleanQuery = parsed.contactName
+        val rawTarget = if (cleanQuery.any { it.isDigit() } && !cleanQuery.any { it.isLetter() }) {
+            cleanQuery
+        } else {
+            resolveContactNumber(cleanQuery)
+                ?: return statusJson(false, "Could not find contact '$cleanQuery'.")
+        }
+        val targetNumber = normalizeSinglePhoneNumber(rawTarget)
+            ?: return statusJson(false, "Invalid phone number length for '$cleanQuery'.")
+        if (!isDialablePhoneLength(targetNumber)) {
+            return statusJson(false, "Refusing to dial invalid phone number ($targetNumber).")
+        }
 
         return try {
             val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(targetNumber)}")).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
+            enableSpeakerphoneOnAudioManager(context)
             statusJson(true, "Calling $targetNumber.")
         } catch (e: Exception) {
             statusJson(false, e.message ?: "Call failed.")
@@ -2166,20 +2498,41 @@ class AndroidBridge(
 
     private fun resolveContactNumber(nameQuery: String): String? {
         if (!hasPermission(Manifest.permission.READ_CONTACTS)) return null
-        val cursor = context.contentResolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            arrayOf(
-                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                ContactsContract.CommonDataKinds.Phone.NUMBER
-            ),
-            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-            arrayOf("%$nameQuery%"),
+        val cleanQuery = nameQuery.trim()
+        if (cleanQuery.isEmpty()) return null
+        return try {
+            val cursor = context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                ),
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                arrayOf("%$cleanQuery%"),
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+            )
+            cursor?.use {
+                val lowerQuery = cleanQuery.lowercase(Locale.ROOT)
+                var firstValid: String? = null
+                while (it.moveToNext()) {
+                    val name = it.getString(0)?.trim().orEmpty()
+                    val rawNum = it.getString(1)?.trim().orEmpty()
+                    if (name.isEmpty() || rawNum.isEmpty()) continue
+                    val singleNumber = normalizeSinglePhoneNumber(rawNum) ?: continue
+                    if (name.lowercase(Locale.ROOT) == lowerQuery) {
+                        return singleNumber
+                    }
+                    if (firstValid == null) {
+                        firstValid = singleNumber
+                    }
+                }
+                return firstValid
+            }
             null
-        )
-        cursor?.use {
-            if (it.moveToFirst()) return it.getString(1)
+        } catch (e: Exception) {
+            Log.e("SachuBridge", "resolveContactNumber failed: ${e.message}")
+            null
         }
-        return null
     }
 
     private fun launchSettingsIntent(primaryAction: String, fallbackAction: String? = null) {

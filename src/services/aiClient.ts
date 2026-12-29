@@ -37,6 +37,7 @@ export function syncCurrentVoiceConfig(settings: Pick<StoredSettings, 'elevenLab
     const honorific = settings.honorific === "ma'am" ? "ma'am" : 'sir';
     const voiceId = getVoiceIdForHonorific(honorific);
     const label = formatHonorificLabel(honorific);
+    window.AndroidBridge?.setHonorific?.(label);
     window.AndroidBridge?.syncVoiceConfig?.(apiKey, voiceId, label);
   } catch {
     // ignore bridge sync errors outside APK

@@ -1,5 +1,7 @@
 import { getStoredHonorific } from '../config/branding';
+import { buildCallRelayActionPlan, parseCallAndRelayCommand } from './callParser';
 import type {
+  ActionPlan,
   CalendarEventItem,
   DeviceStatus,
   InstalledAppItem,
@@ -13,6 +15,7 @@ export interface AgentRouteResult {
   handled: boolean;
   reply?: string;
   honorificChanged?: 'sir' | "ma'am";
+  relayPlan?: ActionPlan;
   pendingConfirmation?: PendingConfirmation;
   /** True when waiting for verbal "Permission granted" / "Confirm delete" confirmation. */
   awaitingVerbalDelete?: boolean;
@@ -689,9 +692,15 @@ export async function routeAutonomousCommand(
     if (!bridge?.controlCall) return { handled: true, reply: 'Call control requires the Android APK.' };
     return { handled: true, reply: parseActionStatus(bridge.controlCall('reject'), 'Could not end call.').message };
   }
-  const callMatch = input.match(/^call\s+(.+)$/i);
-  if (callMatch && !lower.startsWith('call me')) {
-    const target = callMatch[1].trim();
+  const parsedCall = parseCallAndRelayCommand(input, getStoredHonorific());
+  if (parsedCall) {
+    if (parsedCall.isRelay && parsedCall.spokenMessage) {
+      return {
+        handled: true,
+        relayPlan: buildCallRelayActionPlan(parsedCall, getStoredHonorific()),
+      };
+    }
+    const target = parsedCall.contactName;
     if (!bridge?.callContact) {
       return { handled: true, reply: `Calling ${target} requires the Android APK with CALL_PHONE permission.` };
     }

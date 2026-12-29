@@ -94,6 +94,11 @@ export class SachuVoiceEngine {
     if (config.honorific !== undefined) {
       this.honorific = config.honorific === "ma'am" ? "ma'am" : 'sir';
       this.activeVoiceId = getVoiceIdForHonorific(this.honorific);
+      try {
+        window.AndroidBridge?.setHonorific?.(this.honorific === "ma'am" ? "Ma'am" : 'Sir');
+      } catch {
+        // ignore outside APK
+      }
     }
   }
 
@@ -600,9 +605,10 @@ export class SachuVoiceEngine {
       return;
     }
 
+    const isFemale = this.honorific === "ma'am";
     const utterance = new SpeechSynthesisUtterance(cleaned);
-    utterance.rate = 0.95;
-    utterance.pitch = this.honorific === "ma'am" ? 1.06 : 0.8;
+    utterance.rate = isFemale ? 1.0 : 0.92;
+    utterance.pitch = isFemale ? 1.08 : 0.72;
     utterance.volume = 1.0;
 
     const isTamilScript = /[\u0B80-\u0BFF]/.test(cleaned);
@@ -610,16 +616,22 @@ export class SachuVoiceEngine {
     const preferred = isTamilScript
       ? voices.find((v) => v.lang.toLowerCase().startsWith('ta-in')) ||
         voices.find((v) => v.lang.toLowerCase().startsWith('ta'))
-      : this.honorific === "ma'am"
+      : isFemale
         ? voices.find((v) =>
-            /Google UK English Female|Samantha|Victoria|Karen|Moira|Zira|Aria|Jenny/i.test(v.name)
+            /en-in-x-ena|en-in-x-enc|en-gb-x-gba|en-gb-x-gbc|en-us-x-iog|en-us-x-sfg|Google UK English Female|Samantha|Victoria|Karen|Moira|Zira|Aria|Jenny|female|woman/i.test(
+              v.name
+            )
           ) ||
           voices.find((v) => v.lang.startsWith('en-GB')) ||
           voices.find((v) => v.lang.startsWith('en-IN')) ||
           voices.find((v) => v.lang.startsWith('en'))
-        : voices.find((v) =>
-            /Google UK English Male|Daniel|Arthur|George|Brian|Ryan|Alex|David|Guy/i.test(v.name)
-          ) ||
+        : voices.find((v) => {
+            const lower = v.name.toLowerCase();
+            if (lower.includes('female') || lower.includes('woman')) return false;
+            return /en-in-x-end|en-in-x-ene|en-gb-x-gbb|en-gb-x-gbd|en-us-x-iom|en-us-x-iol|Google UK English Male|Daniel|Arthur|George|Brian|Ryan|Alex|David|Guy|\bmale\b|\bman\b/i.test(
+              v.name
+            );
+          }) ||
           voices.find((v) => v.lang.startsWith('en-GB')) ||
           voices.find((v) => v.lang.startsWith('en-IN')) ||
           voices.find((v) => v.lang.startsWith('en'));

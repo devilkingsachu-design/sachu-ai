@@ -848,6 +848,17 @@ export default function App() {
               honorific: nextHonorific,
             });
           }
+          if (routed.relayPlan) {
+            const outcome = executeActionPlanWithBridge(routed.relayPlan);
+            if (outcome.awaitingVerbalDelete !== undefined) {
+              pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
+            }
+            if (outcome.pendingConfirmation) {
+              setPendingConfirmation(outcome.pendingConfirmation);
+            }
+            speakAndAppend(outcome.spokenReply);
+            return;
+          }
           if (routed.handled && routed.reply) {
             speakAndAppend(routed.reply);
             return;

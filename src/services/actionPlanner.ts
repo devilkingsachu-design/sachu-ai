@@ -1,5 +1,6 @@
 import { callJsonPlanner } from './aiClient';
 import { formatHonorificLabel, getStoredHonorific } from '../config/branding';
+import { buildCallRelayActionPlan, parseCallAndRelayCommand } from './callParser';
 import type {
   ActionPlan,
   ActionStep,
@@ -131,8 +132,8 @@ Otherwise, break ANY natural language request into an ordered "steps" array usin
    Known packages: YouTube=com.google.android.youtube, Chrome=com.android.chrome, WhatsApp=com.whatsapp, Settings=com.android.settings, Maps=com.google.android.apps.maps, Spotify=com.spotify.music, Instagram=com.instagram.android, Telegram=org.telegram.messenger, Gmail=com.google.android.gm, Play Store=com.android.vending.
 2. CAPTURE_GALLERY_PHOTO — { "action": "CAPTURE_GALLERY_PHOTO", "lens": "front" | "back", "saveToGallery": true, "shareToWhatsAppContact": "optional name" }
    ALWAYS prefer CAPTURE_GALLERY_PHOTO when the user wants to take a photo or selfie and save it to Gallery and/or send it on WhatsApp! Use lens="front" for selfies, lens="back" otherwise.
-3. CALL_AND_SPEAK_RELAY — { "action": "CALL_AND_SPEAK_RELAY", "contactName": "Mom", "spokenMessage": "Hello, this is Sachu AI speaking. ${label} wanted me to inform you that ${pronoun} does not want dinner today." }
-   Use whenever the user asks to call someone and tell/inform/relay a message to them aloud! Write spokenMessage calmly, clearly, and politely in the third person introducing yourself as Sachu AI and referring to the user as "${label}" ("${pronoun}").
+3. CALL_AND_SPEAK_RELAY — { "action": "CALL_AND_SPEAK_RELAY", "contactName": "Mom", "spokenMessage": "Hello, this is Sachu AI speaking on behalf of ${label}. ${label === "Ma'am" ? 'She' : 'He'} wanted me to inform you that ${pronoun} does not want dinner today." }
+   Use whenever the user asks to call someone and tell/inform/say/ask/let know a message to them aloud! Extract ONLY the contact name (before any separator like "tell", "inform", "say", "ask", "and tell", "to tell") into contactName. Rewrite first-person words ("I", "I'm", "my", "me") into third-person matching "${label}".
 4. UI_INTERACT — { "action": "UI_INTERACT", "intent": "CLICK" | "TYPE" | "SCROLL" | "BACK" | "HOME", "targetText": "...", "inputText": "..." }
 5. READ_SCREEN_AND_DECIDE — { "action": "READ_SCREEN_AND_DECIDE", "goal": "concise description of the goal to accomplish on the current app screen" }
    Use for open-ended, unfamiliar, or multi-screen app tasks where Sachu AI should inspect live screen nodes and decide step-by-step until done!
@@ -160,7 +161,7 @@ User: "call Mom and tell her I don't want dinner today"
   "isActionPlan": true,
   "spokenSummary": "Understood, ${label}. Placing a speakerphone call to Mom and relaying your message once she answers.",
   "steps": [
-    { "action": "CALL_AND_SPEAK_RELAY", "contactName": "Mom", "spokenMessage": "Hello, this is Sachu AI speaking. ${label} wanted me to inform you that ${pronoun} does not want dinner today." }
+    { "action": "CALL_AND_SPEAK_RELAY", "contactName": "Mom", "spokenMessage": "Hello, this is Sachu AI speaking on behalf of ${label}. ${label === "Ma'am" ? 'She' : 'He'} wanted me to inform you that ${pronoun} doesn't want dinner today." }
   ]
 }
 
@@ -379,6 +380,12 @@ export async function planCommandWithAI(
     return { isActionPlan: false, spokenSummary: '', steps: [] };
   }
 
+  // Deterministic universal call + message split before consulting Gemini
+  const parsedRelay = parseCallAndRelayCommand(clean, settings.honorific);
+  if (parsedRelay?.isRelay && parsedRelay.spokenMessage) {
+    return buildCallRelayActionPlan(parsedRelay, settings.honorific);
+  }
+
   const rawJson = await callJsonPlanner({
     settings,
     systemPrompt: buildPlannerSystemPrompt(settings.honorific),
@@ -494,30 +501,10 @@ export function parseOfflineActionPlan(rawInput: string): ActionPlan | null {
     };
   }
 
-  // 1a. Offline speakerphone Call & Speak Relay ("call Mom and tell her I don't want dinner today")
-  const callRelayMatch = input.match(
-    /^(?:call|ring|phone|dial)\s+([a-zA-Z0-9\s.'_-]+?)\s+(?:and|then)\s+(?:tell|inform|say(?:\s+to)?|let)\s+(?:him|her|them|that)?\s*(?:know\s+(?:that\s+)?)?(.+)$/i
-  );
-  if (callRelayMatch) {
-    const contactName = callRelayMatch[1].trim();
-    const rawMsg = callRelayMatch[2].replace(/^(?:him|her|them|that)\s+/i, '').trim();
-    if (contactName && rawMsg) {
-      const label = formatHonorificLabel(getStoredHonorific());
-      const polished = rawMsg.replace(/[.!?]+$/, '');
-      const spokenMessage = `Hello, this is Sachu AI speaking. ${label} wanted me to inform you that ${polished}.`;
-      return {
-        isActionPlan: true,
-        spokenSummary: `Understood, ${label}. Calling ${contactName} on speakerphone to relay your message once answered.`,
-        steps: [
-          {
-            type: 'CALL_AND_SPEAK_RELAY',
-            action: 'CALL_AND_SPEAK_RELAY',
-            contactName,
-            spokenMessage,
-          },
-        ],
-      };
-    }
+  // 1a. Universal Call & Speak Relay ("call Jasikh and tell him I'm busy", "call Mom inform her...")
+  const parsedCall = parseCallAndRelayCommand(input, getStoredHonorific());
+  if (parsedCall?.isRelay && parsedCall.spokenMessage) {
+    return buildCallRelayActionPlan(parsedCall, getStoredHonorific());
   }
 
   // 1b. Offline camera -> direct gallery capture (+ optional WhatsApp share)

@@ -276,6 +276,7 @@ export interface AndroidBridgeAPI {
   getClipboardText?: () => string;
 
   // Native Android TextToSpeech & ElevenLabs voice config sync
+  setHonorific?: (honorific: string) => void;
   syncVoiceConfig?: (apiKey: string, voiceId: string, honorific: string) => void;
   speak?: (text: string) => void;
   stopSpeaking?: () => void;

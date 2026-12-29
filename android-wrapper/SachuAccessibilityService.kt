@@ -1208,8 +1208,11 @@ class SachuAccessibilityService : AccessibilityService() {
         if (AndroidBridge.isDeviceLocked(this)) {
             return false to AndroidBridge.LOCKED_ERROR_MESSAGE
         }
-        val cleanName = contactName.trim()
-        val cleanMsg = spokenMessage.trim()
+        val honorific = getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
+            .getString(AndroidBridge.KEY_USER_HONORIFIC, "Sir").orEmpty()
+        val parsedName = AndroidBridge.parseCallRelayCommand(contactName, honorific)
+        val cleanName = (parsedName?.contactName ?: contactName).trim()
+        val cleanMsg = spokenMessage.trim().ifEmpty { parsedName?.spokenMessage.orEmpty() }
         if (cleanName.isEmpty() || cleanMsg.isEmpty()) {
             return false to "Contact name and spoken message are required for call relay."
         }
@@ -1279,16 +1282,22 @@ class SachuAccessibilityService : AccessibilityService() {
         }
 
         return try {
-            val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(phoneNumber)}")).apply {
+            val cleanNumber = AndroidBridge.normalizeSinglePhoneNumber(phoneNumber)
+                ?: return false to "Could not extract a valid single phone number for $displayName."
+            if (!AndroidBridge.isDialablePhoneLength(cleanNumber)) {
+                return false to "Refusing to dial invalid phone number length (${cleanNumber.length}) for $displayName."
+            }
+
+            val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(cleanNumber)}")).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(callIntent)
 
-            // Wait briefly for dialer to launch, then force speakerphone ON
-            if (!sleepCancellable(1500L, planId)) return false to "Call relay cancelled."
+            // Immediately force speakerphone ON via AudioManager (MODE_IN_COMMUNICATION + isSpeakerphoneOn)
             enableSpeakerphone(audioManager)
 
-            val timerRegex = Regex("\\b\\d{1,2}:\\d{2}\\b")
+            val timerRegex = Regex("\\b\\d{2}:\\d{2}\\b")
+            var clickedDialerSpeaker = false
             val deadline = System.currentTimeMillis() + 25_000L
             while (System.currentTimeMillis() < deadline) {
                 if (isPlanCancelled(planId)) return false to "Call relay cancelled."
@@ -1304,15 +1313,19 @@ class SachuAccessibilityService : AccessibilityService() {
                         answered.set(true)
                         break
                     }
-                    // Tap dialer Speaker button if visible and not yet active
-                    val speakerBtn = findMatchingActionNode(
-                        root,
-                        terms = listOf("speaker"),
-                        idHints = listOf("audioButton", "speaker"),
-                        excludeTerms = listOf("mute", "bluetooth", "end", "hang")
-                    )
-                    if (speakerBtn != null && !speakerBtn.isSelected && !speakerBtn.isChecked) {
-                        clickNodeOrAncestor(speakerBtn)
+                    // Tap Google Dialer "Speaker" button once if visible and not already selected
+                    if (!clickedDialerSpeaker) {
+                        val speakerBtn = findMatchingActionNode(
+                            root,
+                            terms = listOf("speaker"),
+                            idHints = listOf("audioButton", "speaker"),
+                            excludeTerms = listOf("mute", "bluetooth", "end", "hang")
+                        )
+                        if (speakerBtn != null && !isNodeOrAncestorSelected(speakerBtn)) {
+                            clickedDialerSpeaker = clickNodeOrAncestor(speakerBtn)
+                        } else if (speakerBtn != null && isNodeOrAncestorSelected(speakerBtn)) {
+                            clickedDialerSpeaker = true
+                        }
                     }
                 }
                 if (!sleepCancellable(500L, planId)) return false to "Call relay cancelled."
@@ -1324,7 +1337,7 @@ class SachuAccessibilityService : AccessibilityService() {
                 return false to alert
             }
 
-            // Wait 1.5s after pickup, confirm speakerphone ON, and speak at max volume
+            // Wait 1.5s after active timer appears, ensure speakerphone ON, and speak immediately at max volume
             if (!sleepCancellable(1500L, planId)) return false to "Call relay cancelled."
             enableSpeakerphone(audioManager)
             AndroidBridge.speakRelayAtMaxVolume(this, cleanMsg)
@@ -1349,9 +1362,21 @@ class SachuAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isNodeOrAncestorSelected(node: AccessibilityNodeInfo?): Boolean {
+        var cursor = node
+        var depth = 0
+        while (cursor != null && depth < 4) {
+            if (cursor.isSelected || cursor.isChecked) return true
+            cursor = cursor.parent
+            depth++
+        }
+        return false
+    }
+
     private fun enableSpeakerphone(audioManager: AudioManager?) {
         if (audioManager == null) return
         try {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val speaker = audioManager.availableCommunicationDevices
                     .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
@@ -1361,40 +1386,46 @@ class SachuAccessibilityService : AccessibilityService() {
             }
             @Suppress("DEPRECATION")
             audioManager.isSpeakerphoneOn = true
+            val maxMusic = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
         } catch (e: Exception) {
             Log.w(TAG, "enableSpeakerphone failed: ${e.message}")
         }
     }
 
     private fun resolveContactEntry(nameQuery: String): Pair<String, String>? {
+        val cleanQuery = nameQuery.trim()
+        if (cleanQuery.isEmpty()) return null
         return try {
-            val lowerQuery = nameQuery.trim().lowercase(Locale.ROOT)
+            val lowerQuery = cleanQuery.lowercase(Locale.ROOT)
             val cursor = contentResolver.query(
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                 arrayOf(
                     ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
                     ContactsContract.CommonDataKinds.Phone.NUMBER
                 ),
-                null,
-                null,
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                arrayOf("%$cleanQuery%"),
                 "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
             )
-            var partial: Pair<String, String>? = null
             cursor?.use {
+                var firstPartial: Pair<String, String>? = null
                 while (it.moveToNext()) {
                     val name = it.getString(0)?.trim().orEmpty()
-                    val num = it.getString(1)?.trim().orEmpty()
-                    if (name.isEmpty() || num.isEmpty()) continue
+                    val rawNum = it.getString(1)?.trim().orEmpty()
+                    if (name.isEmpty() || rawNum.isEmpty()) continue
+                    val singleNumber = AndroidBridge.normalizeSinglePhoneNumber(rawNum) ?: continue
                     val lowerName = name.lowercase(Locale.ROOT)
                     if (lowerName == lowerQuery) {
-                        return name to num
+                        return name to singleNumber
                     }
-                    if (partial == null && (lowerName.contains(lowerQuery) || lowerQuery.contains(lowerName))) {
-                        partial = name to num
+                    if (firstPartial == null) {
+                        firstPartial = name to singleNumber
                     }
                 }
+                return firstPartial
             }
-            partial
+            null
         } catch (e: Exception) {
             Log.e(TAG, "resolveContactEntry failed: ${e.message}")
             null
