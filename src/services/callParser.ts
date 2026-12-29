@@ -147,3 +147,118 @@ export function buildCallRelayActionPlan(
     ],
   };
 }
+
+export interface ParsedWhatsAppVoiceNote {
+  contactName: string;
+  rawMessage: string;
+  spokenMessage: string;
+}
+
+function cleanParsedMessage(raw: string): string {
+  let msg = raw.trim().replace(/^[\s,:;-]+/, '');
+  let prev = '';
+  while (msg !== prev) {
+    prev = msg;
+    msg = msg.replace(/^(?:that|him|her|them|saying|with)\b[\s,:;-]*/i, '').trim();
+  }
+  return msg.replace(/[.!?]+$/, '').trim();
+}
+
+function cleanParsedContact(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[,:;.\s-]+/, '')
+    .replace(/[,:;.\s-]+$/, '')
+    .replace(/\b(?:on|via|in)\s+whatsapp\s*$/i, '')
+    .replace(/\b(?:and|to)\s*$/i, '')
+    .replace(/[,:;.\s-]+$/, '')
+    .trim();
+}
+
+/**
+ * Matches commands such as:
+ * - "send a voice message to [Contact] saying [message]"
+ * - "send voice note to [Contact] [message]"
+ * - "tell [Contact] on WhatsApp [message]"
+ * - "inform [Contact] on WhatsApp [message]"
+ */
+export function parseWhatsAppVoiceNoteCommand(
+  rawInput: string,
+  honorific: UserHonorific = getStoredHonorific()
+): ParsedWhatsAppVoiceNote | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  // Pattern A: "send (a) voice (message|note) to [Contact] (saying|that|with|:)? [message]"
+  const voiceSendMatch = trimmed.match(
+    /^(?:please\s+)?send\s+(?:a\s+)?voice\s+(?:message|note)\s+to\s+(.+)$/i
+  );
+  if (voiceSendMatch) {
+    const rest = voiceSendMatch[1].trim();
+    const sepMatch = /\b(?:on\s+whatsapp\s+(?:saying|that|with)?|saying|that|with|tell|inform|say)\b|:/i.exec(rest);
+    if (sepMatch && sepMatch.index !== undefined) {
+      const contactName = cleanParsedContact(rest.slice(0, sepMatch.index));
+      const rawMessage = cleanParsedMessage(rest.slice(sepMatch.index + sepMatch[0].length));
+      if (contactName && rawMessage) {
+        return {
+          contactName,
+          rawMessage,
+          spokenMessage: formatRelaySpokenMessage(rawMessage, honorific),
+        };
+      }
+    } else {
+      // Fallback without explicit separator keyword: treat first token as contact name
+      const spaceMatch = rest.match(/^(\S+)\s+(.+)$/);
+      if (spaceMatch) {
+        const contactName = cleanParsedContact(spaceMatch[1]);
+        const rawMessage = cleanParsedMessage(spaceMatch[2]);
+        if (contactName && rawMessage) {
+          return {
+            contactName,
+            rawMessage,
+            spokenMessage: formatRelaySpokenMessage(rawMessage, honorific),
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  // Pattern B: "(tell|inform|ask|say to) [Contact] on/via/in WhatsApp (that|saying|with|:)? [message]"
+  const tellWaMatch = trimmed.match(
+    /^(?:please\s+)?(?:tell|inform|ask|say\s+to)\s+(.+?)\s+(?:on|via|in)\s+whatsapp\b[\s,:;-]*(.*)$/i
+  );
+  if (tellWaMatch) {
+    const contactName = cleanParsedContact(tellWaMatch[1]);
+    const rawMessage = cleanParsedMessage(tellWaMatch[2]);
+    if (contactName && rawMessage) {
+      return {
+        contactName,
+        rawMessage,
+        spokenMessage: formatRelaySpokenMessage(rawMessage, honorific),
+      };
+    }
+  }
+
+  return null;
+}
+
+export function buildWhatsAppVoiceNotePlan(
+  parsed: ParsedWhatsAppVoiceNote,
+  honorific: UserHonorific = getStoredHonorific()
+): ActionPlan {
+  const label = formatHonorificLabel(honorific);
+  return {
+    isActionPlan: true,
+    spokenSummary: `Synthesizing voice message for ${parsed.contactName}, ${label}.`,
+    steps: [
+      {
+        type: 'SEND_WHATSAPP_VOICE_NOTE',
+        action: 'SEND_WHATSAPP_VOICE_NOTE',
+        contactName: parsed.contactName,
+        spokenMessage: parsed.spokenMessage,
+      },
+    ],
+  };
+}
+

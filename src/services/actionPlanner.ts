@@ -1,6 +1,15 @@
 import { callJsonPlanner } from './aiClient';
 import { formatHonorificLabel, getStoredHonorific } from '../config/branding';
-import { buildCallRelayActionPlan, parseCallAndRelayCommand } from './callParser';
+import {
+  buildCallRelayActionPlan,
+  buildWhatsAppVoiceNotePlan,
+  parseCallAndRelayCommand,
+  parseWhatsAppVoiceNoteCommand,
+} from './callParser';
+import {
+  buildOrderActionPlan,
+  parseOrderCommand,
+} from './orderParser';
 import type {
   ActionPlan,
   ActionStep,
@@ -15,6 +24,8 @@ const ALLOWED_STEP_TYPES = new Set<ActionStepType>([
   'OPEN_APP',
   'CAPTURE_GALLERY_PHOTO',
   'CALL_AND_SPEAK_RELAY',
+  'SEND_WHATSAPP_VOICE_NOTE',
+  'ORDER_FOOD_OR_PRODUCT',
   'UI_INTERACT',
   'READ_SCREEN_AND_DECIDE',
   'open_app',
@@ -36,6 +47,8 @@ const ATOMIC_SEQUENCE_TYPES = new Set<ActionStepType>([
   'OPEN_APP',
   'CAPTURE_GALLERY_PHOTO',
   'CALL_AND_SPEAK_RELAY',
+  'SEND_WHATSAPP_VOICE_NOTE',
+  'ORDER_FOOD_OR_PRODUCT',
   'UI_INTERACT',
   'READ_SCREEN_AND_DECIDE',
   'OPEN_CAMERA',
@@ -69,6 +82,8 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
               'OPEN_APP',
               'CAPTURE_GALLERY_PHOTO',
               'CALL_AND_SPEAK_RELAY',
+              'SEND_WHATSAPP_VOICE_NOTE',
+              'ORDER_FOOD_OR_PRODUCT',
               'UI_INTERACT',
               'READ_SCREEN_AND_DECIDE',
               'OPEN_CAMERA',
@@ -98,6 +113,8 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
           targetText: { type: 'STRING' },
           inputText: { type: 'STRING' },
           goal: { type: 'STRING' },
+          platform: { type: 'STRING', enum: ['swiggy', 'zomato', 'amazon', 'flipkart', 'auto'] },
+          itemQuery: { type: 'STRING' },
           contact: { type: 'STRING' },
           query: { type: 'STRING' },
           submit: { type: 'BOOLEAN' },
@@ -134,6 +151,10 @@ Otherwise, break ANY natural language request into an ordered "steps" array usin
    ALWAYS prefer CAPTURE_GALLERY_PHOTO when the user wants to take a photo or selfie and save it to Gallery and/or send it on WhatsApp! Use lens="front" for selfies, lens="back" otherwise.
 3. CALL_AND_SPEAK_RELAY — { "action": "CALL_AND_SPEAK_RELAY", "contactName": "Mom", "spokenMessage": "Hello, this is Sachu AI speaking on behalf of ${label}. ${label === "Ma'am" ? 'She' : 'He'} wanted me to inform you that ${pronoun} does not want dinner today." }
    Use whenever the user asks to call someone and tell/inform/say/ask/let know a message to them aloud! Extract ONLY the contact name (before any separator like "tell", "inform", "say", "ask", "and tell", "to tell") into contactName. Rewrite first-person words ("I", "I'm", "my", "me") into third-person matching "${label}".
+3b. SEND_WHATSAPP_VOICE_NOTE — { "action": "SEND_WHATSAPP_VOICE_NOTE", "contactName": "Mom", "spokenMessage": "Hello, this is Sachu AI speaking on behalf of ${label}. ${label === "Ma'am" ? 'She' : 'He'} wanted me to inform you that ${pronoun} will be home late." }
+   Use whenever the user asks to send a voice message/note on WhatsApp or tell/inform someone a message on WhatsApp! Extract ONLY the contact name into contactName and rewrite first-person words into third-person matching "${label}".
+3c. ORDER_FOOD_OR_PRODUCT — { "action": "ORDER_FOOD_OR_PRODUCT", "platform": "swiggy" | "zomato" | "amazon" | "flipkart", "itemQuery": "biryani" }
+   Use whenever the user asks to order food or buy a product (Swiggy/Zomato for food, Amazon/Flipkart for products). Default to "swiggy" for food and "amazon" for products when platform is unspecified.
 4. UI_INTERACT — { "action": "UI_INTERACT", "intent": "CLICK" | "TYPE" | "SCROLL" | "BACK" | "HOME", "targetText": "...", "inputText": "..." }
 5. READ_SCREEN_AND_DECIDE — { "action": "READ_SCREEN_AND_DECIDE", "goal": "concise description of the goal to accomplish on the current app screen" }
    Use for open-ended, unfamiliar, or multi-screen app tasks where Sachu AI should inspect live screen nodes and decide step-by-step until done!
@@ -262,6 +283,33 @@ function normalizeStep(raw: Record<string, unknown>): ActionStep | null {
     };
   }
 
+  if (upper === 'SEND_WHATSAPP_VOICE_NOTE') {
+    const contactName = String(raw.contactName ?? raw.contact ?? raw.recipient ?? '').trim();
+    const spokenMessage = String(raw.spokenMessage ?? raw.message ?? raw.text ?? '').trim();
+    if (!contactName || !spokenMessage) return null;
+    return {
+      type: 'SEND_WHATSAPP_VOICE_NOTE',
+      action: 'SEND_WHATSAPP_VOICE_NOTE',
+      contactName,
+      spokenMessage,
+    };
+  }
+
+  if (upper === 'ORDER_FOOD_OR_PRODUCT') {
+    const itemQuery = String(raw.itemQuery ?? raw.query ?? raw.text ?? '').trim();
+    if (!itemQuery) return null;
+    const rawPlatform = String(raw.platform ?? raw.preferredPlatform ?? 'auto').trim().toLowerCase();
+    const platform = (['swiggy', 'zomato', 'amazon', 'flipkart', 'auto'].includes(rawPlatform)
+      ? rawPlatform
+      : 'auto') as 'swiggy' | 'zomato' | 'amazon' | 'flipkart' | 'auto';
+    return {
+      type: 'ORDER_FOOD_OR_PRODUCT',
+      action: 'ORDER_FOOD_OR_PRODUCT',
+      platform,
+      itemQuery,
+    };
+  }
+
   if (upper === 'UI_INTERACT') {
     const rawIntent = String(raw.intent ?? 'CLICK').trim().toUpperCase();
     const intent = (['CLICK', 'TYPE', 'SCROLL', 'BACK', 'HOME'].includes(rawIntent)
@@ -380,7 +428,17 @@ export async function planCommandWithAI(
     return { isActionPlan: false, spokenSummary: '', steps: [] };
   }
 
-  // Deterministic universal call + message split before consulting Gemini
+  // Deterministic WhatsApp voice note, food/product order & call+message splits before consulting Gemini
+  const parsedVoiceNote = parseWhatsAppVoiceNoteCommand(clean, settings.honorific);
+  if (parsedVoiceNote) {
+    return buildWhatsAppVoiceNotePlan(parsedVoiceNote, settings.honorific);
+  }
+
+  const parsedOrder = parseOrderCommand(clean);
+  if (parsedOrder) {
+    return buildOrderActionPlan(parsedOrder, settings.honorific);
+  }
+
   const parsedRelay = parseCallAndRelayCommand(clean, settings.honorific);
   if (parsedRelay?.isRelay && parsedRelay.spokenMessage) {
     return buildCallRelayActionPlan(parsedRelay, settings.honorific);
@@ -501,7 +559,19 @@ export function parseOfflineActionPlan(rawInput: string): ActionPlan | null {
     };
   }
 
-  // 1a. Universal Call & Speak Relay ("call Jasikh and tell him I'm busy", "call Mom inform her...")
+  // 1a. WhatsApp Voice Note ("send a voice message to Mom saying ...", "tell Ravi on WhatsApp ...")
+  const parsedVoiceNote = parseWhatsAppVoiceNoteCommand(input, getStoredHonorific());
+  if (parsedVoiceNote) {
+    return buildWhatsAppVoiceNotePlan(parsedVoiceNote, getStoredHonorific());
+  }
+
+  // 1a1. Autonomous Food & Shopping Order ("order biryani", "buy wireless earbuds on Amazon")
+  const parsedOrder = parseOrderCommand(input);
+  if (parsedOrder) {
+    return buildOrderActionPlan(parsedOrder, getStoredHonorific());
+  }
+
+  // 1a2. Universal Call & Speak Relay ("call Jasikh and tell him I'm busy", "call Mom inform her...")
   const parsedCall = parseCallAndRelayCommand(input, getStoredHonorific());
   if (parsedCall?.isRelay && parsedCall.spokenMessage) {
     return buildCallRelayActionPlan(parsedCall, getStoredHonorific());
@@ -593,7 +663,7 @@ export function parseOfflineActionPlan(rawInput: string): ActionPlan | null {
 export function looksLikeActionCommand(text: string): boolean {
   const lower = text.toLowerCase();
   return (
-    /\b(open|launch|search|find|play|skip|forward|rewind|seek|scroll|click|tap|press|type|delete|remove|download|downloaded|movie|video|youtube|chrome|whatsapp|instagram|spotify|telegram|gmail|settings|maps|camera|selfie|photo|picture|pic|snap|capture|shutter|flip|send|call|ring|dial|phone|inform|tell|gallery|back|home|screen)\b/.test(
+    /\b(open|launch|search|find|play|skip|forward|rewind|seek|scroll|click|tap|press|type|delete|remove|download|downloaded|movie|video|youtube|chrome|whatsapp|instagram|spotify|telegram|gmail|settings|maps|camera|selfie|photo|picture|pic|snap|capture|shutter|flip|send|voice|note|message|order|buy|purchase|swiggy|zomato|amazon|flipkart|stop viewing|call|ring|dial|phone|inform|tell|gallery|back|home|screen)\b/.test(
       lower
     ) ||
     /\b(thedu|odura|podu|pannu|click pannu|delete pannu|play pannu|open pannu|photo edu|selfie edu|anuppu|call pannu|sollu)\b/.test(lower)
@@ -792,6 +862,52 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
         message: 'Could not scan Downloads folder.',
       });
       return buildDeleteConfirmationFromResult(res);
+    }
+  }
+
+  // Handle single-step SEND_WHATSAPP_VOICE_NOTE directly via AndroidBridge.sendWhatsAppVoiceNote()
+  if (plan.steps.length === 1 && plan.steps[0].type === 'SEND_WHATSAPP_VOICE_NOTE') {
+    const step = plan.steps[0];
+    if (bridge.sendWhatsAppVoiceNote && step.contactName && step.spokenMessage) {
+      const rawNote = bridge.sendWhatsAppVoiceNote(step.contactName, step.spokenMessage);
+      if (rawNote && rawNote.trim().startsWith('LOCKED:')) {
+        return { spokenReply: rawNote.trim() };
+      }
+      const parsedNote = safeParse<{ ok?: boolean; message?: string }>(rawNote, { ok: true });
+      if (parsedNote.ok === false) {
+        return {
+          spokenReply: parsedNote.message || `Could not synthesize voice message for ${step.contactName}.`,
+        };
+      }
+      return {
+        spokenReply:
+          plan.spokenSummary ||
+          `Synthesizing voice message for ${step.contactName}, ${formatHonorificLabel(getStoredHonorific())}.`,
+      };
+    }
+  }
+
+  // Handle single-step ORDER_FOOD_OR_PRODUCT directly via AndroidBridge.startAutonomousOrder()
+  if (plan.steps.length === 1 && plan.steps[0].type === 'ORDER_FOOD_OR_PRODUCT') {
+    const step = plan.steps[0];
+    if (bridge.startAutonomousOrder && step.itemQuery) {
+      const targetPlatform = step.platform ?? 'swiggy';
+      const rawOrder = bridge.startAutonomousOrder(targetPlatform, step.itemQuery);
+      if (rawOrder && rawOrder.trim().startsWith('LOCKED:')) {
+        return { spokenReply: rawOrder.trim() };
+      }
+      const parsedOrder = safeParse<{ ok?: boolean; message?: string }>(rawOrder, { ok: true });
+      if (parsedOrder.ok === false) {
+        return {
+          spokenReply:
+            parsedOrder.message || `Could not launch ${targetPlatform} to scan for ${step.itemQuery}.`,
+        };
+      }
+      return {
+        spokenReply:
+          plan.spokenSummary ||
+          `Launching ${targetPlatform} to scan nearby options for ${step.itemQuery}, ${formatHonorificLabel(getStoredHonorific())}.`,
+      };
     }
   }
 

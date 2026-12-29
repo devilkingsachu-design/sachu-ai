@@ -51,6 +51,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -82,6 +83,7 @@ class AndroidBridge(
         const val KEY_USER_HONORIFIC = "user_honorific"
         const val VOICE_ID_MALE = "C6J5avpvCt5D3XfSKeaC"
         const val VOICE_ID_FEMALE = "weA4Q36twV5kwSaTEL0Q"
+        const val UTTERANCE_WA_VOICE_NOTE = "wa_voice_note"
 
         /**
          * Normalizes a raw contact phone value into ONE clean dialable number (max 13 chars).
@@ -243,6 +245,46 @@ class AndroidBridge(
             if (!isMasterPowerOn(context)) return
             val bridge = activeInstance?.get() ?: return
             bridge.speakAtMaxVolumeInternal(text)
+        }
+
+        fun sendWhatsAppVoiceNoteFromService(
+            context: Context,
+            contactName: String,
+            spokenMessage: String
+        ): Pair<Boolean, String> {
+            if (!isMasterPowerOn(context)) return false to POWER_OFF_ERROR_MESSAGE
+            val bridge = activeInstance?.get()
+                ?: return false to "AndroidBridge is not active to synthesize voice notes."
+            val resJson = bridge.sendWhatsAppVoiceNote(contactName, spokenMessage)
+            return try {
+                val obj = JSONObject(resJson)
+                obj.optBoolean("ok", false) to obj.optString("message", "Voice note request dispatched.")
+            } catch (_: Exception) {
+                false to resJson
+            }
+        }
+
+        fun getActiveHonorificLabel(context: Context): String {
+            return try {
+                val raw = context.getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
+                    .getString(KEY_USER_HONORIFIC, "Sir").orEmpty().trim().lowercase(Locale.ROOT)
+                if (raw == "ma'am" || raw == "maam" || raw == "madam") "Ma'am" else "Sir"
+            } catch (_: Exception) {
+                "Sir"
+            }
+        }
+
+        fun isSpeakingFromService(): Boolean {
+            return activeInstance?.get()?.isSpeaking() == true
+        }
+
+        fun listenForOrderConfirmation(context: Context) {
+            if (!isMasterPowerOn(context)) return
+            activeInstance?.get()?.startOrderConfirmationListeningInternal()
+        }
+
+        fun stopOrderConfirmation() {
+            activeInstance?.get()?.stopOrderConfirmationListeningInternal()
         }
 
         fun isMasterPowerOn(context: Context): Boolean {
@@ -508,6 +550,14 @@ class AndroidBridge(
     private var relayAudioPlaying = false
     @Volatile
     private var relayMediaPlayer: MediaPlayer? = null
+    @Volatile
+    private var waVoiceSynthesizing = false
+    @Volatile
+    private var pendingWaVoiceFile: File? = null
+    @Volatile
+    private var pendingWaVoiceJid: String? = null
+    @Volatile
+    private var pendingWaVoiceQueuedText: String? = null
     private val pendingSpeechQueue = ArrayDeque<Pair<String, Boolean>>()
 
     @Volatile
@@ -518,6 +568,10 @@ class AndroidBridge(
     private var nativeListeningDeliveredFinal = false
     @Volatile
     private var nativeListeningTriedOnlineFallback = false
+    @Volatile
+    private var awaitingOrderVoiceConfirmation = false
+    @Volatile
+    private var orderConfirmRetryCount = 0
 
     init {
         activeInstance = WeakReference(this)
@@ -549,36 +603,49 @@ class AndroidBridge(
                 applyHonorificVoiceSettings(this)
                 setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        ttsSpeaking = true
+                        if (utteranceId != UTTERANCE_WA_VOICE_NOTE) {
+                            ttsSpeaking = true
+                        }
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        ttsSpeaking = false
+                        if (utteranceId == UTTERANCE_WA_VOICE_NOTE) {
+                            dispatchPendingWhatsAppVoiceNote()
+                        } else {
+                            ttsSpeaking = false
+                        }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        ttsSpeaking = false
+                        if (utteranceId == UTTERANCE_WA_VOICE_NOTE) {
+                            handleWhatsAppVoiceNoteError("TTS synthesis failed.")
+                        } else {
+                            ttsSpeaking = false
+                        }
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        ttsSpeaking = false
-                        Log.e("SachuTTS", "TTS playback error code=$errorCode")
+                        if (utteranceId == UTTERANCE_WA_VOICE_NOTE) {
+                            handleWhatsAppVoiceNoteError("TTS synthesis error code=$errorCode")
+                        } else {
+                            ttsSpeaking = false
+                            Log.e("SachuTTS", "TTS playback error code=$errorCode")
+                        }
                     }
                 })
             }
-            val queued = mutableListOf<Pair<String, Boolean>>()
-            synchronized(pendingSpeechQueue) {
-                while (pendingSpeechQueue.isNotEmpty()) {
-                    queued.add(pendingSpeechQueue.removeFirst())
+            val waText = pendingWaVoiceQueuedText
+            val waFile = pendingWaVoiceFile
+            val waJid = pendingWaVoiceJid
+            if (!waText.isNullOrBlank() && waFile != null && !waJid.isNullOrBlank()) {
+                val engine = tts
+                if (engine != null) {
+                    startVoiceNoteSynthesis(engine, waText, waFile, waJid)
+                    return
                 }
             }
-            for ((msg, maxVol) in queued) {
-                if (maxVol) {
-                    maxMusicVolume()
-                }
-                speakInternal(msg, queueMode = TextToSpeech.QUEUE_ADD, maxVolume = maxVol)
-            }
+            drainPendingSpeechQueue()
         } else {
             isTtsReady = false
             Log.e("SachuTTS", "TextToSpeech init failed with status=$status")
@@ -743,18 +810,179 @@ class AndroidBridge(
             if (maxVolume) {
                 maxMusicVolume()
             }
-            if (!isTtsReady || tts == null) {
+            if (!isTtsReady || tts == null || waVoiceSynthesizing) {
                 synchronized(pendingSpeechQueue) {
                     if (pendingSpeechQueue.size >= 8) {
                         pendingSpeechQueue.removeFirst()
                     }
                     pendingSpeechQueue.addLast(cleaned to maxVolume)
                 }
-                initTtsOnce()
+                if (!isTtsReady || tts == null) {
+                    initTtsOnce()
+                }
                 return@post
             }
             speakInternal(cleaned, queueMode = TextToSpeech.QUEUE_FLUSH, maxVolume = maxVolume)
         }
+    }
+
+    private fun drainPendingSpeechQueue() {
+        val queued = mutableListOf<Pair<String, Boolean>>()
+        synchronized(pendingSpeechQueue) {
+            while (pendingSpeechQueue.isNotEmpty()) {
+                queued.add(pendingSpeechQueue.removeFirst())
+            }
+        }
+        for ((msg, maxVol) in queued) {
+            if (maxVol) {
+                maxMusicVolume()
+            }
+            speakInternal(msg, queueMode = TextToSpeech.QUEUE_ADD, maxVolume = maxVol)
+        }
+    }
+
+    private fun startVoiceNoteSynthesis(
+        engine: TextToSpeech,
+        spokenMessage: String,
+        outputFile: File,
+        jid: String
+    ) {
+        try {
+            if (cachedMaleVoice == null && cachedFemaleVoice == null) {
+                cacheOfflineEnglishVoices(engine)
+            }
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            engine.setAudioAttributes(attrs)
+            engine.stop()
+            ttsSpeaking = false
+
+            // Always assign voice FIRST, then pitch & speechRate (setting voice resets pitch on Android)
+            applyHonorificVoiceSettings(engine)
+
+            pendingWaVoiceFile = outputFile
+            pendingWaVoiceJid = jid
+            pendingWaVoiceQueuedText = null
+            waVoiceSynthesizing = true
+
+            val result = engine.synthesizeToFile(spokenMessage, Bundle(), outputFile, UTTERANCE_WA_VOICE_NOTE)
+            if (result == TextToSpeech.ERROR) {
+                handleWhatsAppVoiceNoteError("TextToSpeech.synthesizeToFile returned ERROR.")
+            }
+        } catch (e: Exception) {
+            handleWhatsAppVoiceNoteError("Voice note synthesis exception: ${e.message}")
+        }
+    }
+
+    private fun handleWhatsAppVoiceNoteError(reason: String) {
+        Log.e("SachuTTS", reason)
+        waVoiceSynthesizing = false
+        pendingWaVoiceFile = null
+        pendingWaVoiceJid = null
+        pendingWaVoiceQueuedText = null
+        mainHandler.post {
+            drainPendingSpeechQueue()
+        }
+    }
+
+    private fun dispatchPendingWhatsAppVoiceNote() {
+        mainHandler.post {
+            val file = pendingWaVoiceFile
+            val jid = pendingWaVoiceJid
+            waVoiceSynthesizing = false
+            pendingWaVoiceFile = null
+            pendingWaVoiceJid = null
+            pendingWaVoiceQueuedText = null
+
+            if (file == null || !file.exists() || file.length() <= 0L || jid.isNullOrBlank()) {
+                Log.e("SachuTTS", "Synthesized voice note file missing or empty.")
+                drainPendingSpeechQueue()
+                return@post
+            }
+
+            try {
+                val targetPkg = when {
+                    context.packageManager.getLaunchIntentForPackage("com.whatsapp") != null -> "com.whatsapp"
+                    context.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b") != null -> "com.whatsapp.w4b"
+                    else -> "com.whatsapp"
+                }
+                val audioUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file
+                )
+                SachuAccessibilityService.armWhatsAppAutoSend()
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "audio/wav"
+                    setPackage(targetPkg)
+                    putExtra(Intent.EXTRA_STREAM, audioUri)
+                    putExtra("jid", jid)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(shareIntent)
+            } catch (e: Exception) {
+                SachuAccessibilityService.pendingWhatsAppAutoSend = false
+                Log.e("SachuTTS", "Failed to dispatch WhatsApp voice note: ${e.message}")
+            } finally {
+                drainPendingSpeechQueue()
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun sendWhatsAppVoiceNote(contactName: String, spokenMessage: String): String {
+        if (!isMasterPowerOn(context)) {
+            return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        }
+        if (isDeviceLocked(context)) {
+            emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
+            return statusJson(false, LOCKED_ERROR_MESSAGE)
+        }
+        val cleanName = contactName.trim()
+        val cleanMsg = spokenMessage.replace(Regex("[*_`#>\\[\\]]"), "").trim()
+        if (cleanName.isEmpty() || cleanMsg.isEmpty()) {
+            return statusJson(false, "Contact name and message are required for a WhatsApp voice note.")
+        }
+
+        val isNumericInput = cleanName.any { it.isDigit() } && !cleanName.any { it.isLetter() }
+        val resolvedNumber = if (isNumericInput) {
+            normalizeSinglePhoneNumber(cleanName)
+        } else {
+            if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+                return statusJson(false, "READ_CONTACTS permission is required to find $cleanName.")
+            }
+            resolveContactNumber(cleanName)
+        } ?: return statusJson(false, "Could not find a valid phone number for $cleanName.")
+
+        val rawDigits = resolvedNumber.replace(Regex("[^0-9]"), "")
+        val cleanDigits = when {
+            rawDigits.length == 10 -> "91$rawDigits"
+            rawDigits.length == 11 && rawDigits.startsWith("0") -> "91${rawDigits.drop(1)}"
+            else -> rawDigits
+        }
+        if (cleanDigits.length !in 10..15) {
+            return statusJson(false, "Invalid phone number digits for WhatsApp recipient $cleanName.")
+        }
+        val jid = "$cleanDigits@s.whatsapp.net"
+
+        val audioDir = File(context.cacheDir, "sachu_audio").apply { mkdirs() }
+        val outputFile = File(audioDir, "sachu_voice_message.wav")
+
+        mainHandler.post {
+            val engine = tts
+            if (!isTtsReady || engine == null) {
+                pendingWaVoiceQueuedText = cleanMsg
+                pendingWaVoiceFile = outputFile
+                pendingWaVoiceJid = jid
+                initTtsOnce()
+            } else {
+                startVoiceNoteSynthesis(engine, cleanMsg, outputFile, jid)
+            }
+        }
+
+        return statusJson(true, "Synthesizing voice message for $cleanName.")
     }
 
     private fun speakInternal(
@@ -1001,6 +1229,10 @@ class AndroidBridge(
         synchronized(pendingSpeechQueue) {
             pendingSpeechQueue.clear()
         }
+        waVoiceSynthesizing = false
+        pendingWaVoiceFile = null
+        pendingWaVoiceJid = null
+        pendingWaVoiceQueuedText = null
         ttsSpeaking = false
         mainHandler.post {
             releaseRelayMediaPlayer()
@@ -1019,9 +1251,15 @@ class AndroidBridge(
 
     fun release() {
         stopNativeListening()
+        awaitingOrderVoiceConfirmation = false
+        FloatingHologramService.hide(context)
         synchronized(pendingSpeechQueue) {
             pendingSpeechQueue.clear()
         }
+        waVoiceSynthesizing = false
+        pendingWaVoiceFile = null
+        pendingWaVoiceJid = null
+        pendingWaVoiceQueuedText = null
         ttsSpeaking = false
         mainHandler.post {
             releaseRelayMediaPlayer()
@@ -1128,6 +1366,77 @@ class AndroidBridge(
         }
     }
 
+    private fun startOrderConfirmationListeningInternal() {
+        if (!isMasterPowerOn(context) || isDeviceLocked(context)) return
+        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            Log.w("SachuSpeech", "RECORD_AUDIO missing for order voice confirmation.")
+            return
+        }
+        mainHandler.post {
+            if (!SpeechRecognizer.isRecognitionAvailable(context)) return@post
+            pauseWakeWordForActiveMic()
+            stopNativeListeningInternal(resumeWakeWord = false)
+            awaitingOrderVoiceConfirmation = true
+            orderConfirmRetryCount = 0
+            nativeListeningDeliveredFinal = false
+            nativeListeningTriedOnlineFallback = false
+            launchNativeRecognizer(preferOffline = true)
+        }
+    }
+
+    private fun stopOrderConfirmationListeningInternal() {
+        awaitingOrderVoiceConfirmation = false
+        orderConfirmRetryCount = 0
+        mainHandler.post {
+            stopNativeListeningInternal(resumeWakeWord = true)
+        }
+    }
+
+    private fun handleOrderConfirmationUtterance(candidates: List<String>) {
+        val combined = candidates.joinToString(" ").lowercase(Locale.ROOT).replace(Regex("[.,!?]"), " ").trim()
+        val service = SachuAccessibilityService.instance
+
+        when {
+            Regex("\\b(stop viewing|hide hologram|close overlay|dismiss overlay|stop scanning)\\b")
+                .containsMatchIn(combined) -> {
+                awaitingOrderVoiceConfirmation = false
+                orderConfirmRetryCount = 0
+                service?.stopViewingAndCancel() ?: FloatingHologramService.hide(context)
+                stopNativeListeningInternal(resumeWakeWord = true)
+            }
+            Regex("\\b(yes|yeah|yep|confirm|confirmed|place order|proceed|go ahead|ok|okay|add it)\\b")
+                .containsMatchIn(combined) -> {
+                awaitingOrderVoiceConfirmation = false
+                orderConfirmRetryCount = 0
+                stopNativeListeningInternal(resumeWakeWord = true)
+                service?.confirmPendingOrder()
+            }
+            Regex("\\b(cancel|no|nope|stop|abort|don't|do not|never mind|nevermind)\\b")
+                .containsMatchIn(combined) -> {
+                awaitingOrderVoiceConfirmation = false
+                orderConfirmRetryCount = 0
+                stopNativeListeningInternal(resumeWakeWord = true)
+                service?.cancelPendingOrder()
+            }
+            orderConfirmRetryCount < 3 && service?.isAwaitingOrderConfirmation() == true -> {
+                orderConfirmRetryCount += 1
+                stopNativeListeningInternal(resumeWakeWord = false)
+                mainHandler.postDelayed({
+                    if (awaitingOrderVoiceConfirmation && service.isAwaitingOrderConfirmation()) {
+                        nativeListeningTriedOnlineFallback = false
+                        launchNativeRecognizer(preferOffline = true)
+                    }
+                }, 250L)
+            }
+            else -> {
+                awaitingOrderVoiceConfirmation = false
+                orderConfirmRetryCount = 0
+                stopNativeListeningInternal(resumeWakeWord = true)
+                service?.cancelPendingOrder()
+            }
+        }
+    }
+
     private fun launchNativeRecognizer(preferOffline: Boolean) {
         try {
             val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
@@ -1151,9 +1460,13 @@ class AndroidBridge(
                 }
 
                 override fun onResults(results: Bundle?) {
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val text = matches?.firstOrNull()?.trim().orEmpty()
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    val text = matches.firstOrNull()?.trim().orEmpty()
                     nativeListeningActive = false
+                    if (awaitingOrderVoiceConfirmation) {
+                        handleOrderConfirmationUtterance(matches)
+                        return
+                    }
                     if (text.isNotEmpty()) {
                         nativeListeningDeliveredFinal = true
                         emitSpeechCallback("onNativeSpeechFinal", text)
@@ -1182,6 +1495,31 @@ class AndroidBridge(
                     }
 
                     nativeListeningActive = false
+
+                    if (awaitingOrderVoiceConfirmation) {
+                        val stillWaiting = SachuAccessibilityService.instance?.isAwaitingOrderConfirmation() == true
+                        if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
+                            orderConfirmRetryCount < 3 &&
+                            stillWaiting
+                        ) {
+                            orderConfirmRetryCount += 1
+                            stopNativeListeningInternal(resumeWakeWord = false)
+                            mainHandler.postDelayed({
+                                if (awaitingOrderVoiceConfirmation &&
+                                    SachuAccessibilityService.instance?.isAwaitingOrderConfirmation() == true
+                                ) {
+                                    nativeListeningTriedOnlineFallback = false
+                                    launchNativeRecognizer(preferOffline = true)
+                                }
+                            }, 250L)
+                            return
+                        }
+                        awaitingOrderVoiceConfirmation = false
+                        orderConfirmRetryCount = 0
+                        stopNativeListeningInternal(resumeWakeWord = true)
+                        return
+                    }
+
                     stopNativeListeningInternal(resumeWakeWord = true)
 
                     if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
@@ -1448,6 +1786,7 @@ class AndroidBridge(
         val dndAccess = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
             (notificationManager?.isNotificationPolicyAccessGranted == true)
         val runtimeGranted = (context as? MainActivity)?.hasAllCoreRuntimePermissions() ?: false
+        val overlayGranted = FloatingHologramService.canDrawOverlays(context)
 
         return JSONObject().apply {
             put("accessibility", isAccessibilityServiceEnabled())
@@ -1462,6 +1801,7 @@ class AndroidBridge(
             put("camera", hasPermission(Manifest.permission.CAMERA))
             put("modifyAudioSettings", hasPermission(Manifest.permission.MODIFY_AUDIO_SETTINGS))
             put("readPhoneState", hasPermission(Manifest.permission.READ_PHONE_STATE))
+            put("overlay", overlayGranted)
         }.toString()
     }
 
@@ -1490,6 +1830,8 @@ class AndroidBridge(
             mainHandler.post {
                 stopNativeListeningInternal(resumeWakeWord = false)
             }
+            awaitingOrderVoiceConfirmation = false
+            FloatingHologramService.hide(context)
             stopSpeaking()
             WakeWordService.hardShutdown(context)
             return false
@@ -1593,6 +1935,69 @@ class AndroidBridge(
     fun openWriteSettings() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             openPackageSettings(Settings.ACTION_MANAGE_WRITE_SETTINGS)
+        }
+    }
+
+    @JavascriptInterface
+    fun openOverlaySettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            openPackageSettings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+        }
+    }
+
+    @JavascriptInterface
+    fun startAutonomousOrder(platform: String, query: String): String {
+        if (!isMasterPowerOn(context)) {
+            return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        }
+        if (isDeviceLocked(context)) {
+            emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
+            return statusJson(false, LOCKED_ERROR_MESSAGE)
+        }
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) {
+            return statusJson(false, "Please specify an item or dish to search for.")
+        }
+        val service = SachuAccessibilityService.instance
+            ?: return statusJson(false, "Enable Sachu AI in Accessibility settings to scan shopping apps.")
+
+        val normalizedPlatform = platform.trim().lowercase(Locale.ROOT).ifEmpty { "swiggy" }
+        if (FloatingHologramService.canDrawOverlays(context)) {
+            FloatingHologramService.show(context, FloatingHologramService.CAPTION_SCANNING)
+        }
+        val (ok, msg) = service.startAutonomousOrderAsync(normalizedPlatform, cleanQuery)
+        return statusJson(ok, msg)
+    }
+
+    @JavascriptInterface
+    fun stopViewingHologram(): String {
+        awaitingOrderVoiceConfirmation = false
+        orderConfirmRetryCount = 0
+        mainHandler.post {
+            stopNativeListeningInternal(resumeWakeWord = true)
+        }
+        SachuAccessibilityService.instance?.stopViewingAndCancel()
+        FloatingHologramService.hide(context)
+        return statusJson(true, "Hologram overlay dismissed.")
+    }
+
+    @JavascriptInterface
+    fun respondToPendingOrder(answer: String): String {
+        val service = SachuAccessibilityService.instance
+            ?: return statusJson(false, "Accessibility Service is not enabled.")
+        val lower = answer.trim().lowercase(Locale.ROOT)
+        return when {
+            Regex("\\b(yes|confirm|place order|proceed|ok|okay)\\b").containsMatchIn(lower) -> {
+                awaitingOrderVoiceConfirmation = false
+                service.confirmPendingOrder()
+                statusJson(true, "Proceeding to cart and checkout.")
+            }
+            Regex("\\b(cancel|no|stop|abort)\\b").containsMatchIn(lower) -> {
+                awaitingOrderVoiceConfirmation = false
+                service.cancelPendingOrder()
+                statusJson(true, "Order cancelled.")
+            }
+            else -> statusJson(false, "Say yes, confirm, place order, or cancel.")
         }
     }
 

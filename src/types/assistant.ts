@@ -53,6 +53,7 @@ export interface PermissionStatus {
   camera?: boolean;
   modifyAudioSettings?: boolean;
   readPhoneState?: boolean;
+  overlay?: boolean;
 }
 
 export interface NotificationItem {
@@ -123,6 +124,8 @@ export type ActionStepType =
   | 'OPEN_APP'
   | 'CAPTURE_GALLERY_PHOTO'
   | 'CALL_AND_SPEAK_RELAY'
+  | 'SEND_WHATSAPP_VOICE_NOTE'
+  | 'ORDER_FOOD_OR_PRODUCT'
   | 'UI_INTERACT'
   | 'READ_SCREEN_AND_DECIDE';
 
@@ -139,6 +142,8 @@ export interface ActionStep {
   targetText?: string;
   inputText?: string;
   goal?: string;
+  platform?: 'swiggy' | 'zomato' | 'amazon' | 'flipkart' | 'auto';
+  itemQuery?: string;
   appName?: string;
   packageName?: string;
   query?: string;
@@ -228,6 +233,7 @@ export interface AndroidBridgeAPI {
   openAllFilesAccessSettings?: () => void;
   openWriteSettings?: () => void;
   requestIgnoreBatteryOptimizations?: () => void;
+  openOverlaySettings?: () => void;
   requestAllRuntimePermissions?: () => void;
 
   // Accessibility UI pilot & autonomous multi-step agent
@@ -259,6 +265,10 @@ export interface AndroidBridgeAPI {
   sendSms?: (number: string, body: string) => string;
   getContactsJson?: () => string;
   callContact?: (numberOrName: string) => string;
+  sendWhatsAppVoiceNote?: (contactName: string, spokenMessage: string) => string;
+  startAutonomousOrder?: (platform: string, query: string) => string;
+  stopViewingHologram?: () => string;
+  respondToPendingOrder?: (answer: string) => string;
   controlCall?: (action: string) => string;
   getUpcomingEventsJson?: (days: number) => string;
 

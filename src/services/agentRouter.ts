@@ -1,5 +1,15 @@
 import { getStoredHonorific } from '../config/branding';
-import { buildCallRelayActionPlan, parseCallAndRelayCommand } from './callParser';
+import {
+  buildCallRelayActionPlan,
+  buildWhatsAppVoiceNotePlan,
+  parseCallAndRelayCommand,
+  parseWhatsAppVoiceNoteCommand,
+} from './callParser';
+import {
+  buildOrderActionPlan,
+  isStopViewingCommand,
+  parseOrderCommand,
+} from './orderParser';
 import type {
   ActionPlan,
   CalendarEventItem,
@@ -323,6 +333,36 @@ export async function routeAutonomousCommand(
       handled: true,
       clearedVerbalDelete: true,
       reply: msg,
+    };
+  }
+
+  // 0a2. Synthesized WhatsApp Voice Note ("send a voice message to [Contact] saying ...", "tell [Contact] on WhatsApp ...")
+  const parsedVoiceNote = parseWhatsAppVoiceNoteCommand(input, getStoredHonorific());
+  if (parsedVoiceNote) {
+    return {
+      handled: true,
+      relayPlan: buildWhatsAppVoiceNotePlan(parsedVoiceNote, getStoredHonorific()),
+    };
+  }
+
+  // 0a3. Dismiss translucent floating hologram overlay ("Sachu, stop viewing")
+  if (isStopViewingCommand(input)) {
+    const label = getStoredHonorific() === "ma'am" ? "Ma'am" : 'Sir';
+    if (bridge?.stopViewingHologram) {
+      bridge.stopViewingHologram();
+    }
+    return {
+      handled: true,
+      reply: `Standing down, ${label}. Hologram overlay dismissed.`,
+    };
+  }
+
+  // 0a4. Autonomous Food & Shopping Order Agent (Swiggy, Zomato, Amazon, Flipkart)
+  const parsedOrder = parseOrderCommand(input);
+  if (parsedOrder) {
+    return {
+      handled: true,
+      relayPlan: buildOrderActionPlan(parsedOrder, getStoredHonorific()),
     };
   }
 

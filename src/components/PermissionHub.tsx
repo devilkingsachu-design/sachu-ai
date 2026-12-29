@@ -399,26 +399,44 @@ export function PermissionHub({ onNotice }: PermissionHubProps) {
               { key: 'camera', label: 'CAMERA (Direct gallery capture)' },
               { key: 'modifyAudioSettings', label: 'MODIFY_AUDIO_SETTINGS (Speakerphone)' },
               { key: 'readPhoneState', label: 'READ_PHONE_STATE (Call answer detection)' },
+              { key: 'overlay', label: 'SYSTEM_ALERT_WINDOW (Hologram overlay)' },
             ] as const
           ).map((perm) => {
             const ok = Boolean(status[perm.key]);
+            const isOverlay = perm.key === 'overlay';
             return (
               <div
                 key={perm.key}
                 className="flex items-center justify-between gap-2 rounded-lg border border-white/8 bg-black/45 px-2.5 py-1.5"
               >
                 <span className="truncate text-[10.5px] text-slate-300">{perm.label}</span>
-                <span
-                  className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[8.5px] font-semibold tracking-[0.1em] ${
-                    ok
-                      ? 'border-teal-400/40 bg-teal-500/15 text-teal-300'
-                      : hasBridge
-                        ? 'border-amber-300/35 bg-amber-500/12 text-amber-200'
-                        : 'border-white/15 bg-white/5 text-slate-400'
-                  }`}
-                >
-                  {ok ? 'GRANTED' : hasBridge ? 'REQUIRED' : 'APK'}
-                </span>
+                {isOverlay && !ok ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      invoke(
+                        typeof window.AndroidBridge?.openOverlaySettings === 'function',
+                        () => window.AndroidBridge?.openOverlaySettings?.(),
+                        'Install the Android APK to grant Display Over Other Apps permission.'
+                      )
+                    }
+                    className="shrink-0 cursor-pointer rounded-full border border-cyan-400/40 bg-cyan-500/15 px-1.5 py-0.5 text-[8.5px] font-semibold tracking-[0.1em] text-cyan-200 hover:bg-cyan-500/25"
+                  >
+                    GRANT
+                  </button>
+                ) : (
+                  <span
+                    className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[8.5px] font-semibold tracking-[0.1em] ${
+                      ok
+                        ? 'border-teal-400/40 bg-teal-500/15 text-teal-300'
+                        : hasBridge
+                          ? 'border-amber-300/35 bg-amber-500/12 text-amber-200'
+                          : 'border-white/15 bg-white/5 text-slate-400'
+                    }`}
+                  >
+                    {ok ? 'GRANTED' : hasBridge ? 'REQUIRED' : 'APK'}
+                  </span>
+                )}
               </div>
             );
           })}

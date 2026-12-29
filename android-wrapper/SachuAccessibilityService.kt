@@ -48,6 +48,17 @@ class SachuAccessibilityService : AccessibilityService() {
         var instance: SachuAccessibilityService? = null
             private set
 
+        @Volatile
+        var pendingWhatsAppAutoSend: Boolean = false
+
+        @Volatile
+        var pendingWhatsAppAutoSendExpiryMs: Long = 0L
+
+        fun armWhatsAppAutoSend(timeoutMs: Long = 20_000L) {
+            pendingWhatsAppAutoSend = true
+            pendingWhatsAppAutoSendExpiryMs = System.currentTimeMillis() + timeoutMs
+        }
+
         private val SENSITIVE_KEYWORDS = listOf(
             "send", "pay", "buy", "purchase", "checkout", "place order",
             "delete", "remove permanently", "uninstall", "transfer", "confirm payment"
@@ -105,12 +116,47 @@ class SachuAccessibilityService : AccessibilityService() {
         var lastSearchQuery: String = ""
     )
 
+    private enum class OrderState {
+        IDLE,
+        SCANNING,
+        AWAITING_ORDER_CONFIRMATION,
+        CHECKING_OUT
+    }
+
+    private data class ScrapedOrderListing(
+        val itemTitle: String,
+        val shopName: String,
+        val rating: String,
+        val price: String
+    )
+
     private var runnerThread: HandlerThread? = null
     private var runnerHandler: Handler? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var activePlanId: Long = 0L
+
+    @Volatile
+    private var orderState: OrderState = OrderState.IDLE
+
+    @Volatile
+    private var pendingOrderPlatform: String = ""
+
+    @Volatile
+    private var pendingOrderQuery: String = ""
+
+    @Volatile
+    private var pendingOrderItemTitle: String = ""
+
+    @Volatile
+    private var pendingOrderShopName: String = ""
+
+    @Volatile
+    private var pendingOrderPrice: String = ""
+
+    @Volatile
+    private var orderConfirmationExpiryMs: Long = 0L
 
     @Volatile
     private var lastStatusCallback: ((JSONObject) -> Unit)? = null
@@ -124,7 +170,30 @@ class SachuAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!AndroidBridge.isMasterPowerOn(this)) return
-        // On-demand automation: steps only run when explicitly invoked via executeActionPlan / runPilotSteps.
+        if (pendingWhatsAppAutoSend) {
+            if (System.currentTimeMillis() > pendingWhatsAppAutoSendExpiryMs) {
+                pendingWhatsAppAutoSend = false
+                return
+            }
+            val eventPkg = event?.packageName?.toString().orEmpty()
+            if (eventPkg == "com.whatsapp" || eventPkg == "com.whatsapp.w4b") {
+                val root = safeRoot() ?: return
+                val rootPkg = root.packageName?.toString().orEmpty()
+                if (rootPkg != "com.whatsapp" && rootPkg != "com.whatsapp.w4b") return
+                val sendBtn = findMatchingActionNode(
+                    root,
+                    terms = listOf("send"),
+                    idHints = listOf(":id/send", "send_button", "fab"),
+                    excludeTerms = listOf("voice", "emoji", "sticker", "search", "mic", "record")
+                )
+                if (sendBtn != null) {
+                    // Reset before clicking to prevent duplicate sends across rapid events
+                    pendingWhatsAppAutoSend = false
+                    pendingWhatsAppAutoSendExpiryMs = 0L
+                    clickNodeOrAncestor(sendBtn)
+                }
+            }
+        }
     }
 
     override fun onInterrupt() {
@@ -133,6 +202,8 @@ class SachuAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         cancelActivePlan()
+        orderState = OrderState.IDLE
+        FloatingHologramService.hide(this)
         runnerThread?.quitSafely()
         runnerThread = null
         runnerHandler = null
@@ -1108,6 +1179,22 @@ class SachuAccessibilityService : AccessibilityService() {
                 val (ok, msg) = executeCallAndSpeakRelay(contactName, spokenMessage, planId)
                 Triple(ok, msg, null)
             }
+            "send_whatsapp_voice_note" -> {
+                val contactName = step.optString("contactName")
+                    .ifEmpty { step.optString("contact") }
+                    .ifEmpty { step.optString("recipient") }
+                val spokenMessage = step.optString("spokenMessage")
+                    .ifEmpty { step.optString("message") }
+                    .ifEmpty { step.optString("text") }
+                val (ok, msg) = AndroidBridge.sendWhatsAppVoiceNoteFromService(this, contactName, spokenMessage)
+                Triple(ok, msg, null)
+            }
+            "order_food_or_product" -> {
+                val platform = step.optString("platform", "swiggy")
+                val itemQuery = step.optString("itemQuery").ifEmpty { step.optString("query") }
+                val (ok, msg) = startAutonomousOrderAsync(platform, itemQuery)
+                Triple(ok, msg, null)
+            }
             "ui_interact" -> {
                 val resJson = performDynamicAction(step.toString())
                 val parsed = try { JSONObject(resJson) } catch (_: Exception) { JSONObject() }
@@ -1133,6 +1220,367 @@ class SachuAccessibilityService : AccessibilityService() {
     }
 
     // --- Universal Autonomous Agent Helpers ---
+
+    fun isAwaitingOrderConfirmation(): Boolean {
+        return orderState == OrderState.AWAITING_ORDER_CONFIRMATION &&
+            System.currentTimeMillis() <= orderConfirmationExpiryMs
+    }
+
+    private fun resolveOrderPlatformTarget(platform: String): Triple<String, String, String> {
+        return when (platform.trim().lowercase(Locale.ROOT)) {
+            "zomato" -> Triple("zomato", "Zomato", "com.application.zomato")
+            "amazon" -> Triple("amazon", "Amazon", "in.amazon.mShop.android.shopping")
+            "flipkart" -> Triple("flipkart", "Flipkart", "com.flipkart.android")
+            else -> Triple("swiggy", "Swiggy", "in.swiggy.android")
+        }
+    }
+
+    /**
+     * Launches Swiggy/Zomato/Amazon/Flipkart with the translucent top-right floating hologram,
+     * searches `query`, waits 3s, scrapes the top visible title/rating/price (`₹...`),
+     * speaks the confirmation prompt using the active Sir/Ma'am voice, and enters
+     * AWAITING_ORDER_CONFIRMATION listening via SpeechRecognizer.
+     */
+    fun startAutonomousOrderAsync(platform: String, query: String): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        }
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) {
+            return false to "Item query is required."
+        }
+
+        val (canonicalPlatform, label, pkg) = resolveOrderPlatformTarget(platform)
+        val honorific = AndroidBridge.getActiveHonorificLabel(this)
+
+        cancelActivePlan()
+        val planId = activePlanId
+        orderState = OrderState.SCANNING
+        pendingOrderPlatform = canonicalPlatform
+        pendingOrderQuery = cleanQuery
+        pendingOrderItemTitle = ""
+        pendingOrderShopName = ""
+        pendingOrderPrice = ""
+
+        FloatingHologramService.show(this, FloatingHologramService.CAPTION_SCANNING)
+
+        val handler = ensureRunner()
+        handler.post {
+            val (opened, openMsg, resolvedPkg) = resolveAndOpenApp(label, pkg)
+            if (!opened) {
+                orderState = OrderState.IDLE
+                FloatingHologramService.hide(this)
+                AndroidBridge.speakFromService(this, "$honorific, I could not open $label. $openMsg")
+                return@post
+            }
+
+            if (!waitForPackageWindow(resolvedPkg ?: pkg, 6000L, planId)) {
+                orderState = OrderState.IDLE
+                FloatingHologramService.hide(this)
+                return@post
+            }
+
+            val (searched, searchMsg) = tapSearchAndType(cleanQuery, submit = true, planId = planId)
+            if (!searched) {
+                orderState = OrderState.IDLE
+                FloatingHologramService.hide(this)
+                AndroidBridge.speakFromService(this, "$honorific, I opened $label, but $searchMsg")
+                return@post
+            }
+
+            // Wait 3 seconds for restaurant/product listings to render
+            if (!sleepCancellable(3000L, planId)) {
+                orderState = OrderState.IDLE
+                FloatingHologramService.hide(this)
+                return@post
+            }
+
+            val root = safeRoot()
+            val scraped = if (root != null) {
+                scrapeTopOrderListing(root, cleanQuery, label)
+            } else {
+                ScrapedOrderListing(cleanQuery, label, "", "the listed price")
+            }
+
+            pendingOrderItemTitle = scraped.itemTitle
+            pendingOrderShopName = scraped.shopName
+            pendingOrderPrice = scraped.price
+            orderState = OrderState.AWAITING_ORDER_CONFIRMATION
+            orderConfirmationExpiryMs = System.currentTimeMillis() + 90_000L
+
+            FloatingHologramService.updateCaption(this, FloatingHologramService.CAPTION_AWAITING_CONFIRM)
+
+            val ratingSnippet = if (scraped.rating.isNotBlank()) " (rated ${scraped.rating})" else ""
+            val prompt =
+                "$honorific, ${scraped.itemTitle} is available from ${scraped.shopName}$ratingSnippet for ${scraped.price}. Shall I add it to cart and proceed to order for your current location?"
+            AndroidBridge.speakFromService(this, prompt)
+
+            // Wait briefly for TTS to finish speaking before opening SpeechRecognizer confirmation mic
+            val speakDeadline = System.currentTimeMillis() + 12_000L
+            sleepCancellable(600L, planId)
+            while (System.currentTimeMillis() < speakDeadline && AndroidBridge.isSpeakingFromService()) {
+                if (isPlanCancelled(planId) || orderState != OrderState.AWAITING_ORDER_CONFIRMATION) {
+                    return@post
+                }
+                sleepCancellable(250L, planId)
+            }
+
+            if (!isPlanCancelled(planId) && orderState == OrderState.AWAITING_ORDER_CONFIRMATION) {
+                AndroidBridge.listenForOrderConfirmation(this)
+            }
+        }
+
+        return true to "Launching $label to scan nearby options for $cleanQuery, $honorific."
+    }
+
+    private fun scrapeTopOrderListing(
+        root: AccessibilityNodeInfo,
+        query: String,
+        platformLabel: String
+    ): ScrapedOrderListing {
+        val texts = mutableListOf<Pair<Int, String>>()
+        val priceRegex = Regex("(?:₹|Rs\\.?|INR)\\s*\\d[\\d,]*(?:\\.\\d{1,2})?", RegexOption.IGNORE_CASE)
+        val ratingRegex = Regex("\\b[1-5]\\.\\d\\b")
+        val minTop = dp(90)
+
+        fun collect(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 28 || texts.size > 160 || !node.isVisibleToUser) return
+            if (!node.isEditable) {
+                val t = node.text?.toString()?.trim().orEmpty()
+                val d = node.contentDescription?.toString()?.trim().orEmpty()
+                val combined = if (t.length >= d.length) t else d
+                if (combined.length in 2..120) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (rect.top >= minTop) {
+                        texts.add(rect.top to combined)
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                collect(node.getChild(i), depth + 1)
+            }
+        }
+        collect(root, 0)
+        texts.sortBy { it.first }
+
+        val ignoredLabels = setOf(
+            "filter", "filters", "sort", "sort by", "search", "back", "clear", "add",
+            "added", "cart", "view cart", "home", "offers", "rating", "delivery", "sponsored",
+            "ad", "prime", "plus", "assured", "menu", "veg", "non-veg", "bestseller"
+        )
+        val queryTokens = query.lowercase(Locale.ROOT)
+            .split(Regex("\\s+"))
+            .filter { it.length >= 3 }
+
+        var foundPrice = ""
+        var foundRating = ""
+        var bestItem = ""
+        var bestShop = ""
+
+        for ((_, raw) in texts) {
+            val clean = raw.replace(Regex("\\s+"), " ").trim()
+            val lower = clean.lowercase(Locale.ROOT)
+            if (ignoredLabels.contains(lower)) continue
+
+            if (foundPrice.isEmpty()) {
+                priceRegex.find(clean)?.let { foundPrice = it.value.replace(Regex("\\s+"), "") }
+            }
+            if (foundRating.isEmpty() && clean.length <= 16) {
+                ratingRegex.find(clean)?.let { foundRating = it.value }
+            }
+
+            val looksNumericOnly = clean.all { it.isDigit() || it in "₹.,+-:%() /" }
+            val looksMeta = lower.contains("mins") || lower.contains("km away") ||
+                lower.contains("ratings") || lower.contains("reviews") ||
+                lower.contains("off up to") || lower.contains("free delivery")
+
+            if (!looksNumericOnly && !looksMeta && clean.length in 3..80) {
+                if (bestItem.isEmpty() && queryTokens.isNotEmpty() && queryTokens.any { lower.contains(it) }) {
+                    bestItem = clean
+                } else if (bestShop.isEmpty() && clean != bestItem && !lower.contains("₹")) {
+                    bestShop = clean
+                } else if (bestItem.isEmpty() && !lower.contains("₹")) {
+                    bestItem = clean
+                }
+            }
+        }
+
+        val itemTitle = bestItem.ifEmpty { query }
+        val shopName = bestShop.ifEmpty { platformLabel }
+        val priceText = foundPrice.ifEmpty { "the listed price" }
+        return ScrapedOrderListing(itemTitle, shopName, foundRating, priceText)
+    }
+
+    /**
+     * Proceeds from AWAITING_ORDER_CONFIRMATION to Add / View Cart / Proceed to Pay,
+     * stopping strictly at the final UPI/payment screen for manual user authorization.
+     */
+    fun confirmPendingOrder() {
+        if (!isAwaitingOrderConfirmation()) return
+        if (!AndroidBridge.isMasterPowerOn(this) || AndroidBridge.isDeviceLocked(this)) {
+            cancelPendingOrder()
+            return
+        }
+
+        val honorific = AndroidBridge.getActiveHonorificLabel(this)
+        orderState = OrderState.CHECKING_OUT
+        FloatingHologramService.updateCaption(this, FloatingHologramService.CAPTION_SCANNING)
+
+        val planId = activePlanId
+        val handler = ensureRunner()
+        handler.post {
+            AndroidBridge.speakFromService(this, "Confirmed, $honorific. Adding it to cart and proceeding to checkout.")
+
+            // Step 1: If already on payment screen, stop immediately
+            var root = safeRoot()
+            if (root != null && isPaymentAuthorizationScreen(root)) {
+                finishAtPaymentScreen(honorific)
+                return@post
+            }
+
+            // Step 2: Try clicking "Add" / "Add to Cart" (if not directly visible, tap top listing once first)
+            var added = clickMatchingOrderAction(
+                terms = listOf("add to cart", "add item", "add"),
+                idHints = listOf("add_to_cart", "add_button", "btn_add", "atc_button"),
+                excludeTerms = listOf("address", "promo", "coupon", "note", "tip", "delivery", "more", "favorite", "wishlist")
+            )
+            if (!added) {
+                val queryMatch = pendingOrderItemTitle.ifEmpty { pendingOrderQuery }
+                if (queryMatch.isNotBlank()) {
+                    clickByText(queryMatch, confirmed = true)
+                    if (!sleepCancellable(1800L, planId)) return@post
+                }
+                added = clickMatchingOrderAction(
+                    terms = listOf("add to cart", "add item", "buy now", "add"),
+                    idHints = listOf("add_to_cart", "buy_now", "add_button", "btn_add"),
+                    excludeTerms = listOf("address", "promo", "coupon", "note", "tip", "delivery", "wishlist")
+                )
+            }
+
+            if (!sleepCancellable(1600L, planId)) return@post
+            root = safeRoot()
+            if (root != null && isPaymentAuthorizationScreen(root)) {
+                finishAtPaymentScreen(honorific)
+                return@post
+            }
+
+            // Step 3: Tap "View Cart" / "Go to Cart" / "Cart"
+            clickMatchingOrderAction(
+                terms = listOf("view cart", "go to cart", "open cart", "checkout", "cart"),
+                idHints = listOf("view_cart", "cart_button", "nav_cart", "go_to_cart"),
+                excludeTerms = listOf("add to cart", "clear", "empty")
+            )
+            if (!sleepCancellable(1800L, planId)) return@post
+
+            // Step 4: Advance through "Proceed to Pay" / "Proceed to Buy" / "Continue" up to (but NOT past) payment authorization
+            for (attempt in 0 until 3) {
+                if (isPlanCancelled(planId)) return@post
+                root = safeRoot()
+                if (root != null && isPaymentAuthorizationScreen(root)) {
+                    finishAtPaymentScreen(honorific)
+                    return@post
+                }
+                val clickedNext = clickMatchingOrderAction(
+                    terms = listOf("proceed to pay", "proceed to buy", "proceed to checkout", "checkout", "place order", "continue"),
+                    idHints = listOf("proceed_to_pay", "proceed_to_buy", "checkout_button", "btn_checkout"),
+                    excludeTerms = listOf("pay now", "upi", "gpay", "phonepe", "paytm", "card", "netbanking", "cod")
+                )
+                if (!clickedNext) break
+                if (!sleepCancellable(1800L, planId)) return@post
+            }
+
+            root = safeRoot()
+            if (root != null && isPaymentAuthorizationScreen(root)) {
+                finishAtPaymentScreen(honorific)
+            } else {
+                orderState = OrderState.IDLE
+                FloatingHologramService.hide(this)
+                val endMsg = if (added) {
+                    "$honorific, the item is in your cart. Please review and complete checkout manually."
+                } else {
+                    "$honorific, I could not find the Add to Cart button automatically. Please select an option manually."
+                }
+                AndroidBridge.speakFromService(this, endMsg)
+            }
+        }
+    }
+
+    private fun clickMatchingOrderAction(
+        terms: List<String>,
+        idHints: List<String>,
+        excludeTerms: List<String>
+    ): Boolean {
+        val root = safeRoot() ?: return false
+        val node = findMatchingActionNode(root, terms = terms, idHints = idHints, excludeTerms = excludeTerms)
+        return node != null && clickNodeOrAncestor(node)
+    }
+
+    private fun isPaymentAuthorizationScreen(root: AccessibilityNodeInfo): Boolean {
+        val strongTokens = listOf(
+            "payment method", "select payment", "choose payment", "enter upi id",
+            "payment options", "credit/debit", "debit/credit", "netbanking",
+            "net banking", "razorpay", "pay with upi", "upi apps", "pay using"
+        )
+        val generalTokens = listOf(
+            "upi", "gpay", "google pay", "phonepe", "paytm", "cash on delivery", "pay now"
+        )
+        var strongHit = false
+        var generalCount = 0
+        fun scan(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 24 || strongHit || generalCount >= 2 || !node.isVisibleToUser) return
+            val label = (node.text?.toString().orEmpty() + " " + node.contentDescription?.toString().orEmpty())
+                .lowercase(Locale.ROOT)
+            if (label.isNotBlank()) {
+                if (strongTokens.any { label.contains(it) }) {
+                    strongHit = true
+                    return
+                }
+                if (generalTokens.any { label.contains(it) }) {
+                    generalCount++
+                }
+            }
+            for (i in 0 until node.childCount) {
+                scan(node.getChild(i), depth + 1)
+            }
+        }
+        scan(root, 0)
+        return strongHit || generalCount >= 2
+    }
+
+    private fun finishAtPaymentScreen(honorific: String) {
+        orderState = OrderState.IDLE
+        pendingOrderPlatform = ""
+        pendingOrderQuery = ""
+        FloatingHologramService.hide(this)
+        AndroidBridge.speakFromService(
+            this,
+            "$honorific, I have reached the payment screen. Please authorize payment manually."
+        )
+    }
+
+    fun cancelPendingOrder() {
+        val honorific = AndroidBridge.getActiveHonorificLabel(this)
+        orderState = OrderState.IDLE
+        orderConfirmationExpiryMs = 0L
+        pendingOrderPlatform = ""
+        pendingOrderQuery = ""
+        cancelActivePlan()
+        FloatingHologramService.hide(this)
+        AndroidBridge.speakFromService(this, "Order cancelled, $honorific.")
+    }
+
+    fun stopViewingAndCancel() {
+        orderState = OrderState.IDLE
+        orderConfirmationExpiryMs = 0L
+        pendingOrderPlatform = ""
+        pendingOrderQuery = ""
+        cancelActivePlan()
+        FloatingHologramService.hide(this)
+    }
 
     /**
      * Launches CameraCaptureActivity to capture a high-resolution photo directly into

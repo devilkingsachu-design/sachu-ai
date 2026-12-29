@@ -14,6 +14,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <!-- Settings & hardware controls -->
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
@@ -105,6 +106,12 @@
             android:foregroundServiceType="microphone"
             android:stopWithTask="false" />
 
+        <!-- Translucent touch-passthrough mini hologram overlay blended over external apps -->
+        <service
+            android:name=".FloatingHologramService"
+            android:enabled="true"
+            android:exported="false" />
+
         <!-- Quantum Core Interactive Live Wallpaper -->
         <service
             android:name=".QuantumWallpaperService"
@@ -156,6 +163,17 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <!-- FileProvider for securely sharing synthesized WhatsApp voice note audio files -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 </manifest>
