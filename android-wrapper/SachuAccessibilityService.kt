@@ -80,16 +80,21 @@ class SachuAccessibilityService : AccessibilityService() {
         @Volatile
         var pendingVoiceNoteAutoSendExpiryMs: Long = 0L
 
+        @Volatile
+        var pendingVoiceNoteStage: Int = 0
+
         fun clearVoiceNoteAutoSend() {
             pendingVoiceNoteAutoSend = false
             pendingVoiceNoteContact = ""
             pendingVoiceNoteAutoSendExpiryMs = 0L
+            pendingVoiceNoteStage = 0
         }
 
         fun armVoiceNoteAutoSend(contact: String, timeoutMs: Long = 30_000L) {
             pendingVoiceNoteContact = contact.trim()
             pendingVoiceNoteAutoSend = true
             pendingVoiceNoteAutoSendExpiryMs = System.currentTimeMillis() + timeoutMs
+            pendingVoiceNoteStage = 1
             instance?.scheduleVoiceNotePickerPoll()
         }
 
@@ -397,8 +402,8 @@ class SachuAccessibilityService : AccessibilityService() {
 
         ensureRunner().post {
             try {
-                // 1. Wait up to 6s for WhatsApp ("Send to..." picker or chat) to become active
-                val pkgDeadline = System.currentTimeMillis() + 6000L
+                // 1. Wait up to 8s for WhatsApp contact picker / share screen to become active
+                val pkgDeadline = System.currentTimeMillis() + 8000L
                 var activeRoot: AccessibilityNodeInfo? = null
                 while (System.currentTimeMillis() < pkgDeadline && pendingVoiceNoteAutoSend) {
                     if (!AndroidBridge.isMasterPowerOn(this@SachuAccessibilityService) ||
@@ -417,29 +422,32 @@ class SachuAccessibilityService : AccessibilityService() {
                 }
 
                 if (activeRoot == null || !pendingVoiceNoteAutoSend) return@post
-                try { Thread.sleep(450L) } catch (_: InterruptedException) { return@post }
+                try { Thread.sleep(600L) } catch (_: InterruptedException) { return@post }
 
                 val targetContact = pendingVoiceNoteContact.trim()
                 val lowerContact = targetContact.lowercase(Locale.ROOT)
-                val currentRoot = safeRoot() ?: activeRoot
 
-                // 2. If WhatsApp "Send to..." contact picker shows a Search icon/bar and contact is known:
-                //    click Search -> type pendingVoiceNoteContact -> wait 1.2s -> click matching contact row
-                val searchNode = findMatchingActionNode(
-                    root = currentRoot,
-                    terms = listOf("search"),
-                    idHints = listOf("menuitem_search", ":id/search", "search_icon", "toolbar_search", "search_bar"),
-                    excludeTerms = listOf("voice", "camera", "status", "meta")
-                ) ?: findSearchTriggerNode(currentRoot)
+                // Stage 1: On "Send to..." contact picker screen -> find and click Search icon
+                if (pendingVoiceNoteStage <= 1) {
+                    val root = safeRoot() ?: activeRoot
+                    val searchNode = findMatchingActionNode(
+                        root = root,
+                        terms = listOf("search"),
+                        idHints = listOf("menuitem_search", ":id/search", "search_icon", "toolbar_search", "search_bar"),
+                        excludeTerms = listOf("voice", "camera", "status", "meta")
+                    ) ?: findSearchTriggerNode(root)
 
-                if (searchNode != null && targetContact.isNotEmpty()) {
-                    if (!searchNode.isEditable || !searchNode.isFocused) {
-                        clickNodeOrAncestor(searchNode)
-                        try { Thread.sleep(450L) } catch (_: InterruptedException) { return@post }
+                    if (searchNode != null) {
+                        clickNodeOrAncestor(searchNode) || searchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        pendingVoiceNoteStage = 2
+                        try { Thread.sleep(600L) } catch (_: InterruptedException) { return@post }
                     }
+                }
 
+                // Stage 2: Search EditText visible -> type pendingVoiceNoteContact, wait 1.0s, click first matching contact row
+                if (pendingVoiceNoteStage == 2) {
                     var searchEdit: AccessibilityNodeInfo? = null
-                    val editDeadline = System.currentTimeMillis() + 3000L
+                    val editDeadline = System.currentTimeMillis() + 3500L
                     while (System.currentTimeMillis() < editDeadline && pendingVoiceNoteAutoSend) {
                         val root = safeRoot()
                         if (root != null) {
@@ -451,20 +459,20 @@ class SachuAccessibilityService : AccessibilityService() {
                         try { Thread.sleep(200L) } catch (_: InterruptedException) { return@post }
                     }
 
-                    if (searchEdit != null) {
+                    if (searchEdit != null && targetContact.isNotEmpty()) {
                         val args = Bundle().apply {
                             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, targetContact)
                         }
                         if (!searchEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
                             clickNodeOrAncestor(searchEdit)
-                            try { Thread.sleep(200L) } catch (_: InterruptedException) { return@post }
+                            try { Thread.sleep(250L) } catch (_: InterruptedException) { return@post }
                             searchEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
                         }
 
-                        // Wait 1.2s for WhatsApp search results to filter
-                        try { Thread.sleep(1200L) } catch (_: InterruptedException) { return@post }
+                        // Wait 1.0s for WhatsApp search results to filter
+                        try { Thread.sleep(1000L) } catch (_: InterruptedException) { return@post }
 
-                        val rowDeadline = System.currentTimeMillis() + 3500L
+                        val rowDeadline = System.currentTimeMillis() + 4000L
                         var rowClicked = false
                         while (System.currentTimeMillis() < rowDeadline && pendingVoiceNoteAutoSend) {
                             val root = safeRoot()
@@ -472,7 +480,7 @@ class SachuAccessibilityService : AccessibilityService() {
                                 val contactRow = findVoiceNotePickerRow(root, lowerContact)
                                     ?: findContactRowNode(root, lowerContact)
                                     ?: findFirstWhatsAppChatRow(root)
-                                if (contactRow != null && clickNodeOrAncestor(contactRow)) {
+                                if (contactRow != null && (clickNodeOrAncestor(contactRow) || contactRow.performAction(AccessibilityNodeInfo.ACTION_CLICK))) {
                                     rowClicked = true
                                     break
                                 }
@@ -480,45 +488,48 @@ class SachuAccessibilityService : AccessibilityService() {
                             try { Thread.sleep(250L) } catch (_: InterruptedException) { return@post }
                         }
                         if (rowClicked) {
-                            try { Thread.sleep(500L) } catch (_: InterruptedException) { return@post }
+                            pendingVoiceNoteStage = 3
+                            try { Thread.sleep(700L) } catch (_: InterruptedException) { return@post }
                         }
                     }
                 }
 
-                // 3. Click the green Send FAB (com.whatsapp:id/send or clickable node with contentDescription/text "Send")
-                val sendDeadline = System.currentTimeMillis() + 4500L
-                while (System.currentTimeMillis() < sendDeadline && pendingVoiceNoteAutoSend) {
-                    val root = safeRoot()
-                    if (root != null) {
-                        val sendBtn = findMatchingActionNode(
-                            root = root,
-                            terms = listOf("send"),
-                            idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "send_button"),
-                            excludeTerms = listOf("voice", "mic", "record", "emoji", "sticker", "camera", "search")
-                        )
-                        if (sendBtn != null &&
-                            (clickNodeOrAncestor(sendBtn) || sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-                        ) {
-                            // Some WhatsApp builds show a secondary confirmation "Send" button after tapping Send-to FAB
-                            try { Thread.sleep(600L) } catch (_: InterruptedException) {}
-                            val confirmRoot = safeRoot()
-                            if (confirmRoot != null) {
-                                val dialogSend = findMatchingActionNode(
-                                    root = confirmRoot,
-                                    terms = listOf("send"),
-                                    idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "android:id/button1"),
-                                    excludeTerms = listOf("voice", "mic", "record", "emoji", "sticker", "camera", "search", "send to")
-                                )
-                                if (dialogSend != null) {
-                                    clickNodeOrAncestor(dialogSend) || dialogSend.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                // Stage 3: Green Send FAB visible -> find and click green Send button
+                if (pendingVoiceNoteStage == 3 || pendingVoiceNoteStage >= 2) {
+                    val sendDeadline = System.currentTimeMillis() + 5000L
+                    while (System.currentTimeMillis() < sendDeadline && pendingVoiceNoteAutoSend) {
+                        val root = safeRoot()
+                        if (root != null) {
+                            val sendBtn = findMatchingActionNode(
+                                root = root,
+                                terms = listOf("send"),
+                                idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "send_button"),
+                                excludeTerms = listOf("voice", "mic", "record", "emoji", "sticker", "camera", "search")
+                            )
+                            if (sendBtn != null &&
+                                (clickNodeOrAncestor(sendBtn) || sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                            ) {
+                                // Check for secondary confirmation send button
+                                try { Thread.sleep(600L) } catch (_: InterruptedException) {}
+                                val confirmRoot = safeRoot()
+                                if (confirmRoot != null) {
+                                    val dialogSend = findMatchingActionNode(
+                                        root = confirmRoot,
+                                        terms = listOf("send"),
+                                        idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "android:id/button1"),
+                                        excludeTerms = listOf("voice", "mic", "record", "emoji", "sticker", "camera", "search", "send to")
+                                    )
+                                    if (dialogSend != null) {
+                                        clickNodeOrAncestor(dialogSend) || dialogSend.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                                    }
                                 }
+                                clearVoiceNoteAutoSend()
+                                Log.i(TAG, "Voice note 3-stage auto-send completed for $targetContact.")
+                                return@post
                             }
-                            clearVoiceNoteAutoSend()
-                            Log.i(TAG, "Voice note auto-send completed for $targetContact.")
-                            return@post
                         }
+                        try { Thread.sleep(250L) } catch (_: InterruptedException) { return@post }
                     }
-                    try { Thread.sleep(250L) } catch (_: InterruptedException) { return@post }
                 }
 
                 clearVoiceNoteAutoSend()

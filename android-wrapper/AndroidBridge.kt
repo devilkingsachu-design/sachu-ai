@@ -1012,9 +1012,6 @@ class AndroidBridge(
                     type = "audio/wav"
                     setPackage(targetPkg)
                     putExtra(Intent.EXTRA_STREAM, audioUri)
-                    if (jid.isNotBlank()) {
-                        putExtra("jid", jid)
-                    }
                     clipData = ClipData.newRawUri("voice_note", audioUri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
