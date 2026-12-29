@@ -310,7 +310,7 @@ class AndroidBridge(
         fun executeAiRejectAndReply(context: Context, callerNumber: String, callerName: String) {
             if (!isMasterPowerOn(context)) return
 
-            // 1. Reject the ringing SIM call via TelecomManager.endCall() (API 28+)
+            // 1. Immediately reject the call via TelecomManager.endCall()
             try {
                 val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? android.telecom.TelecomManager
                 if (telecom != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -321,7 +321,19 @@ class AndroidBridge(
                 Log.e("AIRejectReply", "Failed to end incoming call: ${e.message}")
             }
 
-            // 2. Format exact message matching active Sir / Ma'am honorific
+            // 2. Resolve callerName from ContactsContract using PhoneLookup.CONTENT_FILTER_URI
+            val resolvedName = resolveCallerNameFromContacts(context, callerNumber)
+            val digitsOnly = callerNumber.replace(Regex("[^0-9]"), "")
+            val clean10Digits = if (digitsOnly.length >= 10) digitsOnly.takeLast(10) else digitsOnly
+            val searchQuery = if (!resolvedName.isNullOrBlank() && !resolvedName.all { it.isDigit() || it == '+' || it == ' ' || it == '-' }) {
+                resolvedName.trim()
+            } else if (callerName.isNotBlank() && callerName != callerNumber && callerName.any { it.isLetter() }) {
+                callerName.trim()
+            } else {
+                clean10Digits
+            }
+
+            // 3. Format exact greeting matching active Sir / Ma'am honorific
             val isFemale = getActiveHonorificLabel(context) == "Ma'am"
             val honorificLabel = if (isFemale) "Ma'am" else "Sir"
 
@@ -331,45 +343,178 @@ class AndroidBridge(
                 CallRejectActionReceiver.REJECT_MESSAGE_SIR
             }
 
-            val cleanNumber = callerNumber.replace(Regex("[^0-9+]"), "").trim()
-            val cleanName = callerName.ifBlank { cleanNumber.ifBlank { "Unknown Caller" } }
+            val appContext = context.applicationContext
 
-            val bridge = activeInstance?.get()
             val hasWhatsApp = try {
-                context.packageManager.getLaunchIntentForPackage("com.whatsapp") != null ||
-                    context.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b") != null
+                appContext.packageManager.getLaunchIntentForPackage("com.whatsapp") != null ||
+                    appContext.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b") != null
             } catch (_: Exception) {
                 false
             }
 
-            // 3. Smart Delivery Routing: WhatsApp Voice Message vs Non-WhatsApp SMS Fallback
-            val isMobileNumber = cleanNumber.length in 10..15 && !cleanNumber.startsWith("000")
-            if (hasWhatsApp && isMobileNumber && bridge != null) {
-                Log.i("AIRejectReply", "Routing AI Reject & Reply via WhatsApp voice note to $cleanName ($cleanNumber)")
-                bridge.sendWhatsAppVoiceNote(cleanName, messageText)
-            } else {
-                Log.i("AIRejectReply", "Routing AI Reject & Reply via SMS fallback to $cleanName ($cleanNumber)")
+            if (!hasWhatsApp || clean10Digits.isEmpty()) {
+                fallbackToSendSms(appContext, clean10Digits, messageText)
+                val confirmSpoken = "Call rejected and AI reply sent to $searchQuery, $honorificLabel."
+                trySpeakFromService(appContext, confirmSpoken)
+                return
+            }
+
+            val audioDir = File(appContext.cacheDir, "sachu_audio").apply { mkdirs() }
+            val audioFile = File(audioDir, "sachu_voice_${System.currentTimeMillis()}.wav").apply {
+                if (!exists()) createNewFile()
+            }
+
+            var ttsInstance: TextToSpeech? = null
+            ttsInstance = TextToSpeech(appContext) { status ->
+                if (status != TextToSpeech.SUCCESS) {
+                    Log.e("AIRejectReply", "TextToSpeech init failed with status=$status; fallback to SMS")
+                    fallbackToSendSms(appContext, clean10Digits, messageText)
+                    return@TextToSpeech
+                }
+                val tts = ttsInstance ?: return@TextToSpeech
+
                 try {
-                    val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        context.getSystemService(SmsManager::class.java)
+                    val voices = tts.voices.orEmpty()
+                    val chosenVoice = if (isFemale) {
+                        voices.firstOrNull { v ->
+                            val name = v.name.lowercase(Locale.ROOT)
+                            v.locale?.language.equals("en", true) &&
+                                (name.contains("female") || name.contains("woman") || name.contains("enc") || name.contains("ena") || name.contains("gba") || name.contains("gbc") || name.contains("sfg") || name.contains("iog"))
+                        }
                     } else {
-                        @Suppress("DEPRECATION")
-                        SmsManager.getDefault()
+                        voices.firstOrNull { v ->
+                            val name = v.name.lowercase(Locale.ROOT)
+                            v.locale?.language.equals("en", true) &&
+                                (name.contains("male") || name.contains("man") || name.contains("end") || name.contains("ene") || name.contains("gbb") || name.contains("gbd") || name.contains("iol") || name.contains("iom"))
+                        }
                     }
-                    if (cleanNumber.isNotEmpty() && smsManager != null) {
-                        smsManager.sendTextMessage(cleanNumber, null, messageText, null, null)
+                    if (chosenVoice != null) {
+                        tts.voice = chosenVoice
                     }
-                } catch (e: Exception) {
-                    Log.e("AIRejectReply", "SMS fallback dispatch failed: ${e.message}")
+                } catch (_: Exception) {}
+
+                tts.language = Locale.ENGLISH
+                if (isFemale) {
+                    tts.setPitch(1.08f)
+                    tts.setSpeechRate(1.00f)
+                } else {
+                    tts.setPitch(0.72f)
+                    tts.setSpeechRate(0.92f)
+                }
+
+                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId == "ai_reject_voice") {
+                            if (!audioFile.exists() || audioFile.length() <= 100L) {
+                                Log.e("AIRejectReply", "WAV generation failed (empty or <= 100 bytes); fallback to SMS")
+                                fallbackToSendSms(appContext, clean10Digits, messageText)
+                                try { tts.shutdown() } catch (_: Exception) {}
+                                return
+                            }
+
+                            try {
+                                val uri = FileProvider.getUriForFile(
+                                    appContext,
+                                    "${appContext.packageName}.fileprovider",
+                                    audioFile
+                                )
+
+                                SachuAccessibilityService.pendingVoiceContact = searchQuery
+                                SachuAccessibilityService.pendingVoiceStage = 1
+                                SachuAccessibilityService.fallbackSmsNumber = clean10Digits
+                                SachuAccessibilityService.fallbackSmsMessage = messageText
+
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "audio/*"
+                                    setPackage("com.whatsapp")
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    clipData = ClipData.newUri(appContext.contentResolver, "Sachu Voice", uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                appContext.startActivity(shareIntent)
+                                SachuAccessibilityService.instance?.scheduleCleanVoiceAutoSend()
+                            } catch (e: Exception) {
+                                Log.e("AIRejectReply", "Failed to launch WhatsApp share intent: ${e.message}")
+                                fallbackToSendSms(appContext, clean10Digits, messageText)
+                            } finally {
+                                Handler(Looper.getMainLooper()).postDelayed({
+                                    try { tts.shutdown() } catch (_: Exception) {}
+                                }, 5000L)
+                            }
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId == "ai_reject_voice") {
+                            Log.e("AIRejectReply", "TTS synthesis onError; fallback to SMS")
+                            fallbackToSendSms(appContext, clean10Digits, messageText)
+                            try { tts.shutdown() } catch (_: Exception) {}
+                        }
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        if (utteranceId == "ai_reject_voice") {
+                            Log.e("AIRejectReply", "TTS synthesis errorCode=$errorCode; fallback to SMS")
+                            fallbackToSendSms(appContext, clean10Digits, messageText)
+                            try { tts.shutdown() } catch (_: Exception) {}
+                        }
+                    }
+                })
+
+                val params = Bundle().apply {
+                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "ai_reject_voice")
+                }
+                val result = tts.synthesizeToFile(messageText, params, audioFile, "ai_reject_voice")
+                if (result == TextToSpeech.ERROR) {
+                    Log.e("AIRejectReply", "synthesizeToFile returned ERROR; fallback to SMS")
+                    fallbackToSendSms(appContext, clean10Digits, messageText)
+                    try { tts.shutdown() } catch (_: Exception) {}
                 }
             }
 
-            // 4. Speak confirmation on user's phone: "Call rejected and AI reply sent to [CallerName], [Sir/Ma'am]."
-            val confirmSpoken = "Call rejected and AI reply sent to $cleanName, $honorificLabel."
-            if (bridge != null) {
-                bridge.speak(confirmSpoken)
-            } else {
-                trySpeakFromService(context, confirmSpoken)
+            val confirmSpoken = "Call rejected and AI reply sent to $searchQuery, $honorificLabel."
+            trySpeakFromService(appContext, confirmSpoken)
+        }
+
+        fun resolveCallerNameFromContacts(context: Context, number: String): String? {
+            if (number.isBlank()) return null
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                return null
+            }
+            return try {
+                val uri = Uri.withAppendedPath(
+                    ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
+                    Uri.encode(number)
+                )
+                val projection = arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME)
+                context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val name = cursor.getString(0)?.trim()
+                        if (!name.isNullOrEmpty()) name else null
+                    } else null
+                }
+            } catch (e: Exception) {
+                null
+            }
+        }
+
+        fun fallbackToSendSms(context: Context, number: String, text: String) {
+            val clean = number.replace(Regex("[^0-9+]"), "").trim()
+            if (clean.isEmpty()) return
+            try {
+                val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    context.getSystemService(SmsManager::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    SmsManager.getDefault()
+                }
+                smsManager?.sendTextMessage(clean, null, text, null, null)
+                Log.i("AIRejectReply", "Sent SMS fallback to $clean")
+            } catch (e: Exception) {
+                Log.e("AIRejectReply", "Failed to send SMS fallback: ${e.message}")
             }
         }
 

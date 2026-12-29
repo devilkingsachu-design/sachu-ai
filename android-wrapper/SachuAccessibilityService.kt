@@ -23,8 +23,10 @@ import android.os.Looper
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.telephony.PhoneStateListener
+import android.telephony.SmsManager
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
+import java.util.ArrayDeque
 import android.util.Base64
 import android.util.Log
 import android.view.Display
@@ -79,6 +81,12 @@ class SachuAccessibilityService : AccessibilityService() {
 
         @Volatile
         var pendingVoiceStage: Int = 0
+
+        @Volatile
+        var fallbackSmsNumber: String = ""
+
+        @Volatile
+        var fallbackSmsMessage: String = ""
 
         @Volatile
         var pendingVoiceNoteContact: String = ""
@@ -306,6 +314,7 @@ class SachuAccessibilityService : AccessibilityService() {
     private var lastStatusCallback: ((JSONObject) -> Unit)? = null
 
     private val voiceNoteAutomationRunning = AtomicBoolean(false)
+    private var cleanVoiceSearchAttempts = 0
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -465,6 +474,7 @@ class SachuAccessibilityService : AccessibilityService() {
                 val targetContact = pendingVoiceContact.trim()
 
                 if (stage == 1) {
+                    cleanVoiceSearchAttempts = 0
                     // Stage 1: Click the Search button (contentDescription containing "Search", case-insensitive) -> set Stage 2
                     val searchNode = findMatchingActionNode(
                         root = root,
@@ -476,6 +486,7 @@ class SachuAccessibilityService : AccessibilityService() {
                     if (searchNode != null) {
                         if (clickNodeOrAncestor(searchNode) || searchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                             pendingVoiceStage = 2
+                            cleanVoiceSearchAttempts = 0
                         }
                     }
                     ensureRunner().postDelayed(this, 400L)
@@ -489,14 +500,26 @@ class SachuAccessibilityService : AccessibilityService() {
                         ?: findEditableNode(root)
 
                     if (editNode != null && targetContact.isNotEmpty()) {
-                        val args = Bundle().apply {
-                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, targetContact)
+                        val currentText = editNode.text?.toString().orEmpty()
+                        if (!currentText.contains(targetContact, ignoreCase = true)) {
+                            val args = Bundle().apply {
+                                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, targetContact)
+                            }
+                            editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                            try { Thread.sleep(900L) } catch (_: Exception) {}
                         }
-                        editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-
-                        try { Thread.sleep(900L) } catch (_: Exception) {}
 
                         val freshRoot = safeRoot() ?: root
+
+                        cleanVoiceSearchAttempts++
+                        val noResults = hasNoResultsFound(freshRoot)
+                        if (noResults || cleanVoiceSearchAttempts >= 6) {
+                            if (fallbackSmsNumber.isNotBlank()) {
+                                dispatchFallbackSmsAndClose()
+                                return
+                            }
+                        }
+
                         val rowNode = findVoiceNotePickerRow(freshRoot, targetContact.lowercase(Locale.ROOT))
                             ?: findContactRowNode(freshRoot, targetContact.lowercase(Locale.ROOT))
                             ?: findFirstWhatsAppChatRow(freshRoot)
@@ -504,6 +527,7 @@ class SachuAccessibilityService : AccessibilityService() {
                         if (rowNode != null) {
                             if (clickNodeOrAncestor(rowNode) || rowNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                                 pendingVoiceStage = 3
+                                cleanVoiceSearchAttempts = 0
                             }
                         }
                     }
@@ -524,6 +548,9 @@ class SachuAccessibilityService : AccessibilityService() {
                         if (clickNodeOrAncestor(sendBtn) || sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                             pendingVoiceStage = 0
                             pendingVoiceContact = ""
+                            fallbackSmsNumber = ""
+                            fallbackSmsMessage = ""
+                            cleanVoiceSearchAttempts = 0
                             return
                         }
                     }
@@ -534,6 +561,52 @@ class SachuAccessibilityService : AccessibilityService() {
                 ensureRunner().postDelayed(this, 350L)
             }
         }, 400L)
+    }
+
+    private fun dispatchFallbackSmsAndClose() {
+        val smsNum = fallbackSmsNumber.trim()
+        val smsMsg = fallbackSmsMessage.trim()
+        if (smsNum.isNotEmpty() && smsMsg.isNotEmpty()) {
+            try {
+                val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    getSystemService(SmsManager::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    SmsManager.getDefault()
+                }
+                smsManager?.sendTextMessage(smsNum, null, smsMsg, null, null)
+                Log.i("SachuVoice", "No WhatsApp results found; sent SMS fallback to $smsNum")
+                AndroidBridge.speakFromService(this, "Could not find WhatsApp contact; sent SMS instead.")
+            } catch (e: Exception) {
+                Log.e("SachuVoice", "SMS fallback failed: ${e.message}")
+            }
+        }
+        pendingVoiceStage = 0
+        pendingVoiceContact = ""
+        fallbackSmsNumber = ""
+        fallbackSmsMessage = ""
+        cleanVoiceSearchAttempts = 0
+        performGlobalNavigation("back")
+    }
+
+    private fun hasNoResultsFound(root: AccessibilityNodeInfo?): Boolean {
+        if (root == null) return false
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 80) {
+            val node = queue.removeFirst()
+            visited++
+            val txt = (node.text?.toString().orEmpty() + " " + node.contentDescription?.toString().orEmpty())
+                .lowercase(Locale.ROOT)
+            if (txt.contains("no results found") || txt.contains("no contacts found") || txt.contains("not found on whatsapp") || txt.contains("no chats, contacts")) {
+                return true
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return false
     }
 
     private fun findNodeByContentDescription(node: AccessibilityNodeInfo?, query: String): AccessibilityNodeInfo? {
@@ -710,7 +783,11 @@ class SachuAccessibilityService : AccessibilityService() {
         if (isContainerOrLabel && node.isEnabled && !node.isEditable) {
             val txt = node.text?.toString().orEmpty().trim().lowercase(Locale.ROOT)
             val desc = node.contentDescription?.toString().orEmpty().trim().lowercase(Locale.ROOT)
-            if ((lowerContact.isNotEmpty() && (txt.contains(lowerContact) || desc.contains(lowerContact)))) {
+            val contactDigits = lowerContact.replace(Regex("[^0-9]"), "")
+            val nodeDigits = (txt + " " + desc).replace(Regex("[^0-9]"), "")
+            val isDigitMatch = contactDigits.length in 7..15 && nodeDigits.contains(contactDigits)
+            val isTextMatch = lowerContact.isNotEmpty() && (txt.contains(lowerContact) || desc.contains(lowerContact))
+            if (isTextMatch || isDigitMatch) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
                 if (rect.top > dp(90)) {
