@@ -305,6 +305,73 @@ class AndroidBridge(
             }
         }
 
+        @SuppressLint("MissingPermission")
+        fun executeAiRejectAndReply(context: Context, callerNumber: String, callerName: String) {
+            if (!isMasterPowerOn(context)) return
+
+            // 1. Reject the ringing SIM call via TelecomManager.endCall() (API 28+)
+            try {
+                val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? android.telecom.TelecomManager
+                if (telecom != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val ended = telecom.endCall()
+                    Log.i("AIRejectReply", "TelecomManager.endCall() result: $ended for $callerName ($callerNumber)")
+                }
+            } catch (e: Exception) {
+                Log.e("AIRejectReply", "Failed to end incoming call: ${e.message}")
+            }
+
+            // 2. Format exact message matching active Sir / Ma'am honorific
+            val isFemale = getActiveHonorificLabel(context) == "Ma'am"
+            val honorificLabel = if (isFemale) "Ma'am" else "Sir"
+
+            val messageText = if (isFemale) {
+                "Hello, I am Sachu AI assistant speaking. Ma'am is busy right now. I will convey your message to her shortly."
+            } else {
+                "Hello, I am Sachu AI assistant speaking. Sir is busy right now. I will convey your message to him shortly."
+            }
+
+            val cleanNumber = callerNumber.replace(Regex("[^0-9+]"), "").trim()
+            val cleanName = callerName.ifBlank { cleanNumber.ifBlank { "Unknown Caller" } }
+
+            val bridge = activeInstance?.get()
+            val hasWhatsApp = try {
+                context.packageManager.getLaunchIntentForPackage("com.whatsapp") != null ||
+                    context.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b") != null
+            } catch (_: Exception) {
+                false
+            }
+
+            // 3. Smart Delivery Routing: WhatsApp Voice Message vs Non-WhatsApp SMS Fallback
+            val isMobileNumber = cleanNumber.length in 10..15 && !cleanNumber.startsWith("000")
+            if (hasWhatsApp && isMobileNumber && bridge != null) {
+                Log.i("AIRejectReply", "Routing AI Reject & Reply via WhatsApp voice note to $cleanName ($cleanNumber)")
+                bridge.sendWhatsAppVoiceNote(cleanName, messageText)
+            } else {
+                Log.i("AIRejectReply", "Routing AI Reject & Reply via SMS fallback to $cleanName ($cleanNumber)")
+                try {
+                    val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        context.getSystemService(SmsManager::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        SmsManager.getDefault()
+                    }
+                    if (cleanNumber.isNotEmpty() && smsManager != null) {
+                        smsManager.sendTextMessage(cleanNumber, null, messageText, null, null)
+                    }
+                } catch (e: Exception) {
+                    Log.e("AIRejectReply", "SMS fallback dispatch failed: ${e.message}")
+                }
+            }
+
+            // 4. Speak confirmation on user's phone: "Call rejected and AI reply sent to [CallerName], [Sir/Ma'am]."
+            val confirmSpoken = "Call rejected and AI reply sent to $cleanName, $honorificLabel."
+            if (bridge != null) {
+                bridge.speak(confirmSpoken)
+            } else {
+                trySpeakFromService(context, confirmSpoken)
+            }
+        }
+
         fun getActiveHonorificLabel(context: Context): String {
             return try {
                 val raw = context.getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
