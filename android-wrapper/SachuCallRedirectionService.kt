@@ -1,5 +1,7 @@
 package com.sachu.assistant
 
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.telecom.CallRedirectionService
@@ -17,6 +19,7 @@ class SachuCallRedirectionService : CallRedirectionService() {
 
     companion object {
         private const val TAG = "SachuCallRedirection"
+        private const val PREFS_NAME = "sachu_prefs"
     }
 
     override fun onPlaceCall(
@@ -24,11 +27,28 @@ class SachuCallRedirectionService : CallRedirectionService() {
         initialPhoneAccount: PhoneAccountHandle,
         allowInteractiveResponse: Boolean
     ) {
-        val dialedNumber = handle.schemeSpecificPart
-        if (SecretDialerReceiver.isSecretDialCode(this, dialedNumber)) {
+        val dialedDigits = handle.schemeSpecificPart?.replace(Regex("[^0-9]"), "") ?: ""
+        val secretDialCode = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(
+                SecretDialerReceiver.KEY_SECRET_DIAL_CODE,
+                SecretDialerReceiver.DEFAULT_SECRET_DIAL_CODE
+            )
+            ?.replace(Regex("[^0-9]"), "")
+            ?.ifEmpty { SecretDialerReceiver.DEFAULT_SECRET_DIAL_CODE }
+            ?: SecretDialerReceiver.DEFAULT_SECRET_DIAL_CODE
+
+        if (dialedDigits.isNotEmpty() && dialedDigits == secretDialCode) {
             Log.i(TAG, "Secret dial code intercepted via CallRedirectionService; cancelling cellular call")
             cancelCall()
-            SecretDialerReceiver.launchEarpieceAiCall(this)
+            try {
+                val launchIntent = Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra(SecretDialerReceiver.EXTRA_START_EARPIECE_AI_CALL, true)
+                }
+                startActivity(launchIntent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to launch MainActivity for secret dial code: ${e.message}")
+            }
             return
         }
         placeCallUnmodified()

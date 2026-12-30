@@ -399,6 +399,34 @@ class SachuAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun hasActiveOutgoingCallScreen(root: AccessibilityNodeInfo): Boolean {
+        val endBtn = findMatchingActionNode(
+            root = root,
+            terms = listOf("end call", "hang up", "disconnect"),
+            idHints = listOf("incall_end_call", "end_call", "hangup", "end_button", "floating_end_call_action_button"),
+            excludeTerms = listOf("mute", "speaker", "keypad", "hold", "add", "merge", "bluetooth")
+        )
+        if (endBtn != null) return true
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 80) {
+            val node = queue.removeFirst()
+            visited++
+            if (node.isVisibleToUser) {
+                val txt = (node.text?.toString().orEmpty() + " " + node.contentDescription?.toString().orEmpty())
+                    .lowercase(Locale.ROOT)
+                if (txt.contains("calling") || txt.contains("dialling") || txt.contains("dialing")) {
+                    return true
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return false
+    }
+
     private fun tryInterceptSecretDialerCode(pkg: String): Boolean {
         if (pkg != "com.google.android.dialer" && pkg != "com.android.dialer") return false
         val now = System.currentTimeMillis()
@@ -410,6 +438,9 @@ class SachuAccessibilityService : AccessibilityService() {
         val root = safeRoot() ?: return false
         val rootPkg = root.packageName?.toString().orEmpty()
         if (rootPkg != "com.google.android.dialer" && rootPkg != "com.android.dialer") return false
+
+        // Never trigger when simply opening the Phone icon / viewing Recents call history.
+        if (!hasActiveOutgoingCallScreen(root)) return false
 
         val pattern = Regex("(?<![0-9*#])${Regex.escape(secretCode)}(?![0-9*#])")
         if (!nodeMatchesSecretDialCode(root, pattern)) return false
