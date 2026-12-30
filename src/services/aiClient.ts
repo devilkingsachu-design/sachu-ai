@@ -14,8 +14,12 @@ import type {
   ChatAttachment,
   ChatMessage,
   GeminiModelId,
+  QuizQuestion,
+  QuizSessionData,
+  ReferenceImage,
   StoredSettings,
   UserHonorific,
+  VisionScanMode,
 } from '../types/assistant';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
@@ -622,7 +626,7 @@ export async function sendAssistantMessage({
     });
     contents.push({ role: 'user', parts: userParts });
 
-    const systemPrompt = `${buildSystemPrompt(settings.honorific)}${formatMemoryVaultForSystemPrompt()}`;
+    const systemPrompt = `${buildSystemPrompt(settings.honorific)}${STUDY_EXPLANATION_INSTRUCTION}${formatMemoryVaultForSystemPrompt()}`;
     const res = await postGeminiWithFallback(apiKey, settings.geminiModel, {
       system_instruction: {
         parts: [{ text: systemPrompt }],
@@ -662,7 +666,7 @@ export async function sendAssistantMessage({
   }> = [
     {
       role: 'system',
-      content: `${buildSystemPrompt(settings.honorific)}${formatMemoryVaultForSystemPrompt()}`,
+      content: `${buildSystemPrompt(settings.honorific)}${STUDY_EXPLANATION_INSTRUCTION}${formatMemoryVaultForSystemPrompt()}`,
     },
   ];
 
@@ -826,3 +830,421 @@ export async function callJsonPlanner({
   }
   return text;
 }
+
+export const STUDY_EXPLANATION_INSTRUCTION = `
+
+### Structured Explanations, Diagrams & Visual Aids
+- For knowledge, study, medical, scientific, technical, or multi-step "how/why/explain" questions, structure your reply clearly like a top tutor:
+  - Use Markdown headings (\`##\`, \`###\`), concise bulleted key takeaways, **bold key terms**, and Markdown tables when comparing items.
+  - Whenever explaining a process, cycle, pathway, mechanism, anatomy hierarchy, algorithm, or workflow—or when the user asks for a diagram/flowchart—include ONE valid \`\`\`mermaid\`\`\` code block (prefer \`flowchart TD\` or \`flowchart LR\`, simple alphanumeric node IDs, and quoted short labels).
+  - Keep every label concise and avoid special HTML tags inside Mermaid blocks.
+  - For quick confirmations, greetings, device commands, or short casual replies, stay brief and natural without adding headings or diagrams.`;
+
+const IMAGE_REQUEST_REGEX =
+  /\b(?:show|find|fetch|display|give|send|get)\s+(?:me\s+)?(?:an?\s+|some\s+|the\s+)?(?:reference\s+)?(?:images?|photos?|pictures?|pics?|diagrams?|illustrations?|charts?|anatomy\s+diagram|x-?ray|sketch)\s+(?:of|for|about|showing)\s+([^?.!,\n]+)/i;
+
+const IMAGE_REQUEST_ALT_REGEX =
+  /^([^?.!,\n]{3,60}?)\s+(?:image|photo|picture|diagram|illustration|pic)s?\b/i;
+
+export function parseImageSearchQuery(rawInput: string): string | null {
+  const cleaned = rawInput.trim();
+  if (!cleaned) return null;
+
+  let match = cleaned.match(IMAGE_REQUEST_REGEX);
+  if (!match) {
+    // Only match short trailing queries like "brachial plexus diagram"
+    if (cleaned.split(/\s+/).length <= 8) {
+      match = cleaned.match(IMAGE_REQUEST_ALT_REGEX);
+    }
+  }
+  if (!match) return null;
+
+  const topic = match[1]
+    .replace(/\b(?:please|thanks|thank you|sachu|sir|ma'am|maam|for me|and explain|with explanation|in detail)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (topic.length < 2) return null;
+  return topic.slice(0, 80);
+}
+
+interface WikimediaImageInfo {
+  thumburl?: string;
+  url?: string;
+  mime?: string;
+  descriptionurl?: string;
+}
+
+interface WikimediaPage {
+  pageid?: number;
+  title?: string;
+  imageinfo?: WikimediaImageInfo[];
+}
+
+interface WikimediaQueryResponse {
+  query?: {
+    pages?: Record<string, WikimediaPage>;
+  };
+}
+
+export async function searchWikimediaReferenceImages(query: string): Promise<ReferenceImage[]> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return [];
+
+  const endpoint = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
+    cleanQuery
+  )}&gsrlimit=6&prop=imageinfo&iiprop=url|mime&iiurlwidth=800&format=json&origin=*`;
+
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 7000);
+    const response = await fetch(endpoint, { signal: controller.signal });
+    window.clearTimeout(timer);
+    if (!response.ok) return [];
+
+    const data = (await response.json()) as WikimediaQueryResponse;
+    const pages = Object.values(data?.query?.pages ?? {});
+    const results: ReferenceImage[] = [];
+
+    for (const page of pages) {
+      const info = page.imageinfo?.[0];
+      if (!info) continue;
+      const mime = (info.mime ?? '').toLowerCase();
+      if (mime && !mime.startsWith('image/')) continue;
+      const thumbnailUrl = info.thumburl || info.url;
+      const fullUrl = info.url || info.thumburl;
+      if (!thumbnailUrl || !fullUrl) continue;
+      const title = (page.title ?? cleanQuery)
+        .replace(/^File:/i, '')
+        .replace(/\.[a-zA-Z0-9]{2,5}$/, '')
+        .replace(/_/g, ' ')
+        .trim();
+      results.push({
+        title: title || cleanQuery,
+        thumbnailUrl,
+        fullUrl,
+        pageUrl: info.descriptionurl,
+      });
+      if (results.length >= 3) break;
+    }
+
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+export interface VisionScanParams {
+  settings: StoredSettings;
+  mode: VisionScanMode;
+  imageDataUrl: string;
+}
+
+const VISION_EXPLAIN_PROMPT = `Analyze the attached camera frame clearly like an expert tutor.
+- Start with a concise 1-sentence direct identification of what is shown (great to speak aloud).
+- Follow with clean Markdown headings (\`##\`), bulleted key points, and **bold key terms**.
+- If it shows a problem, equation, circuit, anatomical structure, device, or scientific process, explain it step by step and include ONE valid \`\`\`mermaid\`\`\` flowchart (\`flowchart TD\`) when a pathway/process/workflow applies.
+- Keep Mermaid labels short and plain text (no HTML tags).`;
+
+const VISION_NOTES_PROMPT = `You are a high-accuracy handwritten & printed notes scanner.
+Extract ALL legible text, headings, labels, formulas, definitions, and diagram relationships from the attached photo.
+Format the extracted content as a clean, PDF-ready study guide:
+- Start with a short 1-sentence summary of the scanned topic.
+- Use clear Markdown headings (\`##\`, \`###\`), structured bullet points, **bold key terms**, and Markdown tables when comparisons exist.
+- Preserve equations/values accurately (mark any unreadable word as \`[unclear]\` rather than inventing content).
+- If the notes contain a flowchart, cycle, pathway, or diagram, recreate it faithfully as ONE valid \`\`\`mermaid\`\`\` block (\`flowchart TD\`).`;
+
+/**
+ * Sends a captured camera JPEG frame to Gemini multimodal (`gemini-3-flash` with
+ * `gemini-3.5-flash-lite` fallback) for either live object/problem explanation
+ * or full handwritten/printed notes extraction into a study guide.
+ */
+export async function analyzeVisionScan({
+  settings,
+  mode,
+  imageDataUrl,
+}: VisionScanParams): Promise<string> {
+  const parsed = parseDataUrl(imageDataUrl);
+  if (!parsed) {
+    throw new Error('Could not read captured image data.');
+  }
+
+  const promptText = mode === 'notes' ? VISION_NOTES_PROMPT : VISION_EXPLAIN_PROMPT;
+  const activeProvider: AIProvider =
+    settings.provider === 'openrouter' && settings.openRouterKey
+      ? 'openrouter'
+      : settings.geminiKey
+        ? 'gemini'
+        : settings.openRouterKey
+          ? 'openrouter'
+          : settings.provider;
+
+  if (activeProvider === 'gemini') {
+    const apiKey = settings.geminiKey.trim();
+    if (!apiKey) {
+      throw new Error('No Google Gemini API key saved. Open Settings to configure your key.');
+    }
+    const systemPrompt = `${buildSystemPrompt(settings.honorific)}${STUDY_EXPLANATION_INSTRUCTION}`;
+    const res = await postGeminiWithFallback(apiKey, 'gemini-3-flash', {
+      system_instruction: { parts: [{ text: systemPrompt }] },
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { inline_data: { mime_type: parsed.mimeType || 'image/jpeg', data: parsed.base64 } },
+            { text: promptText },
+          ],
+        },
+      ],
+    });
+    if (!res.ok) {
+      const apiError = res.errorMessage ?? `Gemini vision returned HTTP ${res.status}.`;
+      if (isProxyGenerationDisabled(apiError)) {
+        throw new Error(
+          'AI Studio preview blocks direct Google API calls (PROXY_GENERATION_DISABLED). Switch to OpenRouter in preview, or install the Android APK to run Gemini Vision natively.'
+        );
+      }
+      if (
+        res.allBusy ||
+        isGeminiOverloadError(res.status, apiError) ||
+        isGeminiModelUnavailableError(res.status, apiError)
+      ) {
+        throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
+      }
+      throw new Error(apiError);
+    }
+    const text = extractGeminiText(res.data);
+    if (!text) {
+      throw new Error('Received an empty response from Gemini Vision.');
+    }
+    return text;
+  }
+
+  const openRouterKey = settings.openRouterKey.trim();
+  if (!openRouterKey) {
+    throw new Error('No API key configured for Vision Scan.');
+  }
+  const response = await fetch(OPENROUTER_API_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${openRouterKey}`,
+      'Content-Type': 'application/json',
+      'X-Title': BRANDING.APP_NAME,
+    },
+    body: JSON.stringify({
+      model: OPENROUTER_DEFAULT_MODEL,
+      messages: [
+        { role: 'system', content: `${buildSystemPrompt(settings.honorific)}${STUDY_EXPLANATION_INSTRUCTION}` },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: promptText },
+            { type: 'image_url', image_url: { url: imageDataUrl } },
+          ],
+        },
+      ],
+    }),
+  });
+  const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
+  if (!response.ok) {
+    throw new Error(data?.error?.message || `OpenRouter vision returned HTTP ${response.status}.`);
+  }
+  const text = (data.choices?.[0]?.message?.content ?? '').trim();
+  if (!text) {
+    throw new Error('Received an empty response from Vision Scan.');
+  }
+  return text;
+}
+
+export interface GenerateQuizParams {
+  settings: StoredSettings;
+  topic: string;
+  sourceContext?: string;
+}
+
+const QUIZ_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  properties: {
+    topic: { type: 'STRING' },
+    questions: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          question: { type: 'STRING' },
+          options: {
+            type: 'ARRAY',
+            items: { type: 'STRING' },
+          },
+          correctIndex: { type: 'INTEGER' },
+          explanation: { type: 'STRING' },
+        },
+        required: ['question', 'options', 'correctIndex', 'explanation'],
+      },
+    },
+  },
+  required: ['topic', 'questions'],
+};
+
+/**
+ * Generates 5 crisp multiple-choice questions for Interactive Voice & Tap Quiz Mode.
+ */
+export async function generateQuizQuestions({
+  settings,
+  topic,
+  sourceContext,
+}: GenerateQuizParams): Promise<QuizSessionData> {
+  const cleanTopic = topic.trim() || 'Key Concepts Review';
+  const contextBlock = sourceContext
+    ? `\n\nUse this exact study material as the primary source for the quiz:\n${sourceContext.slice(0, 6000)}`
+    : '';
+
+  const systemPrompt =
+    'You are an expert quiz master. Return valid JSON ONLY matching the requested schema. ' +
+    'Generate EXACTLY 5 crisp, fair, conceptually varied multiple-choice questions. ' +
+    'Each question MUST have EXACTLY 4 concise answer options (no "A)" or "B." prefixes inside the option text). ' +
+    'correctIndex MUST be an integer 0, 1, 2, or 3 pointing to the single correct option. ' +
+    'explanation MUST be a single crisp spoken-friendly sentence (max 28 words). ' +
+    'Vary correctIndex across the 5 questions so the answer is not always the same letter.';
+
+  const userPrompt = `Create a 5-question multiple-choice quiz on: "${cleanTopic}".${contextBlock}`;
+
+  const rawJson = await callJsonPlanner({
+    settings,
+    systemPrompt,
+    userPrompt,
+    responseSchema: QUIZ_JSON_SCHEMA,
+  });
+
+  const stripped = rawJson
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+
+  let parsed: { topic?: unknown; questions?: unknown[] };
+  try {
+    parsed = JSON.parse(stripped) as { topic?: unknown; questions?: unknown[] };
+  } catch {
+    throw new Error('Could not parse quiz questions from the AI response.');
+  }
+
+  const rawList = Array.isArray(parsed.questions) ? parsed.questions : [];
+  const questions: QuizQuestion[] = [];
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const qText = typeof rec.question === 'string' ? rec.question.trim() : '';
+    const rawOptions = Array.isArray(rec.options) ? rec.options : [];
+    const cleanedOptions = rawOptions
+      .map((o) =>
+        String(o ?? '')
+          .replace(/^[A-Da-d][).:\-]\s*/, '')
+          .trim()
+      )
+      .filter(Boolean)
+      .slice(0, 4);
+
+    if (!qText || cleanedOptions.length < 4) continue;
+    const idxNum = Number(rec.correctIndex);
+    const correctIndex =
+      Number.isInteger(idxNum) && idxNum >= 0 && idxNum <= 3 ? idxNum : 0;
+    const explanation =
+      typeof rec.explanation === 'string' && rec.explanation.trim()
+        ? rec.explanation.trim()
+        : `The correct answer is ${cleanedOptions[correctIndex]}.`;
+
+    questions.push({
+      question: qText,
+      options: [cleanedOptions[0], cleanedOptions[1], cleanedOptions[2], cleanedOptions[3]],
+      correctIndex,
+      explanation,
+    });
+    if (questions.length >= 5) break;
+  }
+
+  if (questions.length === 0) {
+    throw new Error('No valid quiz questions were generated. Please try again.');
+  }
+
+  return {
+    topic:
+      typeof parsed.topic === 'string' && parsed.topic.trim()
+        ? parsed.topic.trim()
+        : cleanTopic,
+    questions,
+  };
+}
+
+export interface GroundedDiscoveryParams {
+  settings: StoredSettings;
+  userPrompt: string;
+  expectedSchemaDescription: string;
+}
+
+export async function searchGroundedDiscovery({
+  settings,
+  userPrompt,
+  expectedSchemaDescription,
+}: GroundedDiscoveryParams): Promise<unknown> {
+  const apiKey = settings.geminiKey.trim();
+  if (!apiKey) {
+    throw new Error('No Google Gemini API key saved. Open Settings to configure your key.');
+  }
+
+  const systemInstruction =
+    `${buildSystemPrompt(settings.honorific)}\n` +
+    `You are a grounded real-time search discovery engine for food, buses, and trains. Use Google Search grounding for real-time accurate info.\n` +
+    `You MUST return your structured results as a valid JSON array wrapped strictly inside <SACHU_JSON> and </SACHU_JSON> tags.\n` +
+    `Required Schema: ${expectedSchemaDescription}`;
+
+  const payload = {
+    system_instruction: {
+      parts: [{ text: systemInstruction }],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: userPrompt }],
+      },
+    ],
+    tools: [{ googleSearch: {} }],
+  };
+
+  const res = await postGeminiWithFallback(apiKey, 'gemini-3-flash', payload);
+  if (!res.ok) {
+    const apiError = res.errorMessage ?? `Gemini grounded search returned HTTP ${res.status}.`;
+    if (res.allBusy || isGeminiOverloadError(res.status, apiError)) {
+      throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
+    }
+    throw new Error(apiError);
+  }
+
+  const rawText = extractGeminiText(res.data) || '';
+  
+  const match = rawText.match(/<SACHU_JSON>([\s\S]*?)<\/SACHU_JSON>/i);
+  const jsonString = match ? match[1].trim() : rawText.trim();
+
+  try {
+    const cleaned = jsonString
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim();
+    return JSON.parse(cleaned);
+  } catch {
+    const firstBracket = jsonString.indexOf('[');
+    const lastBracket = jsonString.lastIndexOf(']');
+    if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
+      try {
+        return JSON.parse(jsonString.slice(firstBracket, lastBracket + 1));
+      } catch {
+        // ignore
+      }
+    }
+    throw new Error('Could not parse structured discovery data from search results.');
+  }
+}
+
+
+

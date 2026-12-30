@@ -37,6 +37,76 @@ export interface UnreadAppGroup {
   messages: UnreadMessageItem[];
 }
 
+export interface SelectedUnreadTarget {
+  id: string;
+  appLabel: string;
+  packageName: string;
+  sender: string;
+  text: string;
+}
+
+export interface ReferenceImage {
+  title: string;
+  thumbnailUrl: string;
+  fullUrl: string;
+  pageUrl?: string;
+}
+
+export type VisionScanMode = 'explain' | 'notes';
+
+export interface QuizQuestion {
+  question: string;
+  options: [string, string, string, string];
+  correctIndex: number;
+  explanation: string;
+}
+
+export interface QuizSessionData {
+  topic: string;
+  questions: QuizQuestion[];
+}
+
+export interface FoodCardItem {
+  name: string;
+  dish: string;
+  priceInr: number;
+  distanceKm: number;
+  rating: string;
+}
+
+export interface BusCardItem {
+  operator: string;
+  busType: string;
+  departure: string;
+  arrival: string;
+  departureMinutes: number;
+  priceInr: number;
+  routeNote: string;
+}
+
+export interface TrainCardItem {
+  trainNumber: string;
+  trainName: string;
+  departure: string;
+  arrival: string;
+  departureMinutes: number;
+  fares: string;
+  minPriceInr: number;
+}
+
+export type DiscoveryCardType = 'food' | 'bus' | 'train' | 'bus_choice';
+
+export interface DiscoveryPayload {
+  type: DiscoveryCardType;
+  title?: string;
+  origin?: string;
+  destination?: string;
+  foodItems?: FoodCardItem[];
+  busItems?: BusCardItem[];
+  trainItems?: TrainCardItem[];
+  busMode?: 'private' | 'government';
+}
+
 export interface ChatMessage {
   id: string;
   role: 'assistant' | 'user';
@@ -45,6 +115,9 @@ export interface ChatMessage {
   imageDataUrl?: string;
   attachment?: ChatAttachment;
   unreadAppGroups?: UnreadAppGroup[];
+  referenceImages?: ReferenceImage[];
+  quiz?: QuizSessionData;
+  discovery?: DiscoveryPayload;
 }
 
 export interface StoredSettings {
@@ -285,6 +358,7 @@ export interface PendingMessageApproval {
   type: MessageApprovalType;
   notificationKey?: string;
   replyTarget?: string;
+  strictUnreadLock?: boolean;
 }
 
 export interface AndroidBridgeAPI {
@@ -327,6 +401,7 @@ export interface AndroidBridgeAPI {
 
   // Offline-capable telemetry, connectivity & native speech recognition
   isNetworkAvailable?: () => boolean;
+  getCurrentLocation?: () => string;
   isDeviceLocked?: () => boolean;
   isMasterPowerOn?: () => boolean;
   setMasterPower?: (enabled: boolean) => boolean;
@@ -339,6 +414,7 @@ export interface AndroidBridgeAPI {
   getRecentNotifications?: () => string;
   getUnreadMessagesByAppJson?: () => string;
   replyToNotification?: (key: string, text: string) => string;
+  replyToSpecificNotification?: (notifId: string, sender: string, replyText: string) => string;
   getLastIncomingNotificationJson?: () => string;
   getPendingVoiceApprovalJson?: () => string;
   resolvePendingVoiceApproval?: (granted: boolean) => string;
@@ -396,6 +472,7 @@ export interface AndroidBridgeAPI {
   syncVoiceConfig?: (apiKey: string, voiceId: string, honorific: string) => void;
   syncGeminiApiKey?: (apiKey: string) => void;
   openExternalUrl?: (url: string) => void;
+  saveAndSharePdf?: (fileName: string, base64Data: string) => string;
   speak?: (text: string) => void;
   stopSpeaking?: () => void;
   isSpeaking?: () => boolean;
@@ -404,6 +481,7 @@ export interface AndroidBridgeAPI {
   setPrivateEarpieceCallMode?: (enabled: boolean) => void;
   setPrivateCallSpeakerphone?: (enabled: boolean) => void;
   isPrivateCallSpeakerphoneOn?: () => boolean;
+  isNativeEarpieceCallActive?: () => boolean;
   playCallEndTone?: () => void;
   getSecretDialCode?: () => string;
   setSecretDialCode?: (code: string) => string;
@@ -433,5 +511,6 @@ declare global {
     onDeviceLockBlocked?: (message: string) => void;
     onMasterPowerChanged?: (enabled: boolean) => void;
     onStartEarpieceAiCall?: () => void;
+    onEarpieceCallEnded?: () => void;
   }
 }

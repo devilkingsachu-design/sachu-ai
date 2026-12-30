@@ -683,7 +683,13 @@ export class SachuVoiceEngine {
 
     this.stopSpeaking();
 
-    const cleaned = text.replace(/[*_`#>\[\]]/g, '').trim();
+    const cleaned = text
+      .replace(/```mermaid[\s\S]*?```/gi, ' A visual flowchart is displayed on your screen. ')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/\|/g, ' ')
+      .replace(/[*_`#>\[\]]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!cleaned) {
       callbacks.onEnd?.();
       return;

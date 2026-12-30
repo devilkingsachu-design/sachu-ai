@@ -40,6 +40,7 @@ class SachuCallRedirectionService : CallRedirectionService() {
         if (dialedDigits.isNotEmpty() && dialedDigits == secretDialCode) {
             Log.i(TAG, "Secret dial code intercepted via CallRedirectionService; cancelling cellular call")
             cancelCall()
+            FloatingHologramService.startEarpieceCall(this)
             try {
                 val launchIntent = Intent(this, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)

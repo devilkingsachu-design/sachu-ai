@@ -142,6 +142,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         )
 
         private val recentItems = CopyOnWriteArrayList<CapturedNotification>()
+        private val activeReplyActions = ConcurrentHashMap<String, CachedReplyEntry>()
         private val replyEntriesByKey = ConcurrentHashMap<String, CachedReplyEntry>()
         private val replyEntriesByAppSender = ConcurrentHashMap<String, CachedReplyEntry>()
         private val whisperCooldowns = ConcurrentHashMap<String, Long>()
@@ -1009,6 +1010,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         )
 
         val mapKey = "${appLabel.lowercase(Locale.ROOT)}:${resolvedSender.lowercase(Locale.ROOT)}"
+        activeReplyActions[sbn.key] = entry
         replyEntriesByKey[sbn.key] = entry
         replyEntriesByAppSender[mapKey] = entry
 
@@ -1308,6 +1310,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                     remoteInput = extracted?.second,
                     contentIntent = notif.contentIntent
                 )
+                activeReplyActions[sbn.key] = entry
                 replyEntriesByKey[sbn.key] = entry
                 replyEntriesByAppSender["${appLabel.lowercase(Locale.ROOT)}:${resolvedSender.lowercase(Locale.ROOT)}"] = entry
 
@@ -1401,7 +1404,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
     fun replyToNotification(key: String, replyText: String): Boolean {
         if (!isMasterPowerOn()) return false
-        val entry = replyEntriesByKey[key] ?: return false
+        val entry = activeReplyActions[key] ?: replyEntriesByKey[key] ?: return false
         val action = entry.replyAction ?: return false
         val input = entry.remoteInput ?: return false
         val trimmed = replyText.trim()
@@ -1415,6 +1418,99 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    /**
+     * Strictly dispatches a RemoteInput reply to the exact notification thread identified
+     * by [notifId] (or matching [senderName] inside [activeReplyActions] only if the key rotated).
+     * Never falls back to [lastIncomingNotification].
+     */
+    fun replyToSpecificNotification(
+        notifId: String?,
+        senderName: String?,
+        replyText: String
+    ): ReplyDispatchResult {
+        if (!isMasterPowerOn()) {
+            return ReplyDispatchResult(false, "", "", "", "none", AndroidBridge.POWER_OFF_ERROR_MESSAGE)
+        }
+        val cleanReply = replyText.trim()
+        if (cleanReply.isEmpty()) {
+            return ReplyDispatchResult(false, "", "", "", "none", "Reply text is empty.")
+        }
+        val cleanId = notifId?.trim().orEmpty()
+        val cleanSender = senderName?.trim().orEmpty()
+        val entry = (if (cleanId.isNotEmpty()) activeReplyActions[cleanId] ?: replyEntriesByKey[cleanId] else null)
+            ?: if (cleanSender.isNotEmpty()) {
+                val allEntries = (activeReplyActions.values + replyEntriesByKey.values)
+                    .distinctBy { it.key }
+                    .sortedByDescending { it.timestamp }
+                allEntries.firstOrNull { it.senderName.equals(cleanSender, ignoreCase = true) }
+                    ?: allEntries.firstOrNull {
+                        it.senderName.contains(cleanSender, ignoreCase = true) ||
+                            cleanSender.contains(it.senderName, ignoreCase = true)
+                    }
+            } else {
+                null
+            }
+            ?: return ReplyDispatchResult(
+                ok = false,
+                senderName = cleanSender,
+                appLabel = "",
+                messageText = "",
+                mode = "none",
+                detail = if (cleanSender.isNotEmpty()) {
+                    "No active reply action found for $cleanSender."
+                } else {
+                    "No active reply action found for that notification."
+                }
+            )
+
+        val action = entry.replyAction
+        val input = entry.remoteInput
+        if (action == null || action.actionIntent == null || input == null) {
+            return ReplyDispatchResult(
+                ok = false,
+                senderName = entry.senderName,
+                appLabel = entry.appLabel,
+                messageText = entry.messageText,
+                mode = "none",
+                detail = "Direct inline reply is unavailable for ${entry.senderName} on ${entry.appLabel}."
+            )
+        }
+
+        return try {
+            val fillInIntent = Intent()
+            val bundle = Bundle()
+            bundle.putCharSequence(input.resultKey, cleanReply)
+            RemoteInput.addResultsToIntent(arrayOf(input), fillInIntent, bundle)
+            action.actionIntent.send(this, 0, fillInIntent)
+            ReplyDispatchResult(
+                ok = true,
+                senderName = entry.senderName,
+                appLabel = entry.appLabel,
+                messageText = entry.messageText,
+                mode = "remote_input",
+                detail = "Sent direct reply to ${entry.senderName} on ${entry.appLabel}."
+            )
+        } catch (e: PendingIntent.CanceledException) {
+            ReplyDispatchResult(
+                ok = false,
+                senderName = entry.senderName,
+                appLabel = entry.appLabel,
+                messageText = entry.messageText,
+                mode = "none",
+                detail = "Reply notification for ${entry.senderName} expired: ${e.message ?: "cancelled"}"
+            )
+        } catch (e: Exception) {
+            ReplyDispatchResult(
+                ok = false,
+                senderName = entry.senderName,
+                appLabel = entry.appLabel,
+                messageText = entry.messageText,
+                mode = "none",
+                detail = "Failed to send reply to ${entry.senderName}: ${e.message ?: "unknown error"}"
+            )
         }
     }
 

@@ -11,6 +11,7 @@ import android.app.role.RoleManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -44,6 +45,7 @@ import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.CallLog
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.provider.Telephony
 import android.speech.RecognitionListener
@@ -536,6 +538,14 @@ class AndroidBridge(
 
         fun isSpeakingFromService(): Boolean {
             return activeInstance?.get()?.isSpeaking() == true
+        }
+
+        fun notifyEarpieceCallEndedFromService() {
+            activeInstance?.get()?.let { bridge ->
+                bridge.privateEarpieceCallMode = false
+                bridge.privateSpeakerphoneOn = false
+                bridge.emitEarpieceCallEndedToWeb()
+            }
         }
 
         fun listenForOrderConfirmation(context: Context) {
@@ -1112,6 +1122,151 @@ class AndroidBridge(
             context.startActivity(intent)
         } catch (e: Exception) {
             Log.w("SachuBridge", "openExternalUrl failed for $cleanUrl: ${e.message}")
+        }
+    }
+
+    @JavascriptInterface
+    fun getCurrentLocation(): String {
+        return try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            val loc = if (lm != null && (hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) || hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION))) {
+                lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            } else {
+                null
+            }
+            val lat = loc?.latitude ?: 13.0827
+            val lng = loc?.longitude ?: 80.2707
+            val locality = if (loc != null) {
+                try {
+                    val gcd = Geocoder(context, java.util.Locale.getDefault())
+                    val adds = gcd.getFromLocation(lat, lng, 1)
+                    if (!adds.isNullOrEmpty()) {
+                        val add = adds[0]
+                        listOfNotNull(add.locality, add.subAdminArea, add.adminArea).joinToString(", ")
+                    } else {
+                        "Chennai, Tamil Nadu"
+                    }
+                } catch (_: Exception) {
+                    "Chennai, Tamil Nadu"
+                }
+            } else {
+                "Chennai, Tamil Nadu"
+            }
+            JSONObject().apply {
+                put("locality", locality.ifEmpty { "Chennai, Tamil Nadu" })
+                put("lat", lat)
+                put("lng", lng)
+            }.toString()
+        } catch (e: Exception) {
+            """{"locality":"Chennai, Tamil Nadu","lat":13.0827,"lng":80.2707}"""
+        }
+    }
+
+    @JavascriptInterface
+    fun saveAndSharePdf(fileName: String, base64Data: String): String {
+        val raw = base64Data.trim()
+        if (raw.isEmpty()) {
+            return statusJson(false, "PDF data is empty.")
+        }
+        val cleanBase64 = if (raw.contains(",")) raw.substringAfter(",") else raw
+        val pdfBytes = try {
+            Base64.decode(cleanBase64, Base64.DEFAULT)
+        } catch (e: Exception) {
+            Log.e("SachuPDF", "Failed to decode PDF Base64: ${e.message}")
+            return statusJson(false, "Could not decode generated PDF.")
+        }
+        if (pdfBytes.isEmpty()) {
+            return statusJson(false, "Decoded PDF is empty.")
+        }
+
+        val sanitizedBase = fileName
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trim('_')
+            .removeSuffix(".pdf")
+            .take(48)
+        val safeName = if (sanitizedBase.isNotEmpty()) {
+            "${sanitizedBase}_${System.currentTimeMillis()}.pdf"
+        } else {
+            "SachuAI_${System.currentTimeMillis()}.pdf"
+        }
+
+        return try {
+            var shareUri: Uri? = null
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        out.write(pdfBytes)
+                        out.flush()
+                    }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    shareUri = uri
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                downloadsDir.mkdirs()
+                val downloadFile = File(downloadsDir, safeName)
+                downloadFile.writeBytes(pdfBytes)
+
+                val cacheDir = File(context.cacheDir, "sachu_pdfs").apply { mkdirs() }
+                val cacheFile = File(cacheDir, safeName)
+                cacheFile.writeBytes(pdfBytes)
+                shareUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    cacheFile
+                )
+            }
+
+            if (shareUri == null) {
+                val cacheDir = File(context.cacheDir, "sachu_pdfs").apply { mkdirs() }
+                val fallbackFile = File(cacheDir, safeName)
+                fallbackFile.writeBytes(pdfBytes)
+                shareUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    fallbackFile
+                )
+            }
+
+            val finalShareUri = shareUri
+            mainHandler.post {
+                Toast.makeText(context, "Saved PDF to Downloads", Toast.LENGTH_SHORT).show()
+                try {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/pdf"
+                        putExtra(Intent.EXTRA_STREAM, finalShareUri)
+                        putExtra(Intent.EXTRA_TITLE, safeName)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    val chooser = Intent.createChooser(shareIntent, "Share PDF").apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(chooser)
+                } catch (e: Exception) {
+                    Log.w("SachuPDF", "Failed to open PDF share sheet: ${e.message}")
+                }
+            }
+
+            JSONObject().apply {
+                put("ok", true)
+                put("fileName", safeName)
+                put("message", "Saved PDF to Downloads")
+            }.toString()
+        } catch (e: Exception) {
+            Log.e("SachuPDF", "saveAndSharePdf failed: ${e.message}")
+            statusJson(false, e.message ?: "Failed to save PDF.")
         }
     }
 
@@ -1857,10 +2012,33 @@ class AndroidBridge(
         }
     }
 
+    private fun emitEarpieceCallEndedToWeb() {
+        mainHandler.post {
+            try {
+                webViewRef?.get()?.evaluateJavascript(
+                    "window.onEarpieceCallEnded && window.onEarpieceCallEnded();",
+                    null
+                )
+            } catch (_: Exception) {
+                // ignore
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun isNativeEarpieceCallActive(): Boolean {
+        return FloatingHologramService.isEarpieceCallActive
+    }
+
     @JavascriptInterface
     fun setPrivateEarpieceCallMode(enabled: Boolean) {
         privateEarpieceCallMode = enabled
         privateSpeakerphoneOn = false
+        if (enabled) {
+            FloatingHologramService.startEarpieceCall(context)
+        } else {
+            FloatingHologramService.stopEarpieceCall(context, playTone = false)
+        }
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         mainHandler.post {
             try {
@@ -1894,6 +2072,7 @@ class AndroidBridge(
     @JavascriptInterface
     fun setPrivateCallSpeakerphone(enabled: Boolean) {
         privateSpeakerphoneOn = enabled
+        FloatingHologramService.setEarpieceSpeakerphone(context, enabled)
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         mainHandler.post {
             try {
@@ -1991,12 +2170,14 @@ class AndroidBridge(
     }
 
     fun release() {
-        if (privateEarpieceCallMode) {
+        if (privateEarpieceCallMode && !FloatingHologramService.isEarpieceCallActive) {
             setPrivateEarpieceCallMode(false)
         }
         stopNativeListening()
         awaitingOrderVoiceConfirmation = false
-        FloatingHologramService.hide(context)
+        if (!FloatingHologramService.isEarpieceCallActive) {
+            FloatingHologramService.hide(context)
+        }
         synchronized(pendingSpeechQueue) {
             pendingSpeechQueue.clear()
         }
@@ -3185,6 +3366,24 @@ class AndroidBridge(
             ?: return statusJson(false, "Notification Listener is not enabled.")
         val ok = service.replyToNotification(key, text)
         return statusJson(ok, if (ok) "Reply sent." else "Unable to send reply for that notification.")
+    }
+
+    @JavascriptInterface
+    fun replyToSpecificNotification(notifId: String, sender: String, replyText: String): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        val cleanReply = replyText.trim()
+        if (cleanReply.isEmpty()) return statusJson(false, "Reply text cannot be empty.")
+        val service = SachuNotificationListenerService.instance
+            ?: return statusJson(false, "Notification Listener is not enabled.")
+        val result = service.replyToSpecificNotification(notifId, sender, cleanReply)
+        return JSONObject().apply {
+            put("ok", result.ok)
+            put("senderName", result.senderName.ifBlank { sender.trim() })
+            put("appLabel", result.appLabel)
+            put("messageText", result.messageText)
+            put("mode", result.mode)
+            put("message", result.detail)
+        }.toString()
     }
 
     @JavascriptInterface

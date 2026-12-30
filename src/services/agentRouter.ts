@@ -53,6 +53,7 @@ import type {
   RoutineMode,
   SmsMessage,
   PendingMessageApproval,
+  SelectedUnreadTarget,
   UnreadAppGroup,
   UnwantedFileItem,
 } from '../types/assistant';
@@ -87,6 +88,8 @@ export interface AgentRouteResult {
     senderName: string;
     appLabel: string;
     messageText: string;
+    notificationKey?: string;
+    strictUnreadLock?: boolean;
   };
   /** Grouped missed call & notification catch-up payload for Gemini 15s priority summary. */
   catchUpRequest?: CatchUpSummaryPayload;
@@ -99,6 +102,7 @@ export interface AgentRouteResult {
 export interface RouteCommandOptions {
   hasPendingVoiceDelete?: boolean;
   hasPendingSleepAlarm?: boolean;
+  selectedUnreadTarget?: SelectedUnreadTarget | null;
 }
 
 export const OFFLINE_FALLBACK_MESSAGE =
@@ -766,6 +770,39 @@ export function executePendingMessageApproval(approval: PendingMessageApproval):
   }
 
   // type === 'reply'
+  if (approval.notificationKey && bridge.replyToSpecificNotification) {
+    const rawSpecific = bridge.replyToSpecificNotification(
+      approval.notificationKey,
+      approval.recipient,
+      approval.message
+    );
+    const parsedSpecific = safeParseJson<UniversalReplyBridgeResult>(rawSpecific, {});
+    if (parsedSpecific.ok === true) {
+      const sender = (parsedSpecific.senderName || approval.recipient).trim();
+      const app = (parsedSpecific.appLabel || approval.app).trim();
+      saveSessionEntities({ lastContactName: sender });
+      return `Replied '${approval.message}' to ${sender} on ${app}, ${label}.`;
+    }
+    if (approval.strictUnreadLock) {
+      if (approval.app.toLowerCase().includes('whatsapp') && bridge.sendWhatsAppText) {
+        const waRaw = bridge.sendWhatsAppText(approval.recipient, approval.message);
+        const waStatus = parseActionStatus(
+          waRaw,
+          `Unable to send WhatsApp reply to ${approval.recipient}.`
+        );
+        if (waStatus.ok) {
+          saveSessionEntities({ lastContactName: approval.recipient });
+          return `Sent '${approval.message}' to ${approval.recipient} on WhatsApp, ${label}.`;
+        }
+        return waStatus.message;
+      }
+      return (
+        parsedSpecific.message ||
+        `Unable to send reply directly to ${approval.recipient} on ${approval.app}, ${label}.`
+      );
+    }
+  }
+
   if (approval.notificationKey && bridge.replyToNotification) {
     const res = parseActionStatus(
       bridge.replyToNotification(approval.notificationKey, approval.message),
@@ -775,9 +812,12 @@ export function executePendingMessageApproval(approval: PendingMessageApproval):
       saveSessionEntities({ lastContactName: approval.recipient });
       return `Replied '${approval.message}' to ${approval.recipient} on ${approval.app}, ${label}.`;
     }
+    if (approval.strictUnreadLock) {
+      return res.message;
+    }
   }
 
-  if (bridge.replyToUniversalNotification) {
+  if (!approval.strictUnreadLock && bridge.replyToUniversalNotification) {
     const rawRes = bridge.replyToUniversalNotification(
       approval.replyTarget ?? approval.recipient,
       approval.message
@@ -1721,11 +1761,36 @@ export async function routeAutonomousCommand(
   if (autoReplyCmd) {
     const honorific = getStoredHonorific();
     const label = formatHonorificLabel(honorific);
+    const lockedUnread = options.selectedUnreadTarget;
+    const targetLower = autoReplyCmd.target.trim().toLowerCase();
+
+    // If user tapped a specific unread message card, ALWAYS lock to that contact/thread
+    // (ignoring any newer incoming notifications).
+    if (lockedUnread && !targetLower) {
+      if (!bridge?.replyToSpecificNotification && !bridge?.replyToUniversalNotification && !bridge?.sendWhatsAppText) {
+        return {
+          handled: true,
+          reply: `Universal auto-reply runs natively inside the Android APK with Notification Listener enabled, ${label}.`,
+        };
+      }
+      saveSessionEntities({ lastContactName: lockedUnread.sender });
+      return {
+        handled: false,
+        autoReplyRequest: {
+          target: lockedUnread.sender,
+          senderName: lockedUnread.sender,
+          appLabel: lockedUnread.appLabel || 'WhatsApp',
+          messageText: lockedUnread.text,
+          notificationKey: lockedUnread.id,
+          strictUnreadLock: true,
+        },
+      };
+    }
+
     let latest: LastIncomingNotification = {};
     if (bridge?.getLastIncomingNotificationJson) {
       latest = safeParseJson<LastIncomingNotification>(bridge.getLastIncomingNotificationJson(), {});
     }
-    const targetLower = autoReplyCmd.target.trim().toLowerCase();
     if ((!latest.senderName && !latest.appLabel && !latest.messageText) && bridge?.getRecentNotifications) {
       const items = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
       const hit = targetLower
@@ -1752,7 +1817,7 @@ export async function routeAutonomousCommand(
     const appLabel = (latest.appLabel || latest.app || (senderName ? 'WhatsApp' : '')).trim();
     const messageText = (latest.messageText || latest.text || '').trim();
 
-    if (!bridge?.replyToUniversalNotification && !bridge?.sendWhatsAppText) {
+    if (!bridge?.replyToSpecificNotification && !bridge?.replyToUniversalNotification && !bridge?.sendWhatsAppText) {
       return {
         handled: true,
         reply: `Universal auto-reply runs natively inside the Android APK with Notification Listener enabled, ${label}.`,
@@ -1785,6 +1850,7 @@ export async function routeAutonomousCommand(
         senderName: senderName || 'Unknown sender',
         appLabel: appLabel || 'WhatsApp',
         messageText,
+        notificationKey: latest.key,
       },
     };
   }
@@ -1795,11 +1861,38 @@ export async function routeAutonomousCommand(
   if (dictatedReply) {
     const honorific = getStoredHonorific();
     const label = formatHonorificLabel(honorific);
+    const explicitTarget = dictatedReply.target.trim();
+    const lockedUnread = options.selectedUnreadTarget;
+
+    // If user tapped a specific unread sender card and didn't name a different contact,
+    // strictly target that unread sender & notification id.
+    if (lockedUnread && !explicitTarget) {
+      saveSessionEntities({ lastContactName: lockedUnread.sender });
+      return {
+        handled: true,
+        pendingMessageApproval: {
+          id: `msg-${Date.now()}`,
+          app: lockedUnread.appLabel || 'WhatsApp',
+          recipient: lockedUnread.sender,
+          message: dictatedReply.replyText,
+          type: lockedUnread.appLabel.toLowerCase().includes('sms') ? 'sms' : 'reply',
+          notificationKey: lockedUnread.id,
+          replyTarget: lockedUnread.sender,
+          strictUnreadLock: true,
+        },
+        reply: formatMessageApprovalPrompt(
+          lockedUnread.appLabel || 'WhatsApp',
+          lockedUnread.sender,
+          dictatedReply.replyText,
+          honorific
+        ),
+      };
+    }
+
     let latest: LastIncomingNotification = {};
     if (bridge?.getLastIncomingNotificationJson) {
       latest = safeParseJson<LastIncomingNotification>(bridge.getLastIncomingNotificationJson(), {});
     }
-    const explicitTarget = dictatedReply.target.trim();
     const sessionContact = loadSessionEntities().lastContactName?.trim() || '';
     const hasActiveTarget = Boolean(
       explicitTarget ||
@@ -2636,3 +2729,301 @@ export async function routeAutonomousCommand(
 
   return { handled: false, deviceContext };
 }
+
+/**
+ * Detects voice commands requesting Live Camera Vision or Notes Scanner.
+ * Returns 'notes' for note-scanning commands and 'explain' for general look/scan commands.
+ */
+export function parseVisionScanVoiceCommand(rawInput: string): 'explain' | 'notes' | null {
+  const cleaned = rawInput
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you)\s+/i, '')
+    .replace(/[.!?,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return null;
+
+  if (
+    /^(?:scan\s+(?:my\s+|the\s+|these\s+)?notes?|scan\s+handwritten\s+notes?|scan\s+this\s+page|read\s+(?:my\s+|these\s+)?notes?|turn\s+(?:these\s+)?notes?\s+into\s+(?:a\s+)?(?:pdf|study\s+guide)|notes?\s+scanner)$/.test(
+      cleaned
+    ) ||
+    /\b(?:scan\s+(?:my\s+|these\s+)?notes?|notes?\s+scanner)\b/.test(cleaned)
+  ) {
+    return 'notes';
+  }
+
+  if (
+    /^(?:scan\s+this|look\s+at\s+this|open\s+(?:the\s+)?camera\s+scanner|camera\s+scanner|open\s+vision\s+scan(?:ner)?|vision\s+scan|what\s+is\s+in\s+front\s+of\s+(?:me|the\s+camera)|identify\s+this|explain\s+what\s+i'?m\s+looking\s+at)$/.test(
+      cleaned
+    ) ||
+    /\b(?:open\s+camera\s+scanner|vision\s+scan(?:ner)?)\b/.test(cleaned)
+  ) {
+    return 'explain';
+  }
+
+  return null;
+}
+
+/**
+ * Detects voice commands to launch Instant Interactive Quiz Mode.
+ * Returns `{ topic }` when a specific topic is named, or `{}` when quizzing on the last explanation/notes.
+ */
+export function parseQuizVoiceCommand(rawInput: string): { topic?: string } | null {
+  const cleaned = rawInput
+    .trim()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you)\s+/i, '')
+    .replace(/[.!?,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return null;
+  const lower = cleaned.toLowerCase();
+
+  if (
+    /^(?:quiz\s+me|test\s+me|start\s+(?:a\s+)?quiz|give\s+me\s+(?:a\s+)?quiz|take\s+(?:a\s+)?quiz|quiz\s+me\s+on\s+(?:this|that|it|these\s+notes?|my\s+notes?|the\s+last\s+(?:answer|topic|explanation))|test\s+me\s+on\s+(?:this|that|it|these\s+notes?|my\s+notes?|the\s+last\s+(?:answer|topic|explanation)))$/.test(
+      lower
+    )
+  ) {
+    return {};
+  }
+
+  const topicMatch = cleaned.match(
+    /^(?:quiz\s+me|test\s+me|start\s+(?:a\s+)?quiz|give\s+me\s+(?:a\s+)?quiz|make\s+(?:a\s+)?quiz)\s+(?:on|about|for)\s+(.+)$/i
+  );
+  if (topicMatch?.[1]) {
+    const topic = topicMatch[1].trim();
+    if (/^(?:this|that|it|these\s+notes?|my\s+notes?)$/i.test(topic)) {
+      return {};
+    }
+    return { topic: topic.slice(0, 90) };
+  }
+
+  return null;
+}
+
+export function isQuizStopCommand(rawInput: string): boolean {
+  const cleaned = rawInput
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/[.!?,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return /^(?:stop|end|exit|quit|cancel|close)\s+(?:the\s+)?quiz$/.test(cleaned);
+}
+
+/**
+ * Matches a spoken quiz answer ("Option A", "B", "answer C", "second", or the option text itself)
+ * to option index 0..3.
+ */
+export function parseSpokenQuizAnswer(
+  rawInput: string,
+  options: readonly string[]
+): number | null {
+  const cleaned = rawInput
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:it'?s|i\s+think|my\s+answer\s+is|the\s+answer\s+is|answer\s+is|choose|pick|select|go\s+with)\s+/i, '')
+    .replace(/[.!?,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return null;
+
+  const letterMatch = cleaned.match(/^(?:option|choice|letter|answer)?\s*([abcd])$/);
+  if (letterMatch) {
+    return letterMatch[1].charCodeAt(0) - 'a'.charCodeAt(0);
+  }
+
+  // Common STT homophones for standalone letters
+  const homophones: Record<string, number> = {
+    ay: 0,
+    eh: 0,
+    alpha: 0,
+    first: 0,
+    '1': 0,
+    one: 0,
+    'option 1': 0,
+    'option one': 0,
+    'number 1': 0,
+    'number one': 0,
+    bee: 1,
+    be: 1,
+    bravo: 1,
+    second: 1,
+    '2': 1,
+    two: 1,
+    'option 2': 1,
+    'option two': 1,
+    'number 2': 1,
+    'number two': 1,
+    see: 2,
+    sea: 2,
+    charlie: 2,
+    third: 2,
+    '3': 2,
+    three: 2,
+    'option 3': 2,
+    'option three': 2,
+    'number 3': 2,
+    'number three': 2,
+    dee: 3,
+    delta: 3,
+    fourth: 3,
+    '4': 3,
+    four: 3,
+    'option 4': 3,
+    'option four': 3,
+    'number 4': 3,
+    'number four': 3,
+  };
+  if (cleaned in homophones) {
+    return homophones[cleaned];
+  }
+
+  // Fallback: match spoken option text directly (exact / substring / token overlap)
+  const spokenTokens = cleaned.split(/\s+/).filter((t) => t.length >= 2);
+  let bestIdx: number | null = null;
+  let bestScore = 0;
+
+  options.forEach((opt, idx) => {
+    const normOpt = opt.toLowerCase().replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim();
+    const normSpoken = cleaned.replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim();
+    if (!normOpt || !normSpoken) return;
+    if (normSpoken === normOpt) {
+      bestIdx = idx;
+      bestScore = 10;
+      return;
+    }
+    if (normSpoken.length >= 3 && (normOpt.includes(normSpoken) || normSpoken.includes(normOpt))) {
+      const score = 3 + Math.min(normSpoken.length, normOpt.length) / Math.max(normOpt.length, 1);
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+      return;
+    }
+    const optTokens = new Set(normOpt.split(/\s+/).filter((t) => t.length >= 2));
+    if (optTokens.size === 0 || spokenTokens.length === 0) return;
+    const overlap = spokenTokens.filter((t) => optTokens.has(t)).length;
+    const ratio = overlap / optTokens.size;
+    if (overlap >= 1 && ratio >= 0.5 && ratio > bestScore) {
+      bestScore = ratio;
+      bestIdx = idx;
+    }
+  });
+
+  return bestScore >= 0.5 ? bestIdx : null;
+}
+
+export function parseFoodDiscoveryIntent(rawInput: string): string | null {
+  const cleaned = rawInput
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you)\s+/i, '')
+    .replace(/[.!?,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return null;
+
+  if (
+    /^(?:i'?m\s+hungry|im\s+hungry|hungry|food\s+near\s+me|find\s+food(?:\s+nearby)?|restaurants?\s+near\s+me|where\s+to\s+eat)$/.test(
+      cleaned
+    )
+  ) {
+    return 'all items / biryani / meals';
+  }
+
+  const match = cleaned.match(
+    /^(?:find|search|show|get)\s+(?:me\s+)?(?:some\s+|good\s+)?(.+?)\s+(?:nearby|near\s+me|around\s+here|close\s+by)$/i
+  );
+  if (match?.[1]) {
+    return match[1].trim();
+  }
+
+  const match2 = cleaned.match(
+    /^(?:find|search|show|get)\s+(?:me\s+)?(.+?)\s+(?:restaurants?|food|eating\s+spot|hotel)s?\b/i
+  );
+  if (match2?.[1]) {
+    return match2[1].trim();
+  }
+
+  if (/\b(?:hungry|food|biryani|restaurant|cafe|tiffin|meals|pizza|burger)\b/.test(cleaned)) {
+    return cleaned;
+  }
+
+  return null;
+}
+
+export function parseBusDiscoveryIntent(rawInput: string): { origin: string; destination: string } | null {
+  const cleaned = rawInput
+    .trim()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you)\s+/i, '')
+    .replace(/[.!?,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return null;
+
+  const match = cleaned.match(
+    /^(?:find|search|show|get|book)\s+(?:me\s+)?(?:a\s+)?bus\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i
+  );
+  if (match?.[1] && match?.[2]) {
+    return {
+      origin: match[1].trim(),
+      destination: match[2].trim(),
+    };
+  }
+
+  const matchShort = cleaned.match(/^bus\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i);
+  if (matchShort?.[1] && matchShort?.[2]) {
+    return {
+      origin: matchShort[1].trim(),
+      destination: matchShort[2].trim(),
+    };
+  }
+
+  return null;
+}
+
+export function parseTrainDiscoveryIntent(rawInput: string): { originStation: string; destinationStation: string } | null {
+  const cleaned = rawInput
+    .trim()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you)\s+/i, '')
+    .replace(/[.!?,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return null;
+
+  const match = cleaned.match(
+    /^(?:find|search|show|get|book)\s+(?:me\s+)?(?:a\s+)?train\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i
+  );
+  if (match?.[1] && match?.[2]) {
+    return {
+      originStation: match[1].trim(),
+      destinationStation: match[2].trim(),
+    };
+  }
+
+  const matchShort = cleaned.match(/^train\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i);
+  if (matchShort?.[1] && matchShort?.[2]) {
+    return {
+      originStation: matchShort[1].trim(),
+      destinationStation: matchShort[2].trim(),
+    };
+  }
+
+  return null;
+}
+
+

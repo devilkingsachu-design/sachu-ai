@@ -227,6 +227,17 @@
             </intent-filter>
         </receiver>
 
+        <!-- Charger Plugged-In & 100% Full Battery Voice Alerts Receiver -->
+        <receiver
+            android:name=".BatteryStatusReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.POWER_CONNECTED" />
+                <action android:name="android.intent.action.POWER_DISCONNECTED" />
+            </intent-filter>
+        </receiver>
+
         <!-- Secret "77777" CallRedirectionService (Android 10-15) -->
         <service
             android:name=".SachuCallRedirectionService"

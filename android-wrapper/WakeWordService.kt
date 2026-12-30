@@ -218,17 +218,13 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     @Volatile
     private var triedOnlineFallback = false
 
+    private val batteryStatusReceiver = BatteryStatusReceiver()
+    private var batteryStatusReceiverRegistered = false
+
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (stopRequested || !isMasterPowerOn(this@WakeWordService)) return
             when (intent?.action) {
-                Intent.ACTION_POWER_CONNECTED -> {
-                    val now = System.currentTimeMillis()
-                    if (now < chargerAlertCooldownUntilMs) return
-                    chargerAlertCooldownUntilMs = now + 4000L
-                    Log.i(TAG, "Charger connected — triggering polite voice alert.")
-                    speakPoliteAlert(CHARGING_CONNECTED_MESSAGE)
-                }
                 Intent.ACTION_BATTERY_CHANGED -> {
                     val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
                     val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
@@ -395,32 +391,53 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun registerBatteryReceiver() {
-        if (batteryReceiverRegistered || stopRequested || !isMasterPowerOn(this)) return
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_BATTERY_CHANGED)
-            addAction(Intent.ACTION_POWER_CONNECTED)
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                registerReceiver(batteryReceiver, filter)
+        if (stopRequested || !isMasterPowerOn(this)) return
+        if (!batteryReceiverRegistered) {
+            val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    registerReceiver(batteryReceiver, filter)
+                }
+                batteryReceiverRegistered = true
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to register low-battery receiver: ${e.message}")
             }
-            batteryReceiverRegistered = true
-            Log.i(TAG, "Registered battery & charger voice alert receiver.")
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to register battery receiver: ${e.message}")
+        }
+        if (!batteryStatusReceiverRegistered) {
+            try {
+                val statusFilter = BatteryStatusReceiver.buildIntentFilter()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(batteryStatusReceiver, statusFilter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    registerReceiver(batteryStatusReceiver, statusFilter)
+                }
+                batteryStatusReceiverRegistered = true
+                Log.i(TAG, "Registered BatteryStatusReceiver for charger & full battery voice alerts.")
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to register BatteryStatusReceiver: ${e.message}")
+            }
         }
     }
 
     private fun unregisterBatteryReceiver() {
-        if (!batteryReceiverRegistered) return
-        try {
-            unregisterReceiver(batteryReceiver)
-        } catch (_: Exception) {
-            // ignore
+        if (batteryReceiverRegistered) {
+            try {
+                unregisterReceiver(batteryReceiver)
+            } catch (_: Exception) {
+                // ignore
+            }
+            batteryReceiverRegistered = false
         }
-        batteryReceiverRegistered = false
+        if (batteryStatusReceiverRegistered) {
+            try {
+                unregisterReceiver(batteryStatusReceiver)
+            } catch (_: Exception) {
+                // ignore
+            }
+            batteryStatusReceiverRegistered = false
+        }
     }
 
     private fun isPhoneCallActive(): Boolean {

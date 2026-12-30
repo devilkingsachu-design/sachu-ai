@@ -449,7 +449,8 @@ class MainActivity : Activity() {
         }
         if (src?.getBooleanExtra(SecretDialerReceiver.EXTRA_START_EARPIECE_AI_CALL, false) == true) {
             pendingStartEarpieceCall = true
-            Log.i(TAG, "Secret dialer earpiece AI call intent received")
+            FloatingHologramService.startEarpieceCall(this)
+            Log.i(TAG, "Secret dialer earpiece AI call intent received; started FloatingHologramService")
         }
         if (src?.getBooleanExtra(WakeWordService.EXTRA_WAKE_TRIGGERED, false) == true) {
             pendingWakeTriggered = true

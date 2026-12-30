@@ -19,6 +19,9 @@ import android.graphics.PixelFormat
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -31,6 +34,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -38,6 +42,12 @@ import android.view.WindowManager
 import android.view.animation.LinearInterpolator
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.sin
@@ -68,22 +78,31 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_SPEAK = "com.sachu.assistant.action.SPEAK_HOLOGRAM"
         const val ACTION_START_LISTENING = "com.sachu.assistant.action.START_HOLOGRAM_LISTENING"
         const val ACTION_HIDE = "com.sachu.assistant.action.HIDE_HOLOGRAM"
+        const val ACTION_START_EARPIECE_CALL = "com.sachu.assistant.action.START_EARPIECE_CALL"
+        const val ACTION_STOP_EARPIECE_CALL = "com.sachu.assistant.action.STOP_EARPIECE_CALL"
+        const val ACTION_SET_EARPIECE_SPEAKER = "com.sachu.assistant.action.SET_EARPIECE_SPEAKER"
 
         const val EXTRA_CAPTION = "extra_caption"
         const val EXTRA_STATE = "extra_state"
         const val EXTRA_SPEAK_TEXT = "extra_speak_text"
         const val EXTRA_LISTEN_AFTER = "extra_listen_after"
         const val EXTRA_ANALYZE_SCREEN = "EXTRA_ANALYZE_SCREEN"
+        const val EXTRA_EARPIECE_CALL_MODE = "EARPIECE_CALL_MODE"
+        const val EXTRA_SPEAKER_ON = "extra_speaker_on"
 
         const val CAPTION_SCANNING = "SACHU SCANNING"
         const val CAPTION_LISTENING = "LISTENING"
         const val CAPTION_SPEAKING = "SPEAKING"
         const val CAPTION_AWAITING_CONFIRM = "AWAITING CONFIRM"
+        const val CAPTION_EARPIECE_CALL = "SECURE VOICE LINK"
 
+        private const val TAG = "FloatingHologram"
         private const val NOTIFICATION_CHANNEL_ID = "sachu_hologram_copilot"
         private const val NOTIFICATION_ID = 4407
         private const val TARGET_ALPHA = 0.52f
         private const val RESUME_LISTENING_DELAY_MS = 400L
+        private const val EARPIECE_RESUME_LISTENING_DELAY_MS = 350L
+        private const val EARPIECE_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
         private val MALE_VOICE_HINTS = listOf(
             "en-in-x-end", "en-in-x-ene", "en-gb-x-gbb", "en-gb-x-gbd",
@@ -96,6 +115,10 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
 
         @Volatile
         var isShowing: Boolean = false
+            private set
+
+        @Volatile
+        var isEarpieceCallActive: Boolean = false
             private set
 
         @Volatile
@@ -186,6 +209,58 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             startForegroundCompat(context, intent)
         }
 
+        fun startEarpieceCall(context: Context) {
+            val intent = Intent(context.applicationContext, FloatingHologramService::class.java).apply {
+                action = ACTION_START_EARPIECE_CALL
+                putExtra(EXTRA_EARPIECE_CALL_MODE, true)
+                putExtra(EXTRA_LISTEN_AFTER, true)
+            }
+            startForegroundCompat(context.applicationContext, intent)
+        }
+
+        fun stopEarpieceCall(context: Context, playTone: Boolean = false) {
+            val inst = instance
+            if (inst != null && (inst.earpieceCallMode || isEarpieceCallActive)) {
+                inst.mainHandler.post {
+                    inst.endEarpieceCallInternal(playTone = playTone)
+                }
+                return
+            }
+            isEarpieceCallActive = false
+            try {
+                val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am != null) {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        try {
+                            am.clearCommunicationDevice()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    am.mode = AudioManager.MODE_NORMAL
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        fun setEarpieceSpeakerphone(context: Context, speakerOn: Boolean) {
+            val inst = instance
+            if (inst != null && inst.earpieceCallMode) {
+                inst.mainHandler.post {
+                    inst.earpieceSpeakerphoneOn = speakerOn
+                    inst.applyEarpieceAudioMode(true, speakerOn)
+                }
+                return
+            }
+            if (!isEarpieceCallActive) return
+            val intent = Intent(context.applicationContext, FloatingHologramService::class.java).apply {
+                action = ACTION_SET_EARPIECE_SPEAKER
+                putExtra(EXTRA_SPEAKER_ON, speakerOn)
+            }
+            startForegroundCompat(context.applicationContext, intent)
+        }
+
         fun hide(context: Context) {
             val inst = instance
             if (inst != null) {
@@ -199,6 +274,7 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                 // Ignore if already stopped
             }
             isShowing = false
+            isEarpieceCallActive = false
         }
     }
 
@@ -221,6 +297,14 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
     private var ttsSpeaking = false
     private var currentStatusLabel = CAPTION_SCANNING
     private var wasWakeWordPaused = false
+    private var earpieceCallMode = false
+    private var earpieceSpeakerphoneOn = false
+    private var earpieceGreetingDelivered = false
+    private var earpieceEndAfterSpeak = false
+    private var earpieceAiThinking = false
+    private var earpieceResumeRunnable: Runnable? = null
+    private val batteryStatusReceiver = BatteryStatusReceiver()
+    private var batteryStatusReceiverRegistered = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -230,6 +314,17 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         createNotificationChannel()
         tts = TextToSpeech(applicationContext, this)
+        try {
+            val filter = BatteryStatusReceiver.buildIntentFilter()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(batteryStatusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(batteryStatusReceiver, filter)
+            }
+            batteryStatusReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register BatteryStatusReceiver: ${e.message}")
+        }
     }
 
     override fun onInit(status: Int) {
@@ -240,12 +335,7 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
         ttsReady = true
         tts?.let { engine ->
             try {
-                engine.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
+                applyTtsAudioAttributes(engine)
                 val voices = engine.voices.orEmpty().filter {
                     it.locale?.language.equals("en", ignoreCase = true) &&
                         !it.isNetworkConnectionRequired
@@ -263,23 +353,23 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                         ttsSpeaking = true
                         mainHandler.post {
                             stopRecognizerInternal()
-                            applyVisualState(OverlayState.SPEAKING, "Speaking")
+                            applyVisualState(OverlayState.SPEAKING, if (earpieceCallMode) "Earpiece Speaking" else "Speaking")
                         }
                     }
 
                     override fun onDone(utteranceId: String?) {
                         ttsSpeaking = false
                         mainHandler.post {
-                            if (continuousListeningEnabled && AndroidBridge.isMasterPowerOn(this@FloatingHologramService) && isTaskActive()) {
-                                applyVisualState(OverlayState.LISTENING, "Listening")
-                                mainHandler.postDelayed({
-                                    if (continuousListeningEnabled && !ttsSpeaking && isTaskActive()) {
-                                        startRecognizerInternal()
-                                        scheduleIdleAutoDismiss(8000L)
-                                    } else {
-                                        stopAllAndFinish()
-                                    }
-                                }, RESUME_LISTENING_DELAY_MS)
+                            if (earpieceEndAfterSpeak) {
+                                endEarpieceCallInternal(playTone = true)
+                                return@post
+                            }
+                            val keepListening = continuousListeningEnabled &&
+                                (earpieceCallMode || (AndroidBridge.isMasterPowerOn(this@FloatingHologramService) && isTaskActive()))
+                            if (keepListening) {
+                                val delayMs = if (earpieceCallMode) EARPIECE_RESUME_LISTENING_DELAY_MS else RESUME_LISTENING_DELAY_MS
+                                applyVisualState(OverlayState.LISTENING, if (earpieceCallMode) "Earpiece Listening" else "Listening")
+                                scheduleEarpieceResume(delayMs)
                             } else {
                                 stopAllAndFinish()
                             }
@@ -290,15 +380,15 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                     override fun onError(utteranceId: String?) {
                         ttsSpeaking = false
                         mainHandler.post {
-                            if (continuousListeningEnabled && AndroidBridge.isMasterPowerOn(this@FloatingHologramService) && isTaskActive()) {
-                                mainHandler.postDelayed({
-                                    if (continuousListeningEnabled && !ttsSpeaking && isTaskActive()) {
-                                        startRecognizerInternal()
-                                        scheduleIdleAutoDismiss(8000L)
-                                    } else {
-                                        stopAllAndFinish()
-                                    }
-                                }, RESUME_LISTENING_DELAY_MS)
+                            if (earpieceEndAfterSpeak) {
+                                endEarpieceCallInternal(playTone = true)
+                                return@post
+                            }
+                            val keepListening = continuousListeningEnabled &&
+                                (earpieceCallMode || (AndroidBridge.isMasterPowerOn(this@FloatingHologramService) && isTaskActive()))
+                            if (keepListening) {
+                                val delayMs = if (earpieceCallMode) EARPIECE_RESUME_LISTENING_DELAY_MS else RESUME_LISTENING_DELAY_MS
+                                scheduleEarpieceResume(delayMs)
                             } else {
                                 stopAllAndFinish()
                             }
@@ -319,9 +409,37 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val isEarpieceIntent = intent?.action == ACTION_START_EARPIECE_CALL ||
+            intent?.getBooleanExtra(EXTRA_EARPIECE_CALL_MODE, false) == true
+        val isStopEarpieceIntent = intent?.action == ACTION_STOP_EARPIECE_CALL
+
+        if (isStopEarpieceIntent) {
+            ensureForegroundStarted()
+            endEarpieceCallInternal(playTone = true)
+            return START_NOT_STICKY
+        }
+
+        if (isEarpieceIntent) {
+            earpieceCallMode = true
+            isEarpieceCallActive = true
+            currentStatusLabel = CAPTION_EARPIECE_CALL
+            ensureForegroundStarted()
+            beginEarpieceCallInternal()
+            return START_STICKY
+        }
+
+        if (intent?.action == ACTION_SET_EARPIECE_SPEAKER) {
+            ensureForegroundStarted()
+            if (earpieceCallMode) {
+                earpieceSpeakerphoneOn = intent.getBooleanExtra(EXTRA_SPEAKER_ON, false)
+                applyEarpieceAudioMode(true, earpieceSpeakerphoneOn)
+            }
+            return START_STICKY
+        }
+
         ensureForegroundStarted()
 
-        if (!AndroidBridge.isMasterPowerOn(this)) {
+        if (!earpieceCallMode && !AndroidBridge.isMasterPowerOn(this)) {
             stopAllAndFinish()
             return START_NOT_STICKY
         }
@@ -377,6 +495,136 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             }
         }
         return START_STICKY
+    }
+
+    private fun applyTtsAudioAttributes(engine: TextToSpeech) {
+        val usage = if (earpieceCallMode) {
+            AudioAttributes.USAGE_VOICE_COMMUNICATION
+        } else {
+            AudioAttributes.USAGE_ASSISTANT
+        }
+        engine.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(usage)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+        )
+    }
+
+    private fun applyEarpieceAudioMode(enabled: Boolean, speakerOn: Boolean = false) {
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (enabled) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val devices = audioManager.availableCommunicationDevices
+                    val target: AudioDeviceInfo? = if (speakerOn) {
+                        devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    } else {
+                        devices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                        } ?: devices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                                it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                        } ?: devices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                        }
+                    }
+                    if (target != null) {
+                        audioManager.setCommunicationDevice(target)
+                    }
+                }
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = speakerOn
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    try {
+                        audioManager.clearCommunicationDevice()
+                    } catch (_: Exception) {
+                        // ignore
+                    }
+                }
+                audioManager.mode = AudioManager.MODE_NORMAL
+            }
+            tts?.let { applyTtsAudioAttributes(it) }
+        } catch (e: Exception) {
+            Log.w(TAG, "applyEarpieceAudioMode($enabled, $speakerOn) failed: ${e.message}")
+        }
+    }
+
+    private fun scheduleEarpieceResume(delayMs: Long) {
+        earpieceResumeRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            earpieceResumeRunnable = null
+            if (!continuousListeningEnabled || ttsSpeaking || earpieceAiThinking || earpieceEndAfterSpeak) return@Runnable
+            if (earpieceCallMode || isTaskActive()) {
+                startRecognizerInternal()
+                if (!earpieceCallMode) {
+                    scheduleIdleAutoDismiss(8000L)
+                }
+            } else {
+                stopAllAndFinish()
+            }
+        }
+        earpieceResumeRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    private fun beginEarpieceCallInternal() {
+        earpieceCallMode = true
+        isEarpieceCallActive = true
+        earpieceEndAfterSpeak = false
+        earpieceAiThinking = false
+        continuousListeningEnabled = true
+        applyEarpieceAudioMode(true, earpieceSpeakerphoneOn)
+        if (canDrawOverlays(this)) {
+            showOverlayWindow(OverlayState.SPEAKING, CAPTION_EARPIECE_CALL)
+        } else {
+            applyVisualState(OverlayState.SPEAKING, CAPTION_EARPIECE_CALL)
+        }
+        if (!earpieceGreetingDelivered) {
+            earpieceGreetingDelivered = true
+            val honorific = AndroidBridge.getActiveHonorificLabel(this)
+            val greeting = "Hello, $honorific. Sachu AI secure voice link connected. How can I assist you?"
+            speakInternal(greeting, listenAfter = true)
+        } else if (!ttsSpeaking && !recognizerActive && !earpieceAiThinking) {
+            scheduleEarpieceResume(EARPIECE_RESUME_LISTENING_DELAY_MS)
+        }
+    }
+
+    private fun endEarpieceCallInternal(playTone: Boolean) {
+        val wasActive = earpieceCallMode || isEarpieceCallActive
+        earpieceCallMode = false
+        isEarpieceCallActive = false
+        earpieceSpeakerphoneOn = false
+        earpieceGreetingDelivered = false
+        earpieceEndAfterSpeak = false
+        earpieceAiThinking = false
+        continuousListeningEnabled = false
+        earpieceResumeRunnable?.let { mainHandler.removeCallbacks(it) }
+        earpieceResumeRunnable = null
+        if (playTone && wasActive) {
+            Thread {
+                var toneGen: ToneGenerator? = null
+                try {
+                    toneGen = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 70)
+                    toneGen.startTone(ToneGenerator.TONE_PROP_BEEP2, 160)
+                    Thread.sleep(200L)
+                } catch (_: Exception) {
+                } finally {
+                    try { toneGen?.release() } catch (_: Exception) {}
+                }
+            }.start()
+        }
+        applyEarpieceAudioMode(false, false)
+        if (wasActive) {
+            AndroidBridge.notifyEarpieceCallEndedFromService()
+        }
+        stopAllAndFinish()
     }
 
     private fun ensureForegroundStarted() {
@@ -498,32 +746,37 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             }
             val engine = tts ?: return@post
             try {
+                applyTtsAudioAttributes(engine)
                 val isFemale = AndroidBridge.getActiveHonorificLabel(this) == "Ma'am"
                 val chosen = if (isFemale) cachedFemaleVoice else cachedMaleVoice
                 if (chosen != null) {
                     engine.voice = chosen
                 }
                 engine.setPitch(if (isFemale) 1.08f else 0.72f)
-                engine.setSpeechRate(0.98f)
+                engine.setSpeechRate(if (isFemale) 1.00f else 0.92f)
                 ttsSpeaking = true
                 continuousListeningEnabled = listenAfter
-                applyVisualState(OverlayState.SPEAKING, "Speaking")
+                applyVisualState(OverlayState.SPEAKING, if (earpieceCallMode) "Earpiece Speaking" else "Speaking")
                 val params = Bundle().apply {
                     putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+                    if (earpieceCallMode) {
+                        putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_VOICE_CALL)
+                    }
                 }
                 engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, "sachu_holo_${System.currentTimeMillis()}")
             } catch (_: Exception) {
                 ttsSpeaking = false
                 if (listenAfter) {
-                    mainHandler.postDelayed({ startRecognizerInternal() }, RESUME_LISTENING_DELAY_MS)
+                    val delayMs = if (earpieceCallMode) EARPIECE_RESUME_LISTENING_DELAY_MS else RESUME_LISTENING_DELAY_MS
+                    scheduleEarpieceResume(delayMs)
                 }
             }
         }
     }
 
     private fun startRecognizerInternal() {
-        if (!continuousListeningEnabled || ttsSpeaking) return
-        if (!AndroidBridge.isMasterPowerOn(this)) return
+        if (!continuousListeningEnabled || ttsSpeaking || earpieceAiThinking || earpieceEndAfterSpeak) return
+        if (!earpieceCallMode && !AndroidBridge.isMasterPowerOn(this)) return
         if (ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.RECORD_AUDIO
@@ -548,7 +801,7 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
             speechRecognizer = recognizer
             recognizerActive = true
-            applyVisualState(OverlayState.LISTENING, "Listening")
+            applyVisualState(OverlayState.LISTENING, if (earpieceCallMode) "Earpiece Listening" else "Listening")
 
             recognizer.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {}
@@ -563,8 +816,8 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                     recognizerActive = false
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                     if (matches.isNotEmpty()) {
-                        val consumedByReplyHub = handleVoiceCommandMatches(matches)
-                        if (consumedByReplyHub) {
+                        val consumed = handleVoiceCommandMatches(matches)
+                        if (consumed) {
                             return
                         }
                     }
@@ -573,9 +826,12 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                     ) {
                         return
                     }
-                    if (continuousListeningEnabled && isTaskActive()) {
-                        scheduleNextContinuousCycle(delayMs = if (ttsSpeaking) 650L else 350L)
-                        scheduleIdleAutoDismiss(8000L)
+                    if (continuousListeningEnabled && (earpieceCallMode || isTaskActive())) {
+                        val delayMs = if (ttsSpeaking) 650L else EARPIECE_RESUME_LISTENING_DELAY_MS
+                        scheduleNextContinuousCycle(delayMs = delayMs)
+                        if (!earpieceCallMode) {
+                            scheduleIdleAutoDismiss(8000L)
+                        }
                     } else {
                         stopAllAndFinish()
                     }
@@ -588,14 +844,17 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                     ) {
                         return
                     }
-                    if (!isTaskActive()) {
+                    if (earpieceEndAfterSpeak) return
+                    if (!earpieceCallMode && !isTaskActive()) {
                         stopAllAndFinish()
                         return
                     }
-                    if (!continuousListeningEnabled || ttsSpeaking) return
+                    if (!continuousListeningEnabled || ttsSpeaking || earpieceAiThinking) return
                     val retryDelay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 900L else 450L
                     scheduleNextContinuousCycle(retryDelay)
-                    scheduleIdleAutoDismiss(8000L)
+                    if (!earpieceCallMode) {
+                        scheduleIdleAutoDismiss(8000L)
+                    }
                 }
             })
 
@@ -661,11 +920,16 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
         val service = SachuAccessibilityService.instance
         val honorific = AndroidBridge.getActiveHonorificLabel(this)
 
-        // 1. Return to Sachu AI main app
-        if (Regex("\\b(return to sachu|back to sachu|open sachu|bring back sachu|go to sachu)\\b").containsMatchIn(combined)) {
+        // 0b. Earpiece Call Mode disconnect phrases (only disconnects on explicit command)
+        if (earpieceCallMode && Regex("\\b(end call|hang up|goodbye|bye sachu|disconnect call|cut the call)\\b").containsMatchIn(combined)) {
             continuousListeningEnabled = false
-            service?.stopViewingAndCancel()
-            stopAllAndFinish()
+            earpieceEndAfterSpeak = true
+            speakInternal("Goodbye, $honorific.", listenAfter = false)
+            return true
+        }
+
+        // 1. Return to Sachu AI main app (keeps earpiece voice link alive if active)
+        if (Regex("\\b(return to sachu|back to sachu|open sachu|bring back sachu|go to sachu)\\b").containsMatchIn(combined)) {
             val launchIntent = Intent(this, MainActivity::class.java).apply {
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -678,15 +942,41 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             } catch (_: Exception) {
                 // ignore
             }
+            if (!earpieceCallMode) {
+                continuousListeningEnabled = false
+                service?.stopViewingAndCancel()
+                stopAllAndFinish()
+            } else {
+                speakInternal("Returning to Sachu AI, $honorific.", listenAfter = true)
+                return true
+            }
             return false
         }
 
         // 2. Dismiss overlay / stop viewing
-        if (Regex("\\b(close hologram|hide hologram|stop viewing|dismiss overlay|close overlay|stop scanning)\\b").containsMatchIn(combined)) {
+        if (!earpieceCallMode && Regex("\\b(close hologram|hide hologram|stop viewing|dismiss overlay|close overlay|stop scanning)\\b").containsMatchIn(combined)) {
             continuousListeningEnabled = false
             service?.stopViewingAndCancel()
             stopAllAndFinish()
             return false
+        }
+
+        // 2b. Earpiece Call Mode: open any app while staying connected on the mini-orb
+        if (earpieceCallMode) {
+            val primaryText = candidates.firstOrNull().orEmpty().trim()
+            val openMatch = Regex("^(?:please\\s+)?(?:open|launch)\\s+(.+)$", RegexOption.IGNORE_CASE).find(primaryText)
+            if (openMatch != null) {
+                val appQuery = openMatch.groupValues[1].replace(Regex("[.,!?]+$"), "").trim()
+                if (appQuery.isNotEmpty() && !appQuery.equals("sachu", ignoreCase = true)) {
+                    val opened = tryOpenAppFromEarpiece(appQuery)
+                    if (opened) {
+                        speakInternal("Opening $appQuery, $honorific. I'm still on the line.", listenAfter = true)
+                    } else {
+                        speakInternal("I couldn't find $appQuery on your phone, $honorific.", listenAfter = true)
+                    }
+                    return true
+                }
+            }
         }
 
         // 3. Direct UI navigation commands while viewing any external app
@@ -747,11 +1037,124 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                 }
                 else -> {
                     speakInternal("Standing by, $honorific.", listenAfter = true)
+                    if (earpieceCallMode) return true
                 }
             }
             return false
         }
+
+        // 7. In active Earpiece Call Mode, answer any spoken question or follow-up directly via Gemini
+        if (earpieceCallMode) {
+            val userQuery = candidates.firstOrNull().orEmpty().trim()
+            if (userQuery.length >= 2) {
+                answerEarpieceQueryAsync(userQuery, honorific)
+                return true
+            }
+        }
         return false
+    }
+
+    private fun tryOpenAppFromEarpiece(appQuery: String): Boolean {
+        val a11y = SachuAccessibilityService.instance
+        if (a11y != null) {
+            val (ok, _, _) = a11y.resolveAndOpenApp(appQuery)
+            if (ok) return true
+        }
+        val lower = appQuery.lowercase(Locale.ROOT)
+        val knownPkg = when (lower) {
+            "youtube", "yt" -> "com.google.android.youtube"
+            "whatsapp" -> "com.whatsapp"
+            "chrome", "browser" -> "com.android.chrome"
+            "instagram" -> "com.instagram.android"
+            "spotify" -> "com.spotify.music"
+            "maps", "google maps" -> "com.google.android.apps.maps"
+            "gmail", "mail" -> "com.google.android.gm"
+            "settings" -> "com.android.settings"
+            "telegram" -> "org.telegram.messenger"
+            "camera" -> "com.android.camera2"
+            else -> null
+        }
+        val targetPkg = knownPkg ?: try {
+            val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            packageManager.queryIntentActivities(mainIntent, 0).firstOrNull { info ->
+                val label = info.loadLabel(packageManager).toString().lowercase(Locale.ROOT)
+                label == lower || label.contains(lower)
+            }?.activityInfo?.packageName
+        } catch (_: Exception) {
+            null
+        }
+        if (targetPkg.isNullOrBlank()) return false
+        return try {
+            val launch = packageManager.getLaunchIntentForPackage(targetPkg) ?: return false
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            startActivity(launch)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun answerEarpieceQueryAsync(query: String, honorific: String) {
+        if (earpieceAiThinking) return
+        earpieceAiThinking = true
+        stopRecognizerInternal()
+        applyVisualState(OverlayState.SCANNING, "Thinking")
+        val apiKey = getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
+            .getString(SachuNotificationListenerService.KEY_GEMINI_API_KEY, "")
+            .orEmpty()
+            .trim()
+        Thread {
+            val replyText = if (apiKey.isEmpty() || !AndroidBridge.checkNetworkAvailable(applicationContext)) {
+                "I'm connected privately, $honorific, and ready to open apps or help once internet and your Gemini key are active."
+            } else {
+                try {
+                    val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$EARPIECE_GEMINI_MODEL:generateContent?key=$apiKey")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 4000
+                        readTimeout = 6000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                    }
+                    val prompt = "You are Sachu AI speaking privately through a phone earpiece to the user (address them as $honorific). Answer in 1 to 2 short natural plain-text sentences with no markdown or emojis. User said: $query"
+                    val body = JSONObject().apply {
+                        put("contents", JSONArray().apply {
+                            put(JSONObject().apply {
+                                put("parts", JSONArray().apply {
+                                    put(JSONObject().apply { put("text", prompt) })
+                                })
+                            })
+                        })
+                        put("generationConfig", JSONObject().apply {
+                            put("maxOutputTokens", 120)
+                            put("temperature", 0.5)
+                        })
+                    }
+                    conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                    val raw = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+                    conn.disconnect()
+                    val json = JSONObject(raw)
+                    val text = json.optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text")
+                        .orEmpty()
+                        .replace(Regex("[*_#`]"), "")
+                        .trim()
+                    text.ifEmpty { "I didn't catch a clear answer, $honorific. Could you repeat that?" }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Earpiece Gemini query failed: ${e.message}")
+                    "I had trouble reaching the network just now, $honorific. Please try again."
+                }
+            }
+            mainHandler.post {
+                earpieceAiThinking = false
+                if (!earpieceCallMode || earpieceEndAfterSpeak) return@post
+                speakInternal(replyText, listenAfter = true)
+            }
+        }.start()
     }
 
     private fun stopAllAndFinish() {
@@ -816,8 +1219,10 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun scheduleIdleAutoDismiss(timeoutMs: Long = 8000L) {
+        if (earpieceCallMode) return
         idleDismissRunnable?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
+            if (earpieceCallMode) return@Runnable
             if (!isTaskActive() && !ttsSpeaking && !recognizerActive) {
                 stopAllAndFinish()
             } else if (isTaskActive()) {
@@ -853,14 +1258,35 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Sachu AI Co-Pilot Active")
-            .setContentText("$statusText • Say commands anytime")
+            .setContentTitle(
+                if (earpieceCallMode) "Sachu AI Secure Voice Link" else "Sachu AI Co-Pilot Active"
+            )
+            .setContentText(
+                if (earpieceCallMode) "$statusText • Say \"End call\" to disconnect" else "$statusText • Say commands anytime"
+            )
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setContentIntent(pending)
-            .build()
+
+        if (earpieceCallMode) {
+            val hangupIntent = Intent(this, FloatingHologramService::class.java).apply {
+                action = ACTION_STOP_EARPIECE_CALL
+            }
+            val hangupPending = PendingIntent.getService(
+                this,
+                NOTIFICATION_ID + 1,
+                hangupIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "End Call",
+                hangupPending
+            )
+        }
+        return builder.build()
     }
 
     private fun updateForegroundNotification() {
@@ -869,10 +1295,23 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        val wasEarpiece = earpieceCallMode || isEarpieceCallActive
+        earpieceCallMode = false
+        isEarpieceCallActive = false
+        earpieceSpeakerphoneOn = false
+        earpieceGreetingDelivered = false
+        earpieceEndAfterSpeak = false
+        earpieceAiThinking = false
         continuousListeningEnabled = false
         ttsSpeaking = false
+        earpieceResumeRunnable?.let { mainHandler.removeCallbacks(it) }
+        earpieceResumeRunnable = null
         mainHandler.removeCallbacksAndMessages(null)
         stopRecognizerInternal()
+        if (wasEarpiece) {
+            applyEarpieceAudioMode(false, false)
+            AndroidBridge.notifyEarpieceCallEndedFromService()
+        }
         if (wasWakeWordPaused) {
             wasWakeWordPaused = false
             val prefs = getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
@@ -887,6 +1326,14 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             // ignore
         }
         tts = null
+        if (batteryStatusReceiverRegistered) {
+            try {
+                unregisterReceiver(batteryStatusReceiver)
+            } catch (_: Exception) {
+                // ignore
+            }
+            batteryStatusReceiverRegistered = false
+        }
         removeOverlayImmediate()
         if (instance === this) instance = null
         super.onDestroy()

@@ -7,6 +7,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
   Camera,
+  ExternalLink,
+  FileDown,
   FileText,
   Gamepad2,
   Image as ImageIcon,
@@ -21,8 +23,10 @@ import {
   Plus,
   Power,
   Radio,
+  ScanEye,
   Settings,
   Sparkles,
+  Target,
   Volume2,
   VolumeX,
   X,
@@ -30,15 +34,25 @@ import {
 import { BRANDING, formatHonorificLabel, getGreetingMessage } from './config/branding';
 import { mountEnergyCoreScene, type CoreSceneController } from './core/scene';
 import {
+  analyzeVisionScan,
   clearStoredKeys,
   formatCloudCongestedReply,
+  generateQuizQuestions,
   isAllGeminiModelsBusyError,
   isCloudBusyOrUnavailableError,
   loadStoredSettings,
+  parseImageSearchQuery,
   saveStoredSettings,
+  searchGroundedDiscovery,
+  searchWikimediaReferenceImages,
   sendAssistantMessage,
   syncCurrentVoiceConfig,
 } from './services/aiClient';
+import { RichMessageContent, isDetailedAnswer } from './components/RichMessageContent';
+import { VisionScannerModal } from './components/VisionScannerModal';
+import { QuizCard, type ActiveQuizHandle } from './components/QuizCard';
+import { DiscoveryCards } from './components/DiscoveryCards';
+import { exportMessageToPdf } from './utils/pdfExport';
 import { SachuVoiceEngine } from './services/voiceEngine';
 import { SachuWakeWordListener } from './services/wakeWord';
 import {
@@ -52,8 +66,15 @@ import {
   isLikelyGroupChatName,
   isMessageApprovalCancelCommand,
   isMessageApprovalGrantCommand,
+  isQuizStopCommand,
   isRepeatLastResponseCommand,
+  parseBusDiscoveryIntent,
   parseDirectWhatsAppChainCommand,
+  parseFoodDiscoveryIntent,
+  parseQuizVoiceCommand,
+  parseSpokenQuizAnswer,
+  parseTrainDiscoveryIntent,
+  parseVisionScanVoiceCommand,
   routeAutonomousCommand,
 } from './services/agentRouter';
 import {
@@ -74,14 +95,21 @@ import { ScreenWakeLockManager } from './audio/wakeLock';
 import type {
   AIProvider,
   AssistantStatus,
+  BusCardItem,
   ChatAttachment,
   ChatMessage,
+  DiscoveryPayload,
+  FoodCardItem,
   LockscreenTelemetry,
   PendingConfirmation,
+  ReferenceImage,
   PendingMessageApproval,
   RoutineMode,
+  SelectedUnreadTarget,
   StoredSettings,
+  TrainCardItem,
   UserHonorific,
+  VisionScanMode,
 } from './types/assistant';
 import { OrbAvatar } from './components/OrbAvatar';
 import { EvoHomeSettings } from './components/EvoHomeSettings';
@@ -159,6 +187,22 @@ export default function App() {
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [pendingMessageApproval, setPendingMessageApproval] = useState<PendingMessageApproval | null>(null);
   const [expandedUnreadApp, setExpandedUnreadApp] = useState<Record<string, string | null>>({});
+  const [selectedUnreadTarget, setSelectedUnreadTarget] = useState<SelectedUnreadTarget | null>(null);
+  const selectedUnreadTargetRef = useRef<SelectedUnreadTarget | null>(null);
+  const [exportingPdfId, setExportingPdfId] = useState<string | null>(null);
+  const [visionScannerOpen, setVisionScannerOpen] = useState(false);
+  const [visionScannerMode, setVisionScannerMode] = useState<VisionScanMode>('explain');
+  const [activeQuizId, setActiveQuizId] = useState<string | null>(null);
+  const [quizGenerating, setQuizGenerating] = useState(false);
+  const activeQuizHandleRef = useRef<ActiveQuizHandle | null>(null);
+  const quizRelistenTimerRef = useRef<number | null>(null);
+  const pendingBusRouteRef = useRef<{ origin: string; destination: string } | null>(null);
+  const [zoomPreview, setZoomPreview] = useState<{
+    kind: 'image' | 'svg';
+    src: string;
+    title: string;
+    fullUrl?: string;
+  } | null>(null);
   const [sending, setSending] = useState(false);
   const [deviceLocked, setDeviceLocked] = useState(false);
   const [routineMode, setRoutineMode] = useState<RoutineMode>('normal');
@@ -206,6 +250,10 @@ export default function App() {
   useEffect(() => {
     pendingMessageApprovalRef.current = pendingMessageApproval;
   }, [pendingMessageApproval]);
+
+  useEffect(() => {
+    selectedUnreadTargetRef.current = selectedUnreadTarget;
+  }, [selectedUnreadTarget]);
 
   useEffect(() => {
     deviceLockedRef.current = deviceLocked;
@@ -883,8 +931,14 @@ export default function App() {
       setEarpieceCallSeconds((s) => s + 1);
     }, 1000);
 
+    const hasNativeEarpieceLoop = Boolean(window.AndroidBridge?.setPrivateEarpieceCallMode);
+    if (hasNativeEarpieceLoop) {
+      setStatus('SPEAKING');
+      return;
+    }
+
     const label = formatHonorificLabel(settingsRef.current.honorific);
-    const greeting = `Hello, ${label}. Sachu AI secure voice link connected. How can I help you?`;
+    const greeting = `Hello, ${label}. Sachu AI secure voice link connected. How can I assist you?`;
     setStatus('SPEAKING');
     engine.speak(greeting, {
       onStart: () => {
@@ -902,10 +956,32 @@ export default function App() {
     window.onStartEarpieceAiCall = () => {
       void startEarpieceCall();
     };
+    window.onEarpieceCallEnded = () => {
+      if (earpieceTimerRef.current) {
+        window.clearInterval(earpieceTimerRef.current);
+        earpieceTimerRef.current = null;
+      }
+      if (liveCallTimerRef.current) {
+        window.clearTimeout(liveCallTimerRef.current);
+        liveCallTimerRef.current = null;
+      }
+      earpieceCallRef.current = false;
+      liveCallRef.current = false;
+      setEarpieceCallActive(false);
+      setEarpieceSpeakerOn(false);
+      setEarpieceCallSeconds(0);
+      setLiveCallActive(false);
+      setInterimTranscript('');
+      voiceEngineRef.current?.setForceNativeTts(false);
+      setStatus(masterPowerRef.current ? 'READY' : 'SYSTEM OFFLINE');
+      void wakeLockRef.current?.disable();
+      showNotice('Secure voice link ended.');
+    };
     return () => {
       delete window.onStartEarpieceAiCall;
+      delete window.onEarpieceCallEnded;
     };
-  }, [isWallpaperMode, startEarpieceCall]);
+  }, [isWallpaperMode, showNotice, startEarpieceCall]);
 
   useEffect(() => {
     return () => {
@@ -924,6 +1000,505 @@ export default function App() {
       }
     };
   }, []);
+
+  const clearQuizRelistenTimer = useCallback(() => {
+    if (quizRelistenTimerRef.current !== null) {
+      window.clearTimeout(quizRelistenTimerRef.current);
+      quizRelistenTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearQuizRelistenTimer(), [clearQuizRelistenTimer]);
+
+  const handleQuizRegisterHandle = useCallback((handle: ActiveQuizHandle | null) => {
+    activeQuizHandleRef.current = handle;
+  }, []);
+
+  const speakQuizLine = useCallback(
+    (text: string, onEnd?: () => void, allowRelistenAfter = false) => {
+      clearQuizRelistenTimer();
+      const engine = voiceEngineRef.current;
+      if (mutedRef.current || !engine || !masterPowerRef.current) {
+        onEnd?.();
+        return;
+      }
+      setStatus('SPEAKING');
+      engine.speak(text, {
+        onStart: () => setStatus('SPEAKING'),
+        onEnd: () => {
+          onEnd?.();
+          if (allowRelistenAfter && activeQuizHandleRef.current && masterPowerRef.current) {
+            quizRelistenTimerRef.current = window.setTimeout(() => {
+              if (!activeQuizHandleRef.current || !masterPowerRef.current) return;
+              if (statusRef.current === 'LISTENING' || statusRef.current === 'THINKING') return;
+              void handleToggleMicRef.current?.();
+            }, 350);
+          } else if (!onEnd) {
+            setStatus('READY');
+          }
+        },
+      });
+    },
+    [clearQuizRelistenTimer]
+  );
+
+  const handleQuizComplete = useCallback(
+    (score: number, total: number, topic: string) => {
+      clearQuizRelistenTimer();
+      setActiveQuizId(null);
+      activeQuizHandleRef.current = null;
+      const summary = `Quiz complete on ${topic}! You scored ${score} out of ${total}, ${formatHonorificLabel(settingsRef.current.honorific)}.`;
+      showNotice(`Quiz complete: ${score}/${total}`);
+      speakQuizLine(summary, () => {
+        if (liveCallRef.current) scheduleLiveCallRelisten();
+        else setStatus('READY');
+      });
+    },
+    [clearQuizRelistenTimer, scheduleLiveCallRelisten, showNotice, speakQuizLine]
+  );
+
+  const handleQuizStop = useCallback(() => {
+    clearQuizRelistenTimer();
+    setActiveQuizId(null);
+    activeQuizHandleRef.current = null;
+    voiceEngineRef.current?.stopSpeaking();
+    setStatus('READY');
+    showNotice('Quiz ended.');
+  }, [clearQuizRelistenTimer, showNotice]);
+
+  const startQuizSession = useCallback(
+    async ({ topic, sourceContext }: { topic?: string; sourceContext?: string }) => {
+      if (!masterPowerRef.current) return;
+      const currentSettings = settingsRef.current;
+      if (!currentSettings.geminiKey && !currentSettings.openRouterKey) {
+        setStatus('API KEY REQUIRED');
+        return;
+      }
+      if (quizGenerating || sending) return;
+
+      const resolvedTopic =
+        topic?.trim() ||
+        (sourceContext
+          ? sourceContext
+              .replace(/[#*`>_-]+/g, ' ')
+              .split(/\n/)
+              .map((l) => l.trim())
+              .find((l) => l.length > 6)
+              ?.slice(0, 60) || 'Recent Study Topic'
+          : 'Recent Study Topic');
+
+      setQuizGenerating(true);
+      setSending(true);
+      statusRef.current = 'THINKING';
+      setStatus('THINKING');
+      voiceEngineRef.current?.stopListening();
+      voiceEngineRef.current?.stopSpeaking();
+      void wakeLockRef.current?.enable();
+
+      try {
+        const quizData = await generateQuizQuestions({
+          settings: currentSettings,
+          topic: resolvedTopic,
+          sourceContext,
+        });
+        const newQuizId = `quiz-${Date.now()}`;
+        setActiveQuizId(newQuizId);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: newQuizId,
+            role: 'assistant',
+            text: `Starting a 5-question quiz on **${quizData.topic}**. Tap an option or speak your answer hands-free.`,
+            timestamp: formatTimestamp(),
+            quiz: quizData,
+          },
+        ]);
+        setStatus('READY');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not generate quiz questions.';
+        showNotice(msg);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `quiz-err-${Date.now()}`,
+            role: 'assistant',
+            text: msg,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+        setStatus('READY');
+        void wakeLockRef.current?.disable();
+      } finally {
+        setQuizGenerating(false);
+        setSending(false);
+      }
+    },
+    [quizGenerating, sending, showNotice]
+  );
+
+  const handleVisionCaptured = useCallback(
+    async (imageDataUrl: string, mode: VisionScanMode) => {
+      setVisionScannerOpen(false);
+      if (!masterPowerRef.current) return;
+      const currentSettings = settingsRef.current;
+      if (!currentSettings.geminiKey && !currentSettings.openRouterKey) {
+        setStatus('API KEY REQUIRED');
+        return;
+      }
+      if (sending) return;
+
+      const userLabel =
+        mode === 'notes'
+          ? 'Scan these notes into a clean study guide.'
+          : 'Explain and identify what is in front of the camera.';
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `v-u-${Date.now()}`,
+          role: 'user',
+          text: userLabel,
+          timestamp: formatTimestamp(),
+          imageDataUrl,
+          attachment: {
+            kind: 'image',
+            name: mode === 'notes' ? 'scanned-notes.jpg' : 'vision-capture.jpg',
+            mimeType: 'image/jpeg',
+            dataUrl: imageDataUrl,
+          },
+        },
+      ]);
+
+      setSending(true);
+      statusRef.current = 'THINKING';
+      setStatus('THINKING');
+      voiceEngineRef.current?.stopListening();
+      voiceEngineRef.current?.stopSpeaking();
+      void wakeLockRef.current?.enable();
+
+      try {
+        const replyText = await analyzeVisionScan({
+          settings: currentSettings,
+          mode,
+          imageDataUrl,
+        });
+        extractAndRememberEntities(replyText);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `v-a-${Date.now()}`,
+            role: 'assistant',
+            text: replyText,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+
+        const spokenSummary =
+          mode === 'notes'
+            ? `Notes scanned and organized into a clean study guide, ${formatHonorificLabel(currentSettings.honorific)}. You can save it as a PDF or tap Quiz Me anytime.`
+            : replyText;
+
+        if (!mutedRef.current && voiceEngineRef.current) {
+          setStatus('SPEAKING');
+          voiceEngineRef.current.speak(spokenSummary, {
+            onStart: () => setStatus('SPEAKING'),
+            onEnd: () => {
+              if (liveCallRef.current) scheduleLiveCallRelisten();
+              else setStatus('READY');
+            },
+          });
+        } else {
+          setStatus('READY');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Vision scan failed. Please try again.';
+        showNotice(msg);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `v-e-${Date.now()}`,
+            role: 'assistant',
+            text: msg,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+        setStatus('READY');
+        void wakeLockRef.current?.disable();
+      } finally {
+        setSending(false);
+      }
+    },
+    [scheduleLiveCallRelisten, sending, showNotice]
+  );
+
+  const getUserLocationString = (): string => {
+    try {
+      const jsonStr = window.AndroidBridge?.getCurrentLocation?.();
+      if (jsonStr) {
+        const parsed = JSON.parse(jsonStr);
+        if (parsed?.locality) return parsed.locality;
+      }
+    } catch {
+      // ignore
+    }
+    return 'Chennai, Tamil Nadu';
+  };
+
+  const handleFoodDiscovery = useCallback(
+    async (dishQuery: string) => {
+      if (!masterPowerRef.current) return;
+      const currentSettings = settingsRef.current;
+      if (!currentSettings.geminiKey && !currentSettings.openRouterKey) {
+        setStatus('API KEY REQUIRED');
+        return;
+      }
+      if (sending) return;
+
+      const locationStr = getUserLocationString();
+      const userPrompt = `Find real nearby restaurants serving "${dishQuery}" around ${locationStr}. Return JSON array in <SACHU_JSON>: [{"name": "Restaurant Name", "dish": "Chicken Biryani", "priceInr": 180, "distanceKm": 1.5, "rating": "4.3"}]`;
+      const schemaDesc = 'Array of objects with name (string), dish (string), priceInr (number), distanceKm (number), rating (string).';
+
+      setSending(true);
+      statusRef.current = 'THINKING';
+      setStatus('THINKING');
+      voiceEngineRef.current?.stopListening();
+      voiceEngineRef.current?.stopSpeaking();
+      void wakeLockRef.current?.enable();
+
+      try {
+        const rawResult = await searchGroundedDiscovery({
+          settings: currentSettings,
+          userPrompt,
+          expectedSchemaDescription: schemaDesc,
+        });
+
+        const items = Array.isArray(rawResult) ? (rawResult as FoodCardItem[]) : [];
+        const validItems = items.filter((it) => it && typeof it.name === 'string');
+
+        const replyText =
+          validItems.length > 0
+            ? `Found ${validItems.length} nearby spots for ${dishQuery} around ${locationStr}, ${formatHonorificLabel(currentSettings.honorific)}. Tap any card to open Swiggy or Zomato.`
+            : `Could not find live restaurant listings for ${dishQuery} near ${locationStr}, ${formatHonorificLabel(currentSettings.honorific)}.`;
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `food-${Date.now()}`,
+            role: 'assistant',
+            text: replyText,
+            timestamp: formatTimestamp(),
+            discovery: {
+              type: 'food',
+              title: `Restaurants for ${dishQuery} (${locationStr})`,
+              foodItems: validItems,
+            },
+          },
+        ]);
+
+        if (!mutedRef.current && voiceEngineRef.current) {
+          setStatus('SPEAKING');
+          voiceEngineRef.current.speak(replyText, {
+            onStart: () => setStatus('SPEAKING'),
+            onEnd: () => {
+              if (liveCallRef.current) scheduleLiveCallRelisten();
+              else setStatus('READY');
+            },
+          });
+        } else {
+          setStatus('READY');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Food search failed.';
+        showNotice(msg);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `food-err-${Date.now()}`,
+            role: 'assistant',
+            text: msg,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+        setStatus('READY');
+        void wakeLockRef.current?.disable();
+      } finally {
+        setSending(false);
+      }
+    },
+    [scheduleLiveCallRelisten, sending, showNotice]
+  );
+
+  const handleBusDiscovery = useCallback(
+    async (origin: string, destination: string, mode: 'private' | 'government') => {
+      if (!masterPowerRef.current) return;
+      const currentSettings = settingsRef.current;
+      if (!currentSettings.geminiKey && !currentSettings.openRouterKey) {
+        setStatus('API KEY REQUIRED');
+        return;
+      }
+      if (sending) return;
+
+      const modeTitle = mode === 'government' ? 'Government Buses (TNSTC / SETC / MTC)' : 'Private Buses';
+      const userPrompt = `Find real ${mode === 'government' ? 'government (TNSTC/SETC/MTC)' : 'private'} bus schedules and fares from ${origin} to ${destination} (include via major connecting hubs like Tambaram / Koyambedu / Guindy if needed). Return JSON array in <SACHU_JSON>: [{"operator": "Parveen Travels", "busType": "A/C Seater", "departure": "06:30 AM", "arrival": "09:15 AM", "departureMinutes": 390, "priceInr": 220, "routeNote": "Direct / Via Tambaram"}]`;
+      const schemaDesc = 'Array of objects with operator (string), busType (string), departure (string), arrival (string), departureMinutes (number), priceInr (number), routeNote (string).';
+
+      setSending(true);
+      statusRef.current = 'THINKING';
+      setStatus('THINKING');
+      voiceEngineRef.current?.stopListening();
+      voiceEngineRef.current?.stopSpeaking();
+      void wakeLockRef.current?.enable();
+
+      try {
+        const rawResult = await searchGroundedDiscovery({
+          settings: currentSettings,
+          userPrompt,
+          expectedSchemaDescription: schemaDesc,
+        });
+
+        const items = Array.isArray(rawResult) ? (rawResult as BusCardItem[]) : [];
+        const validItems = items.filter((it) => it && typeof it.operator === 'string');
+
+        const replyText =
+          validItems.length > 0
+            ? `Found ${validItems.length} ${mode} bus options from ${origin} to ${destination}, ${formatHonorificLabel(currentSettings.honorific)}. Tap any bus to book on ${mode === 'government' ? 'TNSTC' : 'RedBus'}.`
+            : `Could not find live bus routes from ${origin} to ${destination}, ${formatHonorificLabel(currentSettings.honorific)}.`;
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `bus-${Date.now()}`,
+            role: 'assistant',
+            text: replyText,
+            timestamp: formatTimestamp(),
+            discovery: {
+              type: 'bus',
+              title: `${modeTitle}: ${origin} → ${destination}`,
+              busItems: validItems,
+              busMode: mode,
+              origin,
+              destination,
+            },
+          },
+        ]);
+
+        if (!mutedRef.current && voiceEngineRef.current) {
+          setStatus('SPEAKING');
+          voiceEngineRef.current.speak(replyText, {
+            onStart: () => setStatus('SPEAKING'),
+            onEnd: () => {
+              if (liveCallRef.current) scheduleLiveCallRelisten();
+              else setStatus('READY');
+            },
+          });
+        } else {
+          setStatus('READY');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Bus search failed.';
+        showNotice(msg);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `bus-err-${Date.now()}`,
+            role: 'assistant',
+            text: msg,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+        setStatus('READY');
+        void wakeLockRef.current?.disable();
+      } finally {
+        setSending(false);
+      }
+    },
+    [scheduleLiveCallRelisten, sending, showNotice]
+  );
+
+  const handleTrainDiscovery = useCallback(
+    async (originStation: string, destinationStation: string) => {
+      if (!masterPowerRef.current) return;
+      const currentSettings = settingsRef.current;
+      if (!currentSettings.geminiKey && !currentSettings.openRouterKey) {
+        setStatus('API KEY REQUIRED');
+        return;
+      }
+      if (sending) return;
+
+      const userPrompt = `Find real Indian Railways trains from ${originStation} to ${destinationStation}. Return JSON array in <SACHU_JSON>: [{"trainNumber": "12636", "trainName": "Vaigai Express", "departure": "07:10 AM", "arrival": "09:45 AM", "departureMinutes": 430, "fares": "2S ₹95 | CC ₹360", "minPriceInr": 95}]`;
+      const schemaDesc = 'Array of objects with trainNumber (string), trainName (string), departure (string), arrival (string), departureMinutes (number), fares (string), minPriceInr (number).';
+
+      setSending(true);
+      statusRef.current = 'THINKING';
+      setStatus('THINKING');
+      voiceEngineRef.current?.stopListening();
+      voiceEngineRef.current?.stopSpeaking();
+      void wakeLockRef.current?.enable();
+
+      try {
+        const rawResult = await searchGroundedDiscovery({
+          settings: currentSettings,
+          userPrompt,
+          expectedSchemaDescription: schemaDesc,
+        });
+
+        const items = Array.isArray(rawResult) ? (rawResult as TrainCardItem[]) : [];
+        const validItems = items.filter((it) => it && typeof it.trainName === 'string');
+
+        const replyText =
+          validItems.length > 0
+            ? `Found ${validItems.length} trains from ${originStation} to ${destinationStation}, ${formatHonorificLabel(currentSettings.honorific)}. Tap any train to book on Ixigo.`
+            : `Could not find live train listings from ${originStation} to ${destinationStation}, ${formatHonorificLabel(currentSettings.honorific)}.`;
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `train-${Date.now()}`,
+            role: 'assistant',
+            text: replyText,
+            timestamp: formatTimestamp(),
+            discovery: {
+              type: 'train',
+              title: `Trains: ${originStation} → ${destinationStation}`,
+              trainItems: validItems,
+              origin: originStation,
+              destination: destinationStation,
+            },
+          },
+        ]);
+
+        if (!mutedRef.current && voiceEngineRef.current) {
+          setStatus('SPEAKING');
+          voiceEngineRef.current.speak(replyText, {
+            onStart: () => setStatus('SPEAKING'),
+            onEnd: () => {
+              if (liveCallRef.current) scheduleLiveCallRelisten();
+              else setStatus('READY');
+            },
+          });
+        } else {
+          setStatus('READY');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Train search failed.';
+        showNotice(msg);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `train-err-${Date.now()}`,
+            role: 'assistant',
+            text: msg,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+        setStatus('READY');
+        void wakeLockRef.current?.disable();
+      } finally {
+        setSending(false);
+      }
+    },
+    [scheduleLiveCallRelisten, sending, showNotice]
+  );
 
   const handleSend = useCallback(
     async (
@@ -1002,6 +1577,177 @@ export default function App() {
         return;
       }
 
+      // 0. If an interactive Quiz Card is active, intercept "stop quiz" or spoken option answers hands-free
+      if (!fileAttachment && activeQuizHandleRef.current) {
+        const quizHandle = activeQuizHandleRef.current;
+        if (isQuizStopCommand(rawText)) {
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          quizHandle.stop();
+          return;
+        }
+        const spokenIdx = parseSpokenQuizAnswer(rawText, quizHandle.getOptions());
+        if (spokenIdx !== null) {
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          clearQuizRelistenTimer();
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+          ]);
+          quizHandle.submitAnswer(spokenIdx);
+          return;
+        }
+      }
+
+      // 0b. Intercept voice commands to open Live Camera Vision / Notes Scanner
+      if (!fileAttachment) {
+        const visionMode = parseVisionScanVoiceCommand(rawText);
+        if (visionMode) {
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          setVisionScannerMode(visionMode);
+          setVisionScannerOpen(true);
+          const openMsg =
+            visionMode === 'notes'
+              ? `Opening the notes scanner, ${formatHonorificLabel(currentSettings.honorific)}. Point the camera at your notes.`
+              : `Opening the camera scanner, ${formatHonorificLabel(currentSettings.honorific)}. Point at what you want me to explain.`;
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+            { id: `a-${Date.now() + 1}`, role: 'assistant', text: openMsg, timestamp: formatTimestamp() },
+          ]);
+          if (!mutedRef.current && voiceEngineRef.current) {
+            setStatus('SPEAKING');
+            voiceEngineRef.current.speak(openMsg, {
+              onStart: () => setStatus('SPEAKING'),
+              onEnd: () => setStatus('READY'),
+            });
+          }
+          return;
+        }
+      }
+
+      // 0c. Intercept voice commands to launch Instant Interactive Quiz Mode
+      if (!fileAttachment) {
+        const quizCmd = parseQuizVoiceCommand(rawText);
+        if (quizCmd) {
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+          ]);
+          const lastDetailed = [...messagesRef.current]
+            .reverse()
+            .find(
+              (m) => m.role === 'assistant' && !m.quiz && isDetailedAnswer(m.text, m.referenceImages)
+            );
+          if (quizCmd.topic) {
+            void startQuizSession({ topic: quizCmd.topic });
+          } else if (lastDetailed) {
+            void startQuizSession({ sourceContext: lastDetailed.text });
+          } else {
+            void startQuizSession({ topic: 'General Knowledge & Science' });
+          }
+          return;
+        }
+      }
+
+      // 0d. Intercept In-App Food Discovery ("I'm hungry", "find biryani nearby", etc.)
+      if (!fileAttachment) {
+        const foodQuery = parseFoodDiscoveryIntent(rawText);
+        if (foodQuery) {
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+          ]);
+          void handleFoodDiscovery(foodQuery);
+          return;
+        }
+      }
+
+      // 0e. Intercept Bus Discovery ("find bus from A to B")
+      if (!fileAttachment) {
+        const busRoute = parseBusDiscoveryIntent(rawText);
+        if (busRoute) {
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          pendingBusRouteRef.current = busRoute;
+          const promptBusText = `Would you like private buses or government buses (TNSTC / SETC) from ${busRoute.origin} to ${busRoute.destination}?`;
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+            {
+              id: `bus-choice-${Date.now() + 1}`,
+              role: 'assistant',
+              text: promptBusText,
+              timestamp: formatTimestamp(),
+              discovery: {
+                type: 'bus_choice',
+                title: 'Select Bus Preference',
+                origin: busRoute.origin,
+                destination: busRoute.destination,
+              },
+            },
+          ]);
+          if (!mutedRef.current && voiceEngineRef.current) {
+            setStatus('SPEAKING');
+            voiceEngineRef.current.speak(promptBusText, {
+              onStart: () => setStatus('SPEAKING'),
+              onEnd: () => setStatus('READY'),
+            });
+          }
+          return;
+        }
+      }
+
+      // 0f. Intercept Train Discovery ("find train from A to B")
+      if (!fileAttachment) {
+        const trainRoute = parseTrainDiscoveryIntent(rawText);
+        if (trainRoute) {
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+          ]);
+          void handleTrainDiscovery(trainRoute.originStation, trainRoute.destinationStation);
+          return;
+        }
+      }
+
+      // Check if user replies "private" or "government" when `pendingBusRouteRef.current` is set:
+      if (!fileAttachment && pendingBusRouteRef.current) {
+        const lower = rawText.toLowerCase();
+        if (/\b(?:private|private\s+bus|private\s+travels)\b/.test(lower)) {
+          const route = pendingBusRouteRef.current;
+          pendingBusRouteRef.current = null;
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+          ]);
+          void handleBusDiscovery(route.origin, route.destination, 'private');
+          return;
+        }
+        if (/\b(?:government|govt|tnstc|setc|mtc|government\s+bus)\b/.test(lower)) {
+          const route = pendingBusRouteRef.current;
+          pendingBusRouteRef.current = null;
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+          ]);
+          void handleBusDiscovery(route.origin, route.destination, 'government');
+          return;
+        }
+      }
+
       // 1. Intercept "say it again" / "repeat" / "pardon" — ALWAYS re-speak last assistant reply, NEVER send it anywhere
       if (!fileAttachment && isRepeatLastResponseCommand(rawText)) {
         const lastAssistantMsg = [...messagesRef.current]
@@ -1028,6 +1774,62 @@ export default function App() {
         return;
       }
 
+      // 1b. Intercept voice/text "send this as a PDF" / "save as PDF" / "export PDF"
+      if (
+        !fileAttachment &&
+        /^(?:please\s+)?(?:send|save|export|share|make|generate|create|download)\s+(?:this|that|it|the\s+(?:last|previous)?\s*(?:answer|reply|response|notes?|explanation|diagram))?\s*(?:as\s+)?(?:a\s+)?pdf\b|\bexport\s+(?:as\s+)?pdf\b|\bsave\s+(?:as\s+)?pdf\b|\bshare\s+(?:as\s+)?pdf\b/i.test(
+          rawText
+        )
+      ) {
+        if (overridePrompt === undefined) setInputText('');
+        setInterimTranscript('');
+        const targetMsg =
+          [...messagesRef.current]
+            .reverse()
+            .find((m) => m.role === 'assistant' && isDetailedAnswer(m.text, m.referenceImages)) ??
+          [...messagesRef.current].reverse().find((m) => m.role === 'assistant' && m.text.trim());
+
+        if (!targetMsg) {
+          const noMsgReply = `There is no detailed explanation to export yet, ${formatHonorificLabel(currentSettings.honorific)}.`;
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+            { id: `a-${Date.now() + 1}`, role: 'assistant', text: noMsgReply, timestamp: formatTimestamp() },
+          ]);
+          showNotice(noMsgReply);
+          return;
+        }
+
+        setExportingPdfId(targetMsg.id);
+        setMessages((prev) => [
+          ...prev,
+          { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+        ]);
+        const result = await exportMessageToPdf(targetMsg);
+        setExportingPdfId(null);
+        const replyMsg = result.ok
+          ? `Saved PDF to Downloads and opened the share menu, ${formatHonorificLabel(currentSettings.honorific)}.`
+          : `Could not export PDF: ${result.message}`;
+        setMessages((prev) => [
+          ...prev,
+          { id: `a-${Date.now() + 1}`, role: 'assistant', text: replyMsg, timestamp: formatTimestamp() },
+        ]);
+        showNotice(result.message);
+        if (!mutedRef.current && voiceEngineRef.current) {
+          setStatus('SPEAKING');
+          voiceEngineRef.current.speak(replyMsg, {
+            onStart: () => setStatus('SPEAKING'),
+            onEnd: () => {
+              if (liveCallRef.current) scheduleLiveCallRelisten();
+              else setStatus('READY');
+            },
+          });
+        } else {
+          setStatus('READY');
+        }
+        return;
+      }
+
       // 2. Intercept verbal "grant" / "confirm send" / "cancel" for a pending outgoing message approval
       if (!fileAttachment && pendingMessageApprovalRef.current) {
         if (isMessageApprovalGrantCommand(rawText)) {
@@ -1037,6 +1839,14 @@ export default function App() {
           if (overridePrompt === undefined) setInputText('');
           setInterimTranscript('');
           const resultText = executePendingMessageApproval(approval);
+          if (
+            approval.strictUnreadLock ||
+            (approval.notificationKey &&
+              selectedUnreadTargetRef.current?.id === approval.notificationKey)
+          ) {
+            selectedUnreadTargetRef.current = null;
+            setSelectedUnreadTarget(null);
+          }
           setMessages((prev) => [
             ...prev,
             { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
@@ -1132,12 +1942,17 @@ export default function App() {
         masterPowerRef.current = false;
       };
 
-      const speakAndAppend = (replyText: string, powerDownAfter = false) => {
+      const speakAndAppend = (
+        replyText: string,
+        powerDownAfter = false,
+        referenceImages?: ReferenceImage[]
+      ) => {
         const assistantMsg: ChatMessage = {
           id: `a-${Date.now()}`,
           role: 'assistant',
           text: replyText,
           timestamp: formatTimestamp(),
+          ...(referenceImages && referenceImages.length > 0 ? { referenceImages } : {}),
         };
         setMessages((prev) => [...prev, assistantMsg]);
 
@@ -1173,6 +1988,7 @@ export default function App() {
           const routed = await routeAutonomousCommand(rawText, {
             hasPendingVoiceDelete: pendingVoiceDeleteRef.current,
             hasPendingSleepAlarm: pendingSleepAlarmRef.current,
+            selectedUnreadTarget: selectedUnreadTargetRef.current,
           });
           if (routed.clearedVerbalDelete) {
             pendingVoiceDeleteRef.current = false;
@@ -1347,7 +2163,7 @@ export default function App() {
             return;
           }
           if (routed.autoReplyRequest) {
-            const { target, senderName, appLabel, messageText } = routed.autoReplyRequest;
+            const { target, senderName, appLabel, messageText, notificationKey, strictUnreadLock } = routed.autoReplyRequest;
             const label = currentSettings.honorific === "ma'am" ? "Ma'am" : 'Sir';
             const lowerApp = appLabel.toLowerCase();
             const isEmail = lowerApp.includes('gmail') || lowerApp.includes('mail') || lowerApp.includes('outlook');
@@ -1409,8 +2225,8 @@ export default function App() {
               generatedReply = localSmartReply;
             }
 
-            // NEVER auto-reply to group chats unless the user explicitly named that group
-            if (!target.trim() && isLikelyGroupChatName(senderName)) {
+            // NEVER auto-reply to group chats unless the user explicitly named that group or tapped it directly
+            if (!strictUnreadLock && !target.trim() && isLikelyGroupChatName(senderName)) {
               speakAndAppend(
                 `Skipped auto-reply to group chat "${senderName}", ${label}. Name the group explicitly if you want me to draft a message for it.`
               );
@@ -1423,7 +2239,9 @@ export default function App() {
               recipient: senderName || target || 'Recent Sender',
               message: generatedReply,
               type: 'reply',
+              notificationKey,
               replyTarget: target,
+              strictUnreadLock,
             };
             pendingMessageApprovalRef.current = approval;
             setPendingMessageApproval(approval);
@@ -1475,15 +2293,19 @@ export default function App() {
           ? `${rawText}\n\n[Live device context]\n${combinedContext}`
           : rawText;
 
-        const replyText = await sendAssistantMessage({
-          settings: currentSettings,
-          history: historySnapshot,
-          prompt: enrichedPrompt,
-          attachment: fileAttachment ?? undefined,
-        });
+        const imageTopic = !fileAttachment ? parseImageSearchQuery(rawText) : null;
+        const [replyText, referenceImages] = await Promise.all([
+          sendAssistantMessage({
+            settings: currentSettings,
+            history: historySnapshot,
+            prompt: enrichedPrompt,
+            attachment: fileAttachment ?? undefined,
+          }),
+          imageTopic ? searchWikimediaReferenceImages(imageTopic) : Promise.resolve<ReferenceImage[]>([]),
+        ]);
 
         extractAndRememberEntities(replyText);
-        speakAndAppend(replyText);
+        speakAndAppend(replyText, false, referenceImages);
       } catch (err) {
         // Never emit raw cloud error bubbles if a local action plan already handled the user's command
         if (localActionHandled) {
@@ -1558,7 +2380,7 @@ export default function App() {
         setSending(false);
       }
     },
-    [attachedFile, endEarpieceCall, inputText, scheduleLiveCallRelisten, sending]
+    [attachedFile, clearQuizRelistenTimer, endEarpieceCall, handleBusDiscovery, handleFoodDiscovery, handleTrainDiscovery, inputText, scheduleLiveCallRelisten, sending, startQuizSession]
   );
 
   const handleConfirmPending = useCallback(() => {
@@ -1609,6 +2431,14 @@ export default function App() {
     pendingMessageApprovalRef.current = null;
     setPendingMessageApproval(null);
     const outcome = executePendingMessageApproval(current);
+    if (
+      current.strictUnreadLock ||
+      (current.notificationKey &&
+        selectedUnreadTargetRef.current?.id === current.notificationKey)
+    ) {
+      selectedUnreadTargetRef.current = null;
+      setSelectedUnreadTarget(null);
+    }
     setMessages((prev) => [
       ...prev,
       {
@@ -2291,9 +3121,79 @@ export default function App() {
                       )
                     )}
 
-                    <p className="text-[13.5px] leading-relaxed text-slate-100 sm:text-sm">
-                      {msg.text}
-                    </p>
+                    <RichMessageContent
+                      messageId={msg.id}
+                      text={msg.text}
+                      isAssistant={isAssistant}
+                      referenceImages={msg.referenceImages}
+                      onZoomImage={(image) =>
+                        setZoomPreview({
+                          kind: 'image',
+                          src: image.fullUrl || image.thumbnailUrl,
+                          title: image.title,
+                          fullUrl: image.fullUrl,
+                        })
+                      }
+                      onZoomSvg={(svgMarkup, title) =>
+                        setZoomPreview({
+                          kind: 'svg',
+                          src: svgMarkup,
+                          title: title || 'Flowchart / Diagram',
+                        })
+                      }
+                    />
+
+                    {isAssistant && msg.quiz && (
+                      <QuizCard
+                        quizId={msg.id}
+                        quiz={msg.quiz}
+                        isActive={activeQuizId === msg.id}
+                        onSpeak={speakQuizLine}
+                        onRegisterHandle={handleQuizRegisterHandle}
+                        onComplete={handleQuizComplete}
+                        onStop={handleQuizStop}
+                      />
+                    )}
+
+                    {isAssistant && msg.discovery && (
+                      <DiscoveryCards
+                        discovery={msg.discovery}
+                        onSelectBusMode={(mode) => {
+                          const origin = msg.discovery?.origin || pendingBusRouteRef.current?.origin || 'Chennai';
+                          const destination = msg.discovery?.destination || pendingBusRouteRef.current?.destination || 'Bangalore';
+                          pendingBusRouteRef.current = null;
+                          void handleBusDiscovery(origin, destination, mode);
+                        }}
+                      />
+                    )}
+
+                    {isAssistant && !msg.quiz && isDetailedAnswer(msg.text, msg.referenceImages) && (
+                      <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-white/10 pt-2.5">
+                        <button
+                          type="button"
+                          disabled={quizGenerating || sending}
+                          onClick={() => void startQuizSession({ sourceContext: msg.text })}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-300/35 bg-sky-400/10 px-3 py-1.5 text-[11px] font-semibold tracking-[0.06em] text-sky-100 transition-colors hover:border-sky-300/70 hover:bg-sky-400/20 disabled:cursor-wait disabled:opacity-60"
+                        >
+                          <Target className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
+                          Quiz Me
+                        </button>
+                        <button
+                          type="button"
+                          disabled={exportingPdfId === msg.id}
+                          onClick={async () => {
+                            setExportingPdfId(msg.id);
+                            const res = await exportMessageToPdf(msg);
+                            setExportingPdfId(null);
+                            showNotice(res.message);
+                          }}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-300/35 bg-cyan-400/10 px-3 py-1.5 text-[11px] font-semibold tracking-[0.06em] text-cyan-100 transition-colors hover:border-cyan-300/70 hover:bg-cyan-400/20 disabled:cursor-wait disabled:opacity-60"
+                        >
+                          <FileDown className="h-3.5 w-3.5 text-cyan-300" aria-hidden="true" />
+                          {exportingPdfId === msg.id ? 'Exporting PDF…' : 'Save / Share PDF'}
+                        </button>
+                      </div>
+                    )}
 
                     {msg.unreadAppGroups && msg.unreadAppGroups.length > 0 && (
                       <div className="mt-3 space-y-2.5">
@@ -2356,27 +3256,58 @@ export default function App() {
                                 </button>
                               </div>
                               <ul className="max-h-56 space-y-2 overflow-y-auto pr-1">
-                                {activeGroup.messages.map((item) => (
-                                  <li
-                                    key={item.id}
-                                    className="rounded-lg border border-white/8 bg-[#0D131C]/90 px-3 py-2 text-xs leading-relaxed"
-                                  >
-                                    <div className="flex items-baseline justify-between gap-2">
-                                      <span className="truncate font-semibold text-cyan-100">
-                                        {item.sender}
-                                      </span>
-                                      {item.time && (
-                                        <span
-                                          className="shrink-0 text-[10px] text-slate-500 tabular-nums"
-                                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
-                                        >
-                                          {item.time}
-                                        </span>
-                                      )}
-                                    </div>
-                                    <p className="mt-0.5 text-slate-200">{item.text}</p>
-                                  </li>
-                                ))}
+                                {activeGroup.messages.map((item) => {
+                                  const isSelected = selectedUnreadTarget?.id === item.id;
+                                  return (
+                                    <li key={item.id}>
+                                      <button
+                                        type="button"
+                                        aria-pressed={isSelected}
+                                        onClick={() => {
+                                          if (isSelected) {
+                                            selectedUnreadTargetRef.current = null;
+                                            setSelectedUnreadTarget(null);
+                                          } else {
+                                            const nextTarget: SelectedUnreadTarget = {
+                                              id: item.id,
+                                              appLabel: activeGroup.appLabel,
+                                              packageName: activeGroup.packageName,
+                                              sender: item.sender,
+                                              text: item.text,
+                                            };
+                                            selectedUnreadTargetRef.current = nextTarget;
+                                            setSelectedUnreadTarget(nextTarget);
+                                          }
+                                        }}
+                                        className={`w-full cursor-pointer rounded-lg border px-3 py-2 text-left text-xs leading-relaxed transition-all ${
+                                          isSelected
+                                            ? 'border-cyan-300/85 bg-cyan-400/18 shadow-[0_0_16px_rgba(34,211,238,0.28)]'
+                                            : 'border-white/8 bg-[#0D131C]/90 hover:border-cyan-300/45 hover:bg-[#101A28]'
+                                        }`}
+                                      >
+                                        <div className="flex items-baseline justify-between gap-2">
+                                          <span className="truncate font-semibold text-cyan-100">
+                                            {item.sender}
+                                          </span>
+                                          {item.time && (
+                                            <span
+                                              className="shrink-0 text-[10px] text-slate-500 tabular-nums"
+                                              style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                                            >
+                                              {item.time}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <p className="mt-0.5 text-slate-200">{item.text}</p>
+                                        {isSelected && (
+                                          <div className="mt-1.5 inline-flex items-center gap-1.5 rounded-md border border-cyan-300/45 bg-cyan-400/15 px-2 py-0.5 text-[10px] font-semibold tracking-[0.06em] text-cyan-100">
+                                            Selected for reply: {item.sender}
+                                          </div>
+                                        )}
+                                      </button>
+                                    </li>
+                                  );
+                                })}
                               </ul>
                             </div>
                           );
@@ -2466,6 +3397,25 @@ export default function App() {
             )}
 
             {/* Mandatory "Grant & Send" Holographic Approval Card for ALL outgoing messages */}
+            {selectedUnreadTarget && !pendingMessageApproval && (
+              <div className="pointer-events-auto flex items-center justify-between gap-3 rounded-xl border border-cyan-300/45 bg-[#07131A]/92 px-3.5 py-2 text-xs shadow-[0_8px_24px_rgba(0,0,0,0.65),0_0_16px_rgba(34,211,238,0.16)] backdrop-blur-md">
+                <span className="truncate font-medium text-cyan-100">
+                  Selected for reply: <strong className="text-white">{selectedUnreadTarget.sender}</strong>{' '}
+                  <span className="text-slate-400">({selectedUnreadTarget.appLabel})</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    selectedUnreadTargetRef.current = null;
+                    setSelectedUnreadTarget(null);
+                  }}
+                  className="shrink-0 cursor-pointer text-[10px] font-semibold tracking-[0.12em] text-slate-400 uppercase hover:text-white"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
+
             {pendingMessageApproval && (
               <div
                 role="alertdialog"
@@ -2749,6 +3699,20 @@ export default function App() {
               <button
                 type="button"
                 disabled={!masterPowerOn}
+                onClick={() => {
+                  setVisionScannerMode('explain');
+                  setVisionScannerOpen(true);
+                }}
+                aria-label="Open Vision Scan camera"
+                title="Vision Scan — Identify or scan notes"
+                className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full text-cyan-200 transition-colors hover:bg-cyan-400/15 hover:text-cyan-100 disabled:cursor-not-allowed disabled:opacity-30"
+              >
+                <ScanEye className="h-4.5 w-4.5" />
+              </button>
+
+              <button
+                type="button"
+                disabled={!masterPowerOn}
                 onClick={() => void handleToggleMic()}
                 aria-pressed={status === 'LISTENING'}
                 aria-label={status === 'LISTENING' ? 'Stop listening' : 'Start voice input'}
@@ -2860,6 +3824,76 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {zoomPreview && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={zoomPreview.title}
+          onClick={() => setZoomPreview(null)}
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/92 p-4 backdrop-blur-md"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-cyan-300/35 bg-[#071019] shadow-[0_0_48px_rgba(34,211,238,0.18)]"
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
+              <p className="truncate text-xs font-semibold tracking-[0.08em] text-cyan-100">
+                {zoomPreview.title}
+              </p>
+              <div className="flex items-center gap-2">
+                {zoomPreview.kind === 'image' && zoomPreview.fullUrl && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = zoomPreview.fullUrl!;
+                      if (window.AndroidBridge?.openExternalUrl) {
+                        window.AndroidBridge.openExternalUrl(url);
+                      } else {
+                        window.open(url, '_blank', 'noopener,noreferrer');
+                      }
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-300/30 bg-cyan-400/10 px-2.5 py-1 text-[11px] font-medium text-cyan-100 transition-colors hover:bg-cyan-400/20"
+                  >
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    Open Full
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setZoomPreview(null)}
+                  aria-label="Close preview"
+                  className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-200 transition-colors hover:bg-white/15"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-1 items-center justify-center overflow-auto bg-[#050B12] p-4">
+              {zoomPreview.kind === 'image' ? (
+                <img
+                  src={zoomPreview.src}
+                  alt={zoomPreview.title}
+                  className="max-h-[76vh] w-auto rounded-lg object-contain"
+                />
+              ) : (
+                <div
+                  className="w-full overflow-auto [&_svg]:mx-auto [&_svg]:h-auto [&_svg]:min-w-[320px] [&_svg]:max-w-full"
+                  dangerouslySetInnerHTML={{ __html: zoomPreview.src }}
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <VisionScannerModal
+        open={visionScannerOpen}
+        initialMode={visionScannerMode}
+        onClose={() => setVisionScannerOpen(false)}
+        onCapture={(dataUrl, mode) => void handleVisionCaptured(dataUrl, mode)}
+      />
     </div>
   );
 }
