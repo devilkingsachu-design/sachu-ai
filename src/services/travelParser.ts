@@ -145,22 +145,27 @@ export function parseTravelCommand(
 
   const mentionsTrain = /\b(train|trains|rail|irctc|ixigo)\b/i.test(lower);
   const mentionsBus = /\b(bus|buses|redbus|abhibus|sleeper\s+bus|volvo)\b/i.test(lower);
+  // Never auto-launch redBus or ixigo — handled in-app via interactive cards
+  if (mentionsTrain || mentionsBus) {
+    return null;
+  }
+
   const mentionsBike = /\b(bike|rapido|moto|two[\s-]*wheeler|scooter)\b/i.test(lower);
   const mentionsCab = /\b(cab|taxi|uber|auto|rickshaw|ride)\b/i.test(lower);
 
   const hasBookingIntent = /\b(book|reserve|find|search|check|get\s+(?:me\s+)?(?:a|an)?|need\s+(?:a|an)?|take\s+(?:a|an)?)\b/i.test(
     lower
   );
-  if (!(mentionsTrain || mentionsBus || mentionsBike || mentionsCab)) {
+  if (!(mentionsBike || mentionsCab)) {
     return null;
   }
   if (!hasBookingIntent && !/\b(to|from)\s+[a-z]/i.test(lower)) {
     return null;
   }
 
-  let mode: TravelMode = 'bus';
-  let preferredPackage = 'in.redbus.android';
-  let appLabel = 'redBus';
+  let mode: TravelMode = 'cab';
+  let preferredPackage = 'com.ubercab';
+  let appLabel = 'Uber';
 
   if (mentionsTrain) {
     mode = 'train';

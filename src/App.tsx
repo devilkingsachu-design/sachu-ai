@@ -1231,17 +1231,22 @@ export default function App() {
     [scheduleLiveCallRelisten, sending, showNotice]
   );
 
-  const getUserLocationString = (): string => {
+  const getUserLocationData = (): { area: string; lat?: number; lng?: number } => {
     try {
-      const jsonStr = window.AndroidBridge?.getCurrentLocation?.();
+      const jsonStr = window.AndroidBridge?.getLiveLocationJson?.() || window.AndroidBridge?.getCurrentLocation?.();
       if (jsonStr) {
         const parsed = JSON.parse(jsonStr);
-        if (parsed?.locality) return parsed.locality;
+        const area = parsed?.area || parsed?.locality || 'Ongur, Tindivanam Taluk, Tamil Nadu';
+        return {
+          area,
+          lat: typeof parsed?.lat === 'number' ? parsed.lat : undefined,
+          lng: typeof parsed?.lng === 'number' ? parsed.lng : undefined,
+        };
       }
     } catch {
       // ignore
     }
-    return 'Chennai, Tamil Nadu';
+    return { area: 'Ongur, Tindivanam Taluk, Tamil Nadu' };
   };
 
   const handleFoodDiscovery = useCallback(
@@ -1254,8 +1259,12 @@ export default function App() {
       }
       if (sending) return;
 
-      const locationStr = getUserLocationString();
-      const userPrompt = `Find real nearby restaurants serving "${dishQuery}" around ${locationStr}. Return JSON array in <SACHU_JSON>: [{"name": "Restaurant Name", "dish": "Chicken Biryani", "priceInr": 180, "distanceKm": 1.5, "rating": "4.3"}]`;
+      const locData = getUserLocationData();
+      const locationLabel =
+        locData.lat && locData.lng
+          ? `${locData.area} (${locData.lat.toFixed(4)}, ${locData.lng.toFixed(4)})`
+          : locData.area;
+      const userPrompt = `Find real nearby restaurants and food joints serving "${dishQuery}" near ${locationLabel} (within 5-10 km of live coordinates/area). Return JSON array in <SACHU_JSON>: [{"name": "Restaurant Name", "dish": "${dishQuery}", "priceInr": 180, "distanceKm": 1.2, "rating": "4.3"}]`;
       const schemaDesc = 'Array of objects with name (string), dish (string), priceInr (number), distanceKm (number), rating (string).';
 
       setSending(true);
@@ -1277,8 +1286,8 @@ export default function App() {
 
         const replyText =
           validItems.length > 0
-            ? `Found ${validItems.length} nearby spots for ${dishQuery} around ${locationStr}, ${formatHonorificLabel(currentSettings.honorific)}. Tap any card to open Swiggy or Zomato.`
-            : `Could not find live restaurant listings for ${dishQuery} near ${locationStr}, ${formatHonorificLabel(currentSettings.honorific)}.`;
+            ? `Found ${validItems.length} nearby spots for ${dishQuery} near ${locData.area}, ${formatHonorificLabel(currentSettings.honorific)}. Tap any card to open Swiggy or Zomato.`
+            : `Could not find live restaurant listings for ${dishQuery} near ${locData.area}, ${formatHonorificLabel(currentSettings.honorific)}.`;
 
         setMessages((prev) => [
           ...prev,
@@ -1289,7 +1298,7 @@ export default function App() {
             timestamp: formatTimestamp(),
             discovery: {
               type: 'food',
-              title: `Restaurants for ${dishQuery} (${locationStr})`,
+              title: `Spots for ${dishQuery} (${locData.area})`,
               foodItems: validItems,
             },
           },

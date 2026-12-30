@@ -838,7 +838,11 @@ export const STUDY_EXPLANATION_INSTRUCTION = `
   - Use Markdown headings (\`##\`, \`###\`), concise bulleted key takeaways, **bold key terms**, and Markdown tables when comparing items.
   - Whenever explaining a process, cycle, pathway, mechanism, anatomy hierarchy, algorithm, or workflow—or when the user asks for a diagram/flowchart—include ONE valid \`\`\`mermaid\`\`\` code block (prefer \`flowchart TD\` or \`flowchart LR\`, simple alphanumeric node IDs, and quoted short labels).
   - Keep every label concise and avoid special HTML tags inside Mermaid blocks.
-  - For quick confirmations, greetings, device commands, or short casual replies, stay brief and natural without adding headings or diagrams.`;
+  - For quick confirmations, greetings, device commands, or short casual replies, stay brief and natural without adding headings or diagrams.
+
+### Strict Ordering & Transport Checkout Policy
+- Sachu AI must NEVER claim "Order confirmed", "Transaction complete", or "Ticket booked" in text.
+- Always instruct the user to tap a shop or transport card to complete checkout in the respective app (e.g. Swiggy, Zomato, RedBus, TNSTC, or Ixigo).`;
 
 const IMAGE_REQUEST_REGEX =
   /\b(?:show|find|fetch|display|give|send|get)\s+(?:me\s+)?(?:an?\s+|some\s+|the\s+)?(?:reference\s+)?(?:images?|photos?|pictures?|pics?|diagrams?|illustrations?|charts?|anatomy\s+diagram|x-?ray|sketch)\s+(?:of|for|about|showing)\s+([^?.!,\n]+)/i;

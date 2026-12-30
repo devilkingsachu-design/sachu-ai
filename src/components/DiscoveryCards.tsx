@@ -49,19 +49,21 @@ export function DiscoveryCards({ discovery, onSelectBusMode }: DiscoveryCardsPro
 
   const handleOpenSwiggy = (item: FoodCardItem) => {
     const query = encodeURIComponent(item.name + ' ' + item.dish);
+    const url = `https://www.swiggy.com/search?query=${query}`;
     if (window.AndroidBridge?.openExternalUrl) {
-      window.AndroidBridge.openExternalUrl('https://swiggy.com' + query);
+      window.AndroidBridge.openExternalUrl(url);
     } else {
-      window.open(`https://www.swiggy.com/search?query=${query}`, '_blank', 'noopener,noreferrer');
+      window.open(url, '_blank', 'noopener,noreferrer');
     }
   };
 
   const handleOpenZomato = (item: FoodCardItem) => {
     const query = encodeURIComponent(item.name + ' ' + item.dish);
+    const url = `https://www.zomato.com/search?q=${query}`;
     if (window.AndroidBridge?.openExternalUrl) {
-      window.AndroidBridge.openExternalUrl('https://zomato.com' + query);
+      window.AndroidBridge.openExternalUrl(url);
     } else {
-      window.open(`https://www.zomato.com/search?q=${query}`, '_blank', 'noopener,noreferrer');
+      window.open(url, '_blank', 'noopener,noreferrer');
     }
   };
 

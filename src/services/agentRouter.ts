@@ -2037,9 +2037,9 @@ export async function routeAutonomousCommand(
     };
   }
 
-  // 0a4. Autonomous Food & Shopping Order Agent (Swiggy, Zomato, Amazon, Flipkart)
+  // 0a4. Autonomous Shopping Order Agent (Amazon, Flipkart — food uses in-app discovery cards)
   const parsedOrder = parseOrderCommand(input);
-  if (parsedOrder) {
+  if (parsedOrder && parsedOrder.resolvedPlatform !== 'swiggy' && parsedOrder.resolvedPlatform !== 'zomato') {
     saveSessionEntities({ lastItemQuery: parsedOrder.itemQuery });
     return {
       handled: true,
@@ -2047,9 +2047,9 @@ export async function routeAutonomousCommand(
     };
   }
 
-  // 0a4b. Bus, Train & Cab/Bike Booking Agent (`BOOK_TRAVEL_OR_RIDE`)
+  // 0a4b. Cab/Bike Booking Agent (`BOOK_TRAVEL_OR_RIDE` — bus/train use in-app discovery cards)
   const parsedTravel = parseTravelCommand(input);
-  if (parsedTravel) {
+  if (parsedTravel && parsedTravel.mode !== 'bus' && parsedTravel.mode !== 'train') {
     return {
       handled: true,
       relayPlan: buildTravelBookingPlan(parsedTravel, getStoredHonorific()),
@@ -2921,6 +2921,15 @@ export function parseSpokenQuizAnswer(
   return bestScore >= 0.5 ? bestIdx : null;
 }
 
+function cleanStopName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\b(?:find|search|show|get|book|by|in|on|via)?\s*(?:bus|train)s?\b.*$/i, '')
+    .replace(/\b(?:today|tomorrow|now|please|right now|asap|any)\b.*$/i, '')
+    .replace(/[,:;.\s!?-]+$/, '')
+    .trim();
+}
+
 export function parseFoodDiscoveryIntent(rawInput: string): string | null {
   const cleaned = rawInput
     .trim()
@@ -2938,7 +2947,22 @@ export function parseFoodDiscoveryIntent(rawInput: string): string | null {
       cleaned
     )
   ) {
-    return 'all items / biryani / meals';
+    return 'biryani / meals / popular food';
+  }
+
+  // Matches "order biryani", "order some pizza", "find biryani nearby", "buy food"
+  const orderFoodMatch = cleaned.match(
+    /^(?:order|buy|get|find|search|show)\s+(?:me\s+)?(?:some\s+|good\s+)?(.+?)(?:\s+(?:from|on|via)\s+(?:swiggy|zomato))?(?:\s+(?:nearby|near\s+me|around\s+here|close\s+by))?$/i
+  );
+  if (orderFoodMatch?.[1]) {
+    const item = orderFoodMatch[1].trim();
+    if (
+      /\b(biryani|briyani|pizza|burger|dosa|idli|vada|food|meal|meals|lunch|dinner|breakfast|noodles|rice|chicken|mutton|paneer|curry|thali|sandwich|shawarma|tandoori|snack|cake|coffee|tea)\b/i.test(
+        item
+      )
+    ) {
+      return item;
+    }
   }
 
   const match = cleaned.match(
@@ -2973,22 +2997,50 @@ export function parseBusDiscoveryIntent(rawInput: string): { origin: string; des
 
   if (!cleaned) return null;
 
-  const match = cleaned.match(
-    /^(?:find|search|show|get|book)\s+(?:me\s+)?(?:a\s+)?bus\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i
+  // Pattern 1: "I want to go [from] X to Y [find] bus" / "going [from] X to Y by bus"
+  const travelPattern = cleaned.match(
+    /\b(?:want\s+to\s+go|going|travel|reach|traveling)\s+(?:from\s+)?(.+?)\s+to\s+(.+?)(?:\s+(?:find|by|in|on|via)?\s*bus\b.*|\s+bus\b.*|$)/i
   );
-  if (match?.[1] && match?.[2]) {
-    return {
-      origin: match[1].trim(),
-      destination: match[2].trim(),
-    };
+  if (travelPattern?.[1] && travelPattern?.[2]) {
+    const origin = cleanStopName(travelPattern[1]);
+    const destination = cleanStopName(travelPattern[2]);
+    if (origin && destination) {
+      return { origin, destination };
+    }
   }
 
-  const matchShort = cleaned.match(/^bus\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i);
+  // Pattern 2: "find/search/show/get/book bus [from] X to Y"
+  const match = cleaned.match(
+    /^(?:find|search|show|get|book|check|view)\s+(?:me\s+)?(?:a\s+)?bus(?:es)?\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i
+  );
+  if (match?.[1] && match?.[2]) {
+    const origin = cleanStopName(match[1]);
+    const destination = cleanStopName(match[2]);
+    if (origin && destination) {
+      return { origin, destination };
+    }
+  }
+
+  // Pattern 3: "bus [from] X to Y"
+  const matchShort = cleaned.match(/^bus(?:es)?\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i);
   if (matchShort?.[1] && matchShort?.[2]) {
-    return {
-      origin: matchShort[1].trim(),
-      destination: matchShort[2].trim(),
-    };
+    const origin = cleanStopName(matchShort[1]);
+    const destination = cleanStopName(matchShort[2]);
+    if (origin && destination) {
+      return { origin, destination };
+    }
+  }
+
+  // Pattern 4: "X to Y bus" / "find X to Y bus"
+  const matchTrailing = cleaned.match(
+    /^(?:find|search|show|get|book)?\s*(.+?)\s+to\s+(.+?)\s+bus(?:es)?\b.*$/i
+  );
+  if (matchTrailing?.[1] && matchTrailing?.[2]) {
+    const origin = cleanStopName(matchTrailing[1]);
+    const destination = cleanStopName(matchTrailing[2]);
+    if (origin && destination) {
+      return { origin, destination };
+    }
   }
 
   return null;
@@ -3005,22 +3057,50 @@ export function parseTrainDiscoveryIntent(rawInput: string): { originStation: st
 
   if (!cleaned) return null;
 
-  const match = cleaned.match(
-    /^(?:find|search|show|get|book)\s+(?:me\s+)?(?:a\s+)?train\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i
+  // Pattern 1: "I want to go [from] X to Y [find] train" / "going [from] X to Y by train"
+  const travelPattern = cleaned.match(
+    /\b(?:want\s+to\s+go|going|travel|reach|traveling)\s+(?:from\s+)?(.+?)\s+to\s+(.+?)(?:\s+(?:find|by|in|on|via)?\s*train\b.*|\s+train\b.*|$)/i
   );
-  if (match?.[1] && match?.[2]) {
-    return {
-      originStation: match[1].trim(),
-      destinationStation: match[2].trim(),
-    };
+  if (travelPattern?.[1] && travelPattern?.[2]) {
+    const originStation = cleanStopName(travelPattern[1]);
+    const destinationStation = cleanStopName(travelPattern[2]);
+    if (originStation && destinationStation) {
+      return { originStation, destinationStation };
+    }
   }
 
-  const matchShort = cleaned.match(/^train\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i);
+  // Pattern 2: "find/search/show/get/book train [from] X to Y"
+  const match = cleaned.match(
+    /^(?:find|search|show|get|book|check|view)\s+(?:me\s+)?(?:a\s+)?train(?:s)?\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i
+  );
+  if (match?.[1] && match?.[2]) {
+    const originStation = cleanStopName(match[1]);
+    const destinationStation = cleanStopName(match[2]);
+    if (originStation && destinationStation) {
+      return { originStation, destinationStation };
+    }
+  }
+
+  // Pattern 3: "train [from] X to Y"
+  const matchShort = cleaned.match(/^train(?:s)?\s+(?:from\s+)?(.+?)\s+to\s+(.+)$/i);
   if (matchShort?.[1] && matchShort?.[2]) {
-    return {
-      originStation: matchShort[1].trim(),
-      destinationStation: matchShort[2].trim(),
-    };
+    const originStation = cleanStopName(matchShort[1]);
+    const destinationStation = cleanStopName(matchShort[2]);
+    if (originStation && destinationStation) {
+      return { originStation, destinationStation };
+    }
+  }
+
+  // Pattern 4: "X to Y train"
+  const matchTrailing = cleaned.match(
+    /^(?:find|search|show|get|book)?\s*(.+?)\s+to\s+(.+?)\s+train(?:s)?\b.*$/i
+  );
+  if (matchTrailing?.[1] && matchTrailing?.[2]) {
+    const originStation = cleanStopName(matchTrailing[1]);
+    const destinationStation = cleanStopName(matchTrailing[2]);
+    if (originStation && destinationStation) {
+      return { originStation, destinationStation };
+    }
   }
 
   return null;

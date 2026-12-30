@@ -23,6 +23,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.hardware.camera2.CameraManager
 import android.location.Geocoder
+import android.location.Location
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
@@ -1126,41 +1127,62 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
-    fun getCurrentLocation(): String {
+    fun getLiveLocationJson(): String {
         return try {
             val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-            val loc = if (lm != null && (hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) || hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION))) {
-                lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-            } else {
-                null
+            var bestLoc: Location? = null
+
+            if (lm != null && (hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) || hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION))) {
+                val gpsLoc = try { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) } catch (_: Exception) { null }
+                val netLoc = try { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) } catch (_: Exception) { null }
+                val passLoc = try { lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER) } catch (_: Exception) { null }
+
+                val candidates = listOfNotNull(gpsLoc, netLoc, passLoc)
+                if (candidates.isNotEmpty()) {
+                    bestLoc = candidates.maxByOrNull { it.time }
+                }
             }
-            val lat = loc?.latitude ?: 13.0827
-            val lng = loc?.longitude ?: 80.2707
-            val locality = if (loc != null) {
+
+            val lat = bestLoc?.latitude ?: 12.2612
+            val lng = bestLoc?.longitude ?: 79.6517
+            val area = if (bestLoc != null) {
                 try {
                     val gcd = Geocoder(context, java.util.Locale.getDefault())
                     val adds = gcd.getFromLocation(lat, lng, 1)
                     if (!adds.isNullOrEmpty()) {
                         val add = adds[0]
-                        listOfNotNull(add.locality, add.subAdminArea, add.adminArea).joinToString(", ")
+                        val parts = listOfNotNull(
+                            add.subLocality,
+                            add.locality,
+                            add.subAdminArea,
+                            add.adminArea
+                        ).filter { it.isNotBlank() }.distinct()
+                        if (parts.isNotEmpty()) parts.joinToString(", ") else "Ongur, Tindivanam Taluk, Tamil Nadu"
                     } else {
-                        "Chennai, Tamil Nadu"
+                        "Ongur, Tindivanam Taluk, Tamil Nadu"
                     }
                 } catch (_: Exception) {
-                    "Chennai, Tamil Nadu"
+                    "Ongur, Tindivanam Taluk, Tamil Nadu"
                 }
             } else {
-                "Chennai, Tamil Nadu"
+                "Ongur, Tindivanam Taluk, Tamil Nadu"
             }
+
             JSONObject().apply {
-                put("locality", locality.ifEmpty { "Chennai, Tamil Nadu" })
                 put("lat", lat)
                 put("lng", lng)
+                put("area", area)
+                put("locality", area)
+                put("accuracy", bestLoc?.accuracy ?: 0f)
+                put("time", bestLoc?.time ?: System.currentTimeMillis())
             }.toString()
         } catch (e: Exception) {
-            """{"locality":"Chennai, Tamil Nadu","lat":13.0827,"lng":80.2707}"""
+            """{"lat":12.2612,"lng":79.6517,"area":"Ongur, Tindivanam Taluk, Tamil Nadu","locality":"Ongur, Tindivanam Taluk, Tamil Nadu"}"""
         }
     }
+
+    @JavascriptInterface
+    fun getCurrentLocation(): String = getLiveLocationJson()
 
     @JavascriptInterface
     fun saveAndSharePdf(fileName: String, base64Data: String): String {

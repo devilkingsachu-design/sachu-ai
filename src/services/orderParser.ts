@@ -98,6 +98,11 @@ export function parseOrderCommand(rawInput: string): ParsedOrderCommand | null {
   if (!itemQuery) return null;
 
   const resolvedPlatform = resolveConcretePlatform(preferredPlatform, itemQuery, verb);
+  // Food items must never auto-launch Swiggy/Zomato — handled via in-app Discovery Cards
+  if (resolvedPlatform === 'swiggy' || resolvedPlatform === 'zomato') {
+    return null;
+  }
+
   return {
     itemQuery,
     preferredPlatform,

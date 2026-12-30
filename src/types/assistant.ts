@@ -402,6 +402,7 @@ export interface AndroidBridgeAPI {
   // Offline-capable telemetry, connectivity & native speech recognition
   isNetworkAvailable?: () => boolean;
   getCurrentLocation?: () => string;
+  getLiveLocationJson?: () => string;
   isDeviceLocked?: () => boolean;
   isMasterPowerOn?: () => boolean;
   setMasterPower?: (enabled: boolean) => boolean;
