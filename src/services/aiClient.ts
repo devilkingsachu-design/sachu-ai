@@ -81,19 +81,16 @@ export function isCloudBusyOrUnavailableError(err: unknown): boolean {
  * Zero default API keys are ever hardcoded or bundled.
  */
 /**
- * Returns the active Gemini API key strictly from user-owned storage first
- * (`sachu_user_gemini_api_key`), falling back to `import.meta.env.VITE_GEMINI_API_KEY`
- * only if present.
+ * Reads the built-in Gemini API key directly from VITE_GEMINI_API_KEY or
+ * process.env.GEMINI_API_KEY on startup.
  */
-export function getActiveGeminiApiKey(): string {
-  try {
-    const userKey = (localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ?? '').trim();
-    if (userKey) return userKey;
-  } catch {
-    // ignore storage access issues
+function getEnvGeminiApiKey(): string {
+  const viteKey = String(import.meta.env?.VITE_GEMINI_API_KEY ?? '').trim();
+  if (viteKey) return viteKey;
+  if (typeof process !== 'undefined' && process.env?.GEMINI_API_KEY) {
+    return String(process.env.GEMINI_API_KEY).trim();
   }
-  const envKey = String(import.meta.env?.VITE_GEMINI_API_KEY ?? '').trim();
-  return envKey;
+  return '';
 }
 
 export function syncCurrentVoiceConfig(settings: Pick<StoredSettings, 'elevenLabsApiKey' | 'honorific'>): void {
@@ -104,14 +101,19 @@ export function syncCurrentVoiceConfig(settings: Pick<StoredSettings, 'elevenLab
     const label = formatHonorificLabel(honorific);
     window.AndroidBridge?.setHonorific?.(label);
     window.AndroidBridge?.syncVoiceConfig?.(apiKey, voiceId, label);
-    window.AndroidBridge?.syncGeminiApiKey?.(getActiveGeminiApiKey());
+    const geminiKey =
+      getEnvGeminiApiKey() ||
+      (localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ?? '').trim();
+    window.AndroidBridge?.syncGeminiApiKey?.(geminiKey);
   } catch {
     // ignore bridge sync errors outside APK
   }
 }
 
 export function loadStoredSettings(): StoredSettings {
-  const geminiKey = getActiveGeminiApiKey();
+  const geminiKey =
+    getEnvGeminiApiKey() ||
+    (localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ?? '').trim();
   const openRouterKey = (localStorage.getItem(STORAGE_KEYS.OPENROUTER_API_KEY) ?? '').trim();
   const elevenLabsApiKey = (localStorage.getItem(STORAGE_KEYS.ELEVENLABS_API_KEY) ?? '').trim();
   const rawProvider = localStorage.getItem(STORAGE_KEYS.PRIMARY_PROVIDER);
@@ -176,15 +178,10 @@ export function loadStoredSettings(): StoredSettings {
 export function saveStoredSettings(next: Partial<StoredSettings>): void {
   if (next.geminiKey !== undefined) {
     const val = next.geminiKey.trim();
-    if (val) {
-      localStorage.setItem(STORAGE_KEYS.GEMINI_API_KEY, val);
-      localStorage.removeItem(STORAGE_KEYS.SKIP_API_ONBOARDING);
-    } else {
-      localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
-      localStorage.removeItem(STORAGE_KEYS.LEGACY_GEMINI_API_KEY);
-    }
+    if (val) localStorage.setItem(STORAGE_KEYS.GEMINI_API_KEY, val);
+    else localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
     try {
-      window.AndroidBridge?.syncGeminiApiKey?.(val);
+      window.AndroidBridge?.syncGeminiApiKey?.(val || getEnvGeminiApiKey());
     } catch {
       // ignore outside APK
     }
@@ -251,7 +248,6 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
 
 export function clearStoredKeys(): void {
   localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
-  localStorage.removeItem(STORAGE_KEYS.LEGACY_GEMINI_API_KEY);
   localStorage.removeItem(STORAGE_KEYS.OPENROUTER_API_KEY);
   localStorage.removeItem(STORAGE_KEYS.ELEVENLABS_API_KEY);
   syncCurrentVoiceConfig({ elevenLabsApiKey: '', honorific: getStoredHonorific() });

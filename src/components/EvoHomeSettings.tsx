@@ -497,9 +497,6 @@ export function EvoHomeSettings({
                     {showGeminiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
                 </div>
-                <p className="mt-1.5 text-[10px] text-slate-500">
-                  Stored locally in sachu_user_gemini_api_key.
-                </p>
               </div>
 
               <div>

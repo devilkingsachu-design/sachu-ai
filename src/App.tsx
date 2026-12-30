@@ -7,10 +7,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
   Camera,
-  ClipboardPaste,
-  ExternalLink,
-  Eye,
-  EyeOff,
   FileText,
   Gamepad2,
   Image as ImageIcon,
@@ -31,12 +27,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import {
-  BRANDING,
-  STORAGE_KEYS,
-  formatHonorificLabel,
-  getGreetingMessage,
-} from './config/branding';
+import { BRANDING, formatHonorificLabel, getGreetingMessage } from './config/branding';
 import { mountEnergyCoreScene, type CoreSceneController } from './core/scene';
 import {
   clearStoredKeys,
@@ -149,25 +140,6 @@ export default function App() {
 
   const [settings, setSettings] = useState<StoredSettings>(() => loadStoredSettings());
   const hasAnyKey = Boolean(settings.geminiKey || settings.openRouterKey);
-  const [skipApiOnboarding, setSkipApiOnboarding] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(STORAGE_KEYS.SKIP_API_ONBOARDING) === 'true';
-    } catch {
-      return false;
-    }
-  });
-  const [showApiOnboarding, setShowApiOnboarding] = useState<boolean>(() => {
-    try {
-      const savedUserKey = (localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ?? '').trim();
-      const skipped = localStorage.getItem(STORAGE_KEYS.SKIP_API_ONBOARDING) === 'true';
-      return !savedUserKey && !skipped;
-    } catch {
-      return false;
-    }
-  });
-  const [onboardingKeyInput, setOnboardingKeyInput] = useState('');
-  const [onboardingShowKey, setOnboardingShowKey] = useState(false);
-  const [onboardingError, setOnboardingError] = useState<string | null>(null);
 
   const [showSettings, setShowSettings] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -176,9 +148,7 @@ export default function App() {
   const [earpieceSpeakerOn, setEarpieceSpeakerOn] = useState(false);
   const [earpieceCallSeconds, setEarpieceCallSeconds] = useState(0);
   const [muted, setMuted] = useState(false);
-  const [status, setStatus] = useState<AssistantStatus>(() =>
-    hasAnyKey || skipApiOnboarding ? 'READY' : 'API KEY REQUIRED'
-  );
+  const [status, setStatus] = useState<AssistantStatus>('READY');
   const [messages, setMessages] = useState<ChatMessage[]>(() => [createGreetingMessage()]);
   const [inputText, setInputText] = useState('');
   const [interimTranscript, setInterimTranscript] = useState('');
@@ -684,18 +654,16 @@ export default function App() {
     }
   }, [messages, interimTranscript, expanded]);
 
-  // Sync status whenever key presence changes while idle (never override SYSTEM OFFLINE)
+  // Sync status whenever master power changes while idle (never override SYSTEM OFFLINE)
   useEffect(() => {
     if (!masterPowerOn) {
       setStatus('SYSTEM OFFLINE');
       return;
     }
-    if (!hasAnyKey && !skipApiOnboarding) {
-      setStatus('API KEY REQUIRED');
-    } else if (status === 'API KEY REQUIRED' || status === 'SYSTEM OFFLINE') {
+    if (status === 'API KEY REQUIRED' || status === 'SYSTEM OFFLINE') {
       setStatus('READY');
     }
-  }, [hasAnyKey, skipApiOnboarding, masterPowerOn, status]);
+  }, [masterPowerOn, status]);
 
   const handleUpdateSettings = useCallback((patch: Partial<StoredSettings>) => {
     saveStoredSettings(patch);
@@ -711,83 +679,6 @@ export default function App() {
       );
     }
   }, []);
-
-  const handlePasteOnboardingKey = useCallback(async () => {
-    try {
-      let pasted = '';
-      if (navigator.clipboard?.readText) {
-        pasted = (await navigator.clipboard.readText()).replace(/\s+/g, '').trim();
-      }
-      if (!pasted && window.AndroidBridge?.getClipboardText) {
-        pasted = (window.AndroidBridge.getClipboardText() || '').replace(/\s+/g, '').trim();
-      }
-      if (pasted) {
-        setOnboardingKeyInput(pasted);
-        setOnboardingError(null);
-      } else {
-        setOnboardingError('Clipboard is empty. Copy your Gemini key first.');
-      }
-    } catch {
-      const nativeClip = (window.AndroidBridge?.getClipboardText?.() || '').replace(/\s+/g, '').trim();
-      if (nativeClip) {
-        setOnboardingKeyInput(nativeClip);
-        setOnboardingError(null);
-      } else {
-        setOnboardingError('Unable to read clipboard. Paste the key manually.');
-      }
-    }
-  }, []);
-
-  const handleSaveNeuralLinkKey = useCallback(
-    (e: React.FormEvent) => {
-      e.preventDefault();
-      const cleanKey = onboardingKeyInput.replace(/\s+/g, '').trim();
-      if (!cleanKey.startsWith('AIza')) {
-        setOnboardingError('Enter a valid Gemini API key starting with "AIza".');
-        return;
-      }
-
-      localStorage.setItem(STORAGE_KEYS.GEMINI_API_KEY, cleanKey);
-      localStorage.removeItem(STORAGE_KEYS.SKIP_API_ONBOARDING);
-      const patch: Partial<StoredSettings> = {
-        provider: 'gemini',
-        geminiKey: cleanKey,
-      };
-      saveStoredSettings(patch);
-      setSettings((prev) => ({ ...prev, ...patch }));
-      setSkipApiOnboarding(false);
-      setOnboardingError(null);
-      setShowApiOnboarding(false);
-      setPreviewInfoNote(null);
-      setMasterPowerOn(true);
-      masterPowerRef.current = true;
-      setStatus('READY');
-      statusRef.current = 'READY';
-
-      // Trigger the existing 1.2s hologram Power-On animation cleanly
-      sceneControllerRef.current?.setMasterPower(false);
-      window.setTimeout(() => {
-        sceneControllerRef.current?.setMasterPower(true);
-      }, 60);
-
-      showNotice(`${BRANDING.ASSISTANT_SHORT_NAME} neural link activated.`);
-    },
-    [onboardingKeyInput, showNotice]
-  );
-
-  const handleSkipApiOnboarding = useCallback(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.SKIP_API_ONBOARDING, 'true');
-    } catch {
-      // ignore storage errors
-    }
-    setSkipApiOnboarding(true);
-    setShowApiOnboarding(false);
-    setOnboardingError(null);
-    setStatus('READY');
-    statusRef.current = 'READY';
-    showNotice('Local Mode active. Add a Gemini key anytime in Settings.');
-  }, [showNotice]);
 
   const handleClearKeys = useCallback(() => {
     if (liveCallTimerRef.current) {
@@ -2899,124 +2790,6 @@ export default function App() {
           onNotice={showNotice}
           onRunDailyBriefing={() => void handleRunDailyBriefing()}
         />
-      )}
-
-      {/* First-Launch ACTIVATE NEURAL LINK Holographic Onboarding Modal */}
-      {!isWallpaperMode && masterPowerOn && showApiOnboarding && !showSettings && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="neural-link-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-5 py-6 backdrop-blur-md"
-        >
-          <div className="w-full max-w-md rounded-2xl border border-cyan-300/25 bg-[#060A11]/82 p-6 shadow-[0_24px_90px_rgba(0,0,0,0.92),0_0_48px_rgba(34,211,238,0.1)] backdrop-blur-2xl sm:p-7">
-            <div className="mb-5 flex items-center gap-3.5">
-              <OrbAvatar size={46} />
-              <div>
-                <h2
-                  id="neural-link-title"
-                  className="text-base font-semibold tracking-[0.2em] text-cyan-100"
-                >
-                  ACTIVATE NEURAL LINK
-                </h2>
-                <p className="mt-0.5 text-xs text-slate-400">
-                  Connect your own free Gemini API key to unlock cloud intelligence.
-                </p>
-              </div>
-            </div>
-
-            <form onSubmit={handleSaveNeuralLinkKey} className="space-y-4">
-              <div>
-                <label
-                  htmlFor="neural-link-api-key"
-                  className="mb-2 block text-[11px] font-medium tracking-[0.16em] text-slate-300"
-                >
-                  GEMINI API KEY
-                </label>
-                <div className="flex items-center gap-2">
-                  <div className="relative flex-1">
-                    <input
-                      id="neural-link-api-key"
-                      type={onboardingShowKey ? 'text' : 'password'}
-                      value={onboardingKeyInput}
-                      onChange={(e) => {
-                        setOnboardingKeyInput(e.target.value);
-                        if (onboardingError) setOnboardingError(null);
-                      }}
-                      placeholder="Paste your Gemini API key (AIza...)"
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="h-12 w-full rounded-xl border border-cyan-200/20 bg-[#03060B]/85 pr-10 pl-4 text-sm text-white placeholder:text-slate-500 focus:border-cyan-300/65 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setOnboardingShowKey((v) => !v)}
-                      aria-label={onboardingShowKey ? 'Hide API key' : 'Show API key'}
-                      className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition-colors hover:text-cyan-100"
-                    >
-                      {onboardingShowKey ? (
-                        <EyeOff className="h-4 w-4" aria-hidden="true" />
-                      ) : (
-                        <Eye className="h-4 w-4" aria-hidden="true" />
-                      )}
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void handlePasteOnboardingKey()}
-                    className="flex h-12 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-cyan-200/25 bg-cyan-400/10 px-3.5 text-xs font-medium text-cyan-100 transition-colors hover:border-cyan-300/50 hover:bg-cyan-400/20"
-                  >
-                    <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Paste</span>
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const url = 'https://google.com';
-                    if (window.AndroidBridge?.openExternalUrl) {
-                      window.AndroidBridge.openExternalUrl(url);
-                    } else {
-                      window.open(url, '_blank');
-                    }
-                  }}
-                  className="mt-3 flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-cyan-300/35 bg-cyan-400/10 px-4 text-xs font-semibold tracking-[0.08em] text-cyan-200 transition-colors hover:border-cyan-200/60 hover:bg-cyan-400/20"
-                >
-                  <span>Create Free API Key ↗</span>
-                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </div>
-
-              {onboardingError && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-rose-400/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
-                >
-                  {onboardingError}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                className="flex h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-200 via-white to-cyan-200 text-xs font-semibold tracking-[0.18em] text-slate-950 shadow-[0_0_24px_rgba(103,232,249,0.28)] transition-opacity hover:opacity-95"
-              >
-                <Sparkles className="h-4 w-4" aria-hidden="true" />
-                <span>Save &amp; Ignite Core</span>
-              </button>
-
-              <div className="pt-1 text-center">
-                <button
-                  type="button"
-                  onClick={handleSkipApiOnboarding}
-                  className="cursor-pointer text-[11px] font-medium text-slate-400 underline-offset-4 transition-colors hover:text-cyan-200 hover:underline"
-                >
-                  Use Local Mode Only (Skip for now)
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
       )}
 
       {/* Secret "77777" Private Earpiece Voice-Call Overlay */}

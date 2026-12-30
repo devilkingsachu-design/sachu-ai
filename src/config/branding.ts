@@ -22,9 +22,7 @@ export const BRANDING = {
 } as const;
 
 export const STORAGE_KEYS = {
-  GEMINI_API_KEY: 'sachu_user_gemini_api_key',
-  LEGACY_GEMINI_API_KEY: 'user_gemini_api_key',
-  SKIP_API_ONBOARDING: 'sachu_skip_api_onboarding',
+  GEMINI_API_KEY: 'user_gemini_api_key',
   OPENROUTER_API_KEY: 'user_openrouter_api_key',
   ELEVENLABS_API_KEY: 'sachu_elevenlabs_api_key',
   USER_HONORIFIC: 'user_honorific',
