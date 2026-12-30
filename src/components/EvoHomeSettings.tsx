@@ -661,21 +661,35 @@ export function EvoHomeSettings({
               <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
                 Dial this code from your Phone app to open a private earpiece voice link with Sachu AI without placing a cellular call.
               </p>
-              <input
-                id="settings-secret-dial-code"
-                type="text"
-                inputMode="numeric"
-                maxLength={12}
-                value={settings.secretDialCode}
-                onChange={(e) => {
-                  const cleaned = e.target.value.replace(/[^0-9*#]/g, '');
-                  onUpdateSettings({ secretDialCode: cleaned || '77777' });
-                }}
-                placeholder="77777"
-                autoComplete="off"
-                spellCheck={false}
-                className="mt-3 h-11 w-full rounded-xl border border-white/15 bg-black/60 px-4 font-mono text-sm tracking-[0.22em] text-white placeholder:text-slate-500 focus:border-cyan-300/60 focus:outline-none"
-              />
+              <div className="mt-3 flex flex-col gap-2.5 sm:flex-row sm:items-center">
+                <input
+                  id="settings-secret-dial-code"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={12}
+                  value={settings.secretDialCode}
+                  onChange={(e) => {
+                    const cleaned = e.target.value.replace(/[^0-9*#]/g, '');
+                    onUpdateSettings({ secretDialCode: cleaned || '77777' });
+                  }}
+                  placeholder="77777"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="h-11 w-full rounded-xl border border-white/15 bg-black/60 px-4 font-mono text-sm tracking-[0.22em] text-white placeholder:text-slate-500 focus:border-cyan-300/60 focus:outline-none sm:max-w-[160px]"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.AndroidBridge?.requestCallRedirectionRole?.();
+                  }}
+                  className="h-11 flex-1 rounded-xl border border-cyan-300/40 bg-cyan-500/15 px-4 text-xs font-semibold tracking-[0.08em] text-cyan-100 transition hover:bg-cyan-500/25 active:scale-[0.99]"
+                >
+                  Enable Dialer Interception
+                </button>
+              </div>
+              <p className="mt-2 text-[10px] leading-relaxed text-slate-500">
+                Sets Sachu AI as your Call Redirecting App on Android 10–15. Accessibility dialer-screen backup is also active.
+              </p>
             </section>
           </div>
         )}

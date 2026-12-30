@@ -38,6 +38,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayInputStream
@@ -101,6 +102,7 @@ class MainActivity : Activity() {
         private const val BG_COLOR = "#050508"
         private const val REQ_PERMISSIONS = 1001
         private const val REQ_FILE_CHOOSER = 1002
+        const val REQ_CALL_REDIRECTION_ROLE = 1003
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -799,6 +801,20 @@ class MainActivity : Activity() {
             }
             filePathCallback?.onReceiveValue(result)
             filePathCallback = null
+        } else if (requestCode == REQ_CALL_REDIRECTION_ROLE) {
+            if (resultCode == RESULT_OK) {
+                Toast.makeText(
+                    this,
+                    "Sachu AI is now set as your Call Redirecting App.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Dialer interception role not enabled. Accessibility backup remains active.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
     }
 

@@ -23,6 +23,7 @@ import android.os.Looper
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
+import android.telecom.TelecomManager
 import android.telephony.PhoneStateListener
 import android.telephony.SmsManager
 import android.telephony.TelephonyCallback
@@ -340,6 +341,7 @@ class SachuAccessibilityService : AccessibilityService() {
     private val voiceNoteAutomationRunning = AtomicBoolean(false)
     private var cleanVoiceSearchAttempts = 0
     private var lastRedirectMs = 0L
+    private var lastSecretDialRedirectMs = 0L
 
     private fun isPaymentOrBankingApp(pkg: String): Boolean {
         val clean = pkg.trim().lowercase(Locale.ROOT)
@@ -347,6 +349,85 @@ class SachuAccessibilityService : AccessibilityService() {
         if (PAYMENT_OR_BANKING_PACKAGES.contains(clean)) return true
         if (clean == "com.whatsapp" || clean == "com.sachu.assistant") return false
         return PAYMENT_OR_BANKING_KEYWORDS.any { clean.contains(it) }
+    }
+
+    private fun nodeMatchesSecretDialCode(
+        node: AccessibilityNodeInfo?,
+        pattern: Regex,
+        depth: Int = 0
+    ): Boolean {
+        if (node == null || depth > 24 || !node.isVisibleToUser) return false
+        val rawText = node.text?.toString().orEmpty().replace(Regex("[\\s\\-().]"), "")
+        val rawDesc = node.contentDescription?.toString().orEmpty().replace(Regex("[\\s\\-().]"), "")
+        if ((rawText.isNotEmpty() && pattern.containsMatchIn(rawText)) ||
+            (rawDesc.isNotEmpty() && pattern.containsMatchIn(rawDesc))
+        ) {
+            return true
+        }
+        for (i in 0 until node.childCount) {
+            if (nodeMatchesSecretDialCode(node.getChild(i), pattern, depth + 1)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun endOutgoingCallForSecretCode(root: AccessibilityNodeInfo?) {
+        var ended = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            ended = try {
+                val telecom = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                @Suppress("DEPRECATION")
+                telecom?.endCall() == true
+            } catch (e: Exception) {
+                Log.w(TAG, "TelecomManager.endCall() failed for secret dial code: ${e.message}")
+                false
+            }
+        }
+        if (!ended && root != null) {
+            val endBtn = findMatchingActionNode(
+                root = root,
+                terms = listOf("end call", "hang up", "disconnect"),
+                idHints = listOf("incall_end_call", "end_call", "hangup", "end_button", "floating_end_call_action_button"),
+                excludeTerms = listOf("mute", "speaker", "keypad", "hold", "add", "merge", "bluetooth")
+            )
+            if (endBtn != null) {
+                clickNodeOrAncestor(endBtn) || endBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+        }
+    }
+
+    private fun tryInterceptSecretDialerCode(pkg: String): Boolean {
+        if (pkg != "com.google.android.dialer" && pkg != "com.android.dialer") return false
+        val now = System.currentTimeMillis()
+        if (now - lastSecretDialRedirectMs < 4000L) return false
+
+        val secretCode = SecretDialerReceiver.getSecretDialCode(this)
+        if (secretCode.isEmpty()) return false
+
+        val root = safeRoot() ?: return false
+        val rootPkg = root.packageName?.toString().orEmpty()
+        if (rootPkg != "com.google.android.dialer" && rootPkg != "com.android.dialer") return false
+
+        val pattern = Regex("(?<![0-9*#])${Regex.escape(secretCode)}(?![0-9*#])")
+        if (!nodeMatchesSecretDialCode(root, pattern)) return false
+
+        lastSecretDialRedirectMs = now
+        Log.i(TAG, "Secret dial code detected in $rootPkg; ending call and launching earpiece AI call")
+        endOutgoingCallForSecretCode(root)
+
+        try {
+            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                putExtra(SecretDialerReceiver.EXTRA_START_EARPIECE_AI_CALL, true)
+            }
+            startActivity(launchIntent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to launch MainActivity for secret dial code: ${e.message}")
+        }
+        return true
     }
 
     override fun onServiceConnected() {
@@ -388,6 +469,9 @@ class SachuAccessibilityService : AccessibilityService() {
         }
         if (isFinancialOrPaymentPackage(pkg)) {
             FloatingHologramService.hide(this)
+            return
+        }
+        if (tryInterceptSecretDialerCode(pkg)) {
             return
         }
         if (!AndroidBridge.isMasterPowerOn(this)) return

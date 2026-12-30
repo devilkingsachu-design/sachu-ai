@@ -2,10 +2,12 @@ package com.sachu.assistant
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.WallpaperManager
+import android.app.role.RoleManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -1946,6 +1948,46 @@ class AndroidBridge(
     @JavascriptInterface
     fun setSecretDialCode(code: String): String {
         return SecretDialerReceiver.setSecretDialCode(context, code)
+    }
+
+    @JavascriptInterface
+    fun requestCallRedirectionRole() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val roleManager = context.getSystemService(RoleManager::class.java)
+                ?: (context.getSystemService(Context.ROLE_SERVICE) as? RoleManager)
+            if (roleManager != null && roleManager.isRoleAvailable(RoleManager.ROLE_CALL_REDIRECTION)) {
+                if (roleManager.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION)) {
+                    mainHandler.post {
+                        Toast.makeText(
+                            context.applicationContext,
+                            "Sachu AI is already set as your Call Redirecting App.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    return
+                }
+                mainHandler.post {
+                    try {
+                        val roleIntent = roleManager.createRequestRoleIntent(RoleManager.ROLE_CALL_REDIRECTION)
+                        val activity = context as? Activity
+                        if (activity != null) {
+                            activity.startActivityForResult(
+                                roleIntent,
+                                MainActivity.REQ_CALL_REDIRECTION_ROLE
+                            )
+                        } else {
+                            roleIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            context.startActivity(roleIntent)
+                        }
+                    } catch (e: Exception) {
+                        Log.e("SachuBridge", "requestCallRedirectionRole failed: ${e.message}")
+                        launchSettingsIntent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
+                    }
+                }
+                return
+            }
+        }
+        launchSettingsIntent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
     }
 
     fun release() {

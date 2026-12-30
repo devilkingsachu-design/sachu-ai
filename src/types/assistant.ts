@@ -407,6 +407,7 @@ export interface AndroidBridgeAPI {
   playCallEndTone?: () => void;
   getSecretDialCode?: () => string;
   setSecretDialCode?: (code: string) => string;
+  requestCallRedirectionRole?: () => void;
 }
 
 export interface LockscreenTelemetry {
