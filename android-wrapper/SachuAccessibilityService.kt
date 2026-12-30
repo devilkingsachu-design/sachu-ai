@@ -22,6 +22,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.provider.ContactsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import android.telephony.PhoneStateListener
 import android.telephony.SmsManager
 import android.telephony.TelephonyCallback
@@ -32,6 +33,7 @@ import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -54,6 +56,9 @@ class SachuAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: SachuAccessibilityService? = null
             private set
+
+        @Volatile
+        var pendingPaymentPackage: String? = null
 
         @Volatile
         var pendingAutoSendText: String? = null
@@ -168,6 +173,25 @@ class SachuAccessibilityService : AccessibilityService() {
             if (EXPLICIT_FINANCIAL_PACKAGES.contains(clean)) return true
             return FINANCIAL_KEYWORDS.any { clean.contains(it) }
         }
+
+        private val PAYMENT_OR_BANKING_PACKAGES = setOf(
+            "com.google.android.apps.nbu.paisa.user",
+            "net.one97.paytm",
+            "com.phonepe.app",
+            "in.org.npci.upiapp",
+            "com.dreamplug.androidapp",
+            "com.mobikwik_new",
+            "com.freecharge.android",
+            "com.csam.icici.bank.imobile",
+            "com.sbi.lotusintouch",
+            "com.snapwork.hdfc",
+            "com.axis.mobile",
+            "com.kotak.bank.mobile"
+        )
+
+        private val PAYMENT_OR_BANKING_KEYWORDS = listOf(
+            "paisa", "paytm", "phonepe", "upi", "bank", "wallet"
+        )
 
         private val SENSITIVE_KEYWORDS = listOf(
             "send", "pay", "buy", "purchase", "checkout", "place order",
@@ -315,6 +339,15 @@ class SachuAccessibilityService : AccessibilityService() {
 
     private val voiceNoteAutomationRunning = AtomicBoolean(false)
     private var cleanVoiceSearchAttempts = 0
+    private var lastRedirectMs = 0L
+
+    private fun isPaymentOrBankingApp(pkg: String): Boolean {
+        val clean = pkg.trim().lowercase(Locale.ROOT)
+        if (clean.isEmpty()) return false
+        if (PAYMENT_OR_BANKING_PACKAGES.contains(clean)) return true
+        if (clean == "com.whatsapp" || clean == "com.sachu.assistant") return false
+        return PAYMENT_OR_BANKING_KEYWORDS.any { clean.contains(it) }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -325,6 +358,34 @@ class SachuAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString() ?: return
+        if (isPaymentOrBankingApp(pkg)) {
+            val now = System.currentTimeMillis()
+            if (now - lastRedirectMs > 3500L) {
+                lastRedirectMs = now
+                pendingPaymentPackage = pkg
+                FloatingHologramService.hide(this)
+                mainHandler.post {
+                    try {
+                        Toast.makeText(
+                            applicationContext,
+                            "Turn off Sachu AI Accessibility for payment safety — your payment app will open automatically.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to show payment safety toast: ${e.message}")
+                    }
+                }
+                try {
+                    val settingsIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(settingsIntent)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to open Accessibility Settings: ${e.message}")
+                }
+            }
+            return
+        }
         if (isFinancialOrPaymentPackage(pkg)) {
             FloatingHologramService.hide(this)
             return
@@ -806,7 +867,27 @@ class SachuAccessibilityService : AccessibilityService() {
         cancelActivePlan()
     }
 
+    private fun relaunchPendingPaymentApp() {
+        val targetPkg = pendingPaymentPackage
+        if (!targetPkg.isNullOrBlank()) {
+            pendingPaymentPackage = null
+            try {
+                packageManager.getLaunchIntentForPackage(targetPkg)?.let { launchIntent ->
+                    startActivity(launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to auto-launch payment app $targetPkg: ${e.message}")
+            }
+        }
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        relaunchPendingPaymentApp()
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
+        relaunchPendingPaymentApp()
         cancelActivePlan()
         orderState = OrderState.IDLE
         FloatingHologramService.hide(this)
