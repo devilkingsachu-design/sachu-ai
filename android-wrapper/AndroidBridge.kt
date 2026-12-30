@@ -1099,6 +1099,20 @@ class AndroidBridge(
             .apply()
     }
 
+    @JavascriptInterface
+    fun openExternalUrl(url: String) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) return
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(cleanUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            Log.w("SachuBridge", "openExternalUrl failed for $cleanUrl: ${e.message}")
+        }
+    }
+
     private fun isFemaleHonorific(): Boolean {
         return CallRejectActionReceiver.getSavedHonorific(context) == "Ma'am"
     }

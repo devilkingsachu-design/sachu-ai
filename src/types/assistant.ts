@@ -395,6 +395,7 @@ export interface AndroidBridgeAPI {
   setHonorific?: (honorific: string) => void;
   syncVoiceConfig?: (apiKey: string, voiceId: string, honorific: string) => void;
   syncGeminiApiKey?: (apiKey: string) => void;
+  openExternalUrl?: (url: string) => void;
   speak?: (text: string) => void;
   stopSpeaking?: () => void;
   isSpeaking?: () => boolean;

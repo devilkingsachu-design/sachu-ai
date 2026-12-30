@@ -716,10 +716,10 @@ export default function App() {
     try {
       let pasted = '';
       if (navigator.clipboard?.readText) {
-        pasted = (await navigator.clipboard.readText()).trim();
+        pasted = (await navigator.clipboard.readText()).replace(/\s+/g, '').trim();
       }
       if (!pasted && window.AndroidBridge?.getClipboardText) {
-        pasted = (window.AndroidBridge.getClipboardText() || '').trim();
+        pasted = (window.AndroidBridge.getClipboardText() || '').replace(/\s+/g, '').trim();
       }
       if (pasted) {
         setOnboardingKeyInput(pasted);
@@ -728,7 +728,7 @@ export default function App() {
         setOnboardingError('Clipboard is empty. Copy your Gemini key first.');
       }
     } catch {
-      const nativeClip = (window.AndroidBridge?.getClipboardText?.() || '').trim();
+      const nativeClip = (window.AndroidBridge?.getClipboardText?.() || '').replace(/\s+/g, '').trim();
       if (nativeClip) {
         setOnboardingKeyInput(nativeClip);
         setOnboardingError(null);
@@ -741,17 +741,17 @@ export default function App() {
   const handleSaveNeuralLinkKey = useCallback(
     (e: React.FormEvent) => {
       e.preventDefault();
-      const trimmed = onboardingKeyInput.trim();
-      if (!trimmed.startsWith('AIza')) {
+      const cleanKey = onboardingKeyInput.replace(/\s+/g, '').trim();
+      if (!cleanKey.startsWith('AIza')) {
         setOnboardingError('Enter a valid Gemini API key starting with "AIza".');
         return;
       }
 
-      localStorage.setItem(STORAGE_KEYS.GEMINI_API_KEY, trimmed);
+      localStorage.setItem(STORAGE_KEYS.GEMINI_API_KEY, cleanKey);
       localStorage.removeItem(STORAGE_KEYS.SKIP_API_ONBOARDING);
       const patch: Partial<StoredSettings> = {
         provider: 'gemini',
-        geminiKey: trimmed,
+        geminiKey: cleanKey,
       };
       saveStoredSettings(patch);
       setSettings((prev) => ({ ...prev, ...patch }));
@@ -2973,9 +2973,14 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() =>
-                    window.open('https://google.com', '_blank', 'noopener,noreferrer')
-                  }
+                  onClick={() => {
+                    const url = 'https://google.com';
+                    if (window.AndroidBridge?.openExternalUrl) {
+                      window.AndroidBridge.openExternalUrl(url);
+                    } else {
+                      window.open(url, '_blank');
+                    }
+                  }}
                   className="mt-3 flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-cyan-300/35 bg-cyan-400/10 px-4 text-xs font-semibold tracking-[0.08em] text-cyan-200 transition-colors hover:border-cyan-200/60 hover:bg-cyan-400/20"
                 >
                   <span>Create Free API Key ↗</span>

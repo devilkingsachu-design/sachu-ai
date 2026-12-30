@@ -175,12 +175,51 @@ class MainActivity : Activity() {
                     if (uri.host == ASSET_HOST || uri.scheme == "file" || uri.scheme == "about") {
                         return false
                     }
+                    val scheme = uri.scheme?.lowercase().orEmpty()
+                    if (scheme == "http" || scheme == "https") {
+                        return try {
+                            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(intent)
+                            true
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to open external URL $uri: ${e.message}")
+                            true
+                        }
+                    }
                     return try {
-                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
                         true
                     } catch (_: Exception) {
                         false
                     }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                    val raw = url?.trim().orEmpty()
+                    if (raw.isEmpty()) return false
+                    val uri = Uri.parse(raw)
+                    if (uri.host == ASSET_HOST || uri.scheme == "file" || uri.scheme == "about") {
+                        return false
+                    }
+                    val scheme = uri.scheme?.lowercase().orEmpty()
+                    if (scheme == "http" || scheme == "https") {
+                        return try {
+                            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(intent)
+                            true
+                        } catch (_: Exception) {
+                            true
+                        }
+                    }
+                    return false
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
