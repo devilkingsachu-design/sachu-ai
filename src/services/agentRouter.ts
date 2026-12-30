@@ -52,6 +52,8 @@ import type {
   PendingConfirmation,
   RoutineMode,
   SmsMessage,
+  PendingMessageApproval,
+  UnreadAppGroup,
   UnwantedFileItem,
 } from '../types/assistant';
 
@@ -61,6 +63,10 @@ export interface AgentRouteResult {
   honorificChanged?: 'sir' | "ma'am";
   relayPlan?: ActionPlan;
   pendingConfirmation?: PendingConfirmation;
+  /** Mandatory user approval card required before sending ANY text, reply, voice note, or SMS. */
+  pendingMessageApproval?: PendingMessageApproval;
+  /** True when the user asked Sachu AI to repeat its own previous response out loud. */
+  repeatLastResponse?: boolean;
   /** True when waiting for verbal "Permission granted" / "Confirm delete" confirmation. */
   awaitingVerbalDelete?: boolean;
   /** True when a pending verbal deletion was resolved (confirmed or cancelled). */
@@ -75,7 +81,7 @@ export interface AgentRouteResult {
   clearedSleepAlarmConfirm?: boolean;
   /** Question/goal to pass to Instant Screen Vision (ANALYZE_CURRENT_SCREEN). */
   analyzeScreenGoal?: string;
-  /** Autonomous context-aware notification reply request to draft via AI and send. */
+  /** Autonomous context-aware notification reply request to draft via AI and stage for approval. */
   autoReplyRequest?: {
     target: string;
     senderName: string;
@@ -84,6 +90,8 @@ export interface AgentRouteResult {
   };
   /** Grouped missed call & notification catch-up payload for Gemini 15s priority summary. */
   catchUpRequest?: CatchUpSummaryPayload;
+  /** Interactive app-grouped unread message cards rendered inside the assistant reply bubble. */
+  unreadAppGroups?: UnreadAppGroup[];
   /** Optional extra context to feed into the LLM if the user asked an open-ended question referencing device data. */
   deviceContext?: string;
 }
@@ -217,7 +225,7 @@ export function generateOfflineContextualReply(
   }
 
   if (/\b(how\s+are\s+you|how\s+r\s+u|hru|what'?s\s+up|wassup|how'?s\s+it\s+going)\b/i.test(msg)) {
-    return "I'm doing good! What's up?";
+    return "I'm doing great! How about you?";
   }
 
   if (/\b(call|free|talk|available|busy)\b/i.test(msg)) {
@@ -225,7 +233,7 @@ export function generateOfflineContextualReply(
   }
 
   if (/\b(where|location|reach|coming|on\s+your\s+way)\b/i.test(msg)) {
-    return "On my way, I'll update you shortly!";
+    return "On my way, will reach shortly!";
   }
 
   if (/\b(thanks|thank\s*you|thx|ty)\b/i.test(msg)) {
@@ -635,9 +643,177 @@ export function parseAutonomousAutoReplyCommand(rawInput: string): { target: str
  * Keeps the text strictly natural first-person (never adds "Sachu AI speaking").
  * Excludes phone calls, SMS commands, WhatsApp voice notes, and questions like "tell me".
  */
+/**
+ * Detects repeat / clarification phrases ("say it again", "say that again",
+ * "repeat", "repeat that", "pardon", etc.) so Sachu AI re-speaks its own last
+ * response and NEVER routes them into message-reply regexes.
+ */
+export function isRepeatLastResponseCommand(rawInput: string): boolean {
+  const cleaned = rawInput
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you|would\s+you)\s+/i, '')
+    .replace(/[.!?,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return false;
+  return /^(?:say\s+(?:it|that|this|again|once\s+more|one\s+more\s+time)(?:\s+again|\s+please|\s+one\s+more\s+time|\s+once\s+more)?|repeat(?:\s+(?:it|that|this|yourself|your\s+(?:last|previous)\s+(?:message|reply|response|answer)|again|once\s+more|one\s+more\s+time|please))?|pardon(?:\s+me)?|come\s+again|what\s+did\s+you\s+say|tell\s+(?:it|that)\s+again|speak\s+(?:it|that)\s+again|one\s+more\s+time|once\s+more)$/.test(
+    cleaned
+  );
+}
+
+/**
+ * Heuristic check to avoid auto-replying to group chats unless the user explicitly names the group.
+ */
+export function isLikelyGroupChatName(senderOrTitle: string): boolean {
+  const s = (senderOrTitle || '').trim();
+  if (!s) return false;
+  return (
+    /\b(?:group|grp|batch|class|squad|team|club|family|friends|community|channel|committee|official|students|mates|boys|girls|gang|section|department|dept|hostel|roommates|alumni|updates|notice|notices|announcements)\b/i.test(
+      s
+    ) ||
+    /\(\d+\s*messages?\)/i.test(s) ||
+    /:\s+.+/.test(s)
+  );
+}
+
+export function formatMessageApprovalPrompt(
+  app: string,
+  recipient: string,
+  message: string,
+  honorific: 'sir' | "ma'am" = getStoredHonorific()
+): string {
+  const label = formatHonorificLabel(honorific);
+  return `${label}, permission to send '${message}' to ${recipient} on ${app}?`;
+}
+
+export function isMessageApprovalGrantCommand(rawInput: string): boolean {
+  const cleaned = rawInput
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/[.!?,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return /^(?:yes\s+)?(?:granted|grant|grant\s+(?:and\s+)?send|confirm|confirmed|confirm\s+send|approve|approve\s+send|send\s+it|send|permission\s+granted)$/.test(
+    cleaned
+  );
+}
+
+export function isMessageApprovalCancelCommand(rawInput: string): boolean {
+  const cleaned = rawInput
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/[.!?,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return /^(?:cancel|cancel\s+send|don'?t\s+send|do\s+not\s+send|reject|abort|stop|stop\s+send|no(?:\s+don'?t\s+send)?|no\s+thanks|never\s+mind|venda)$/.test(
+    cleaned
+  );
+}
+
+export function executePendingMessageApproval(approval: PendingMessageApproval): string {
+  const bridge = window.AndroidBridge;
+  const label = formatHonorificLabel(getStoredHonorific());
+  if (!bridge) {
+    return `Sending messages runs natively inside the Android APK (queued '${approval.message}' to ${approval.recipient} on ${approval.app}), ${label}.`;
+  }
+
+  if (approval.type === 'sms') {
+    if (!bridge.sendSms) {
+      return `Sending SMS requires the Android APK with SMS permission, ${label}.`;
+    }
+    const res = parseActionStatus(
+      bridge.sendSms(approval.recipient, approval.message),
+      `Failed to send SMS to ${approval.recipient}.`
+    );
+    return res.ok
+      ? `SMS sent to ${approval.recipient}, ${label}.`
+      : res.message;
+  }
+
+  if (approval.type === 'voice_note') {
+    if (!bridge.sendWhatsAppVoiceNote) {
+      return `WhatsApp voice notes require the Android APK wrapper, ${label}.`;
+    }
+    const rawNote = bridge.sendWhatsAppVoiceNote(approval.recipient, approval.message);
+    if (rawNote && rawNote.trim().startsWith('LOCKED:')) return rawNote.trim();
+    const res = parseActionStatus(
+      rawNote,
+      `Could not synthesize voice message for ${approval.recipient}.`
+    );
+    return res.ok
+      ? `Synthesizing and sending voice message to ${approval.recipient} on WhatsApp, ${label}.`
+      : res.message;
+  }
+
+  if (approval.type === 'text') {
+    const rawDirect = bridge.sendWhatsAppDirect
+      ? bridge.sendWhatsAppDirect(approval.recipient, approval.message)
+      : bridge.sendWhatsAppText?.(approval.recipient, approval.message);
+    if (rawDirect && rawDirect.trim().startsWith('LOCKED:')) return rawDirect.trim();
+    const res = parseActionStatus(
+      rawDirect,
+      `Could not send WhatsApp message to ${approval.recipient}.`
+    );
+    if (res.ok) {
+      saveSessionEntities({ lastContactName: approval.recipient });
+      return `Sent '${approval.message}' to ${approval.recipient} on ${approval.app}, ${label}.`;
+    }
+    return res.message;
+  }
+
+  // type === 'reply'
+  if (approval.notificationKey && bridge.replyToNotification) {
+    const res = parseActionStatus(
+      bridge.replyToNotification(approval.notificationKey, approval.message),
+      `Failed to reply to ${approval.recipient} on ${approval.app}.`
+    );
+    if (res.ok) {
+      saveSessionEntities({ lastContactName: approval.recipient });
+      return `Replied '${approval.message}' to ${approval.recipient} on ${approval.app}, ${label}.`;
+    }
+  }
+
+  if (bridge.replyToUniversalNotification) {
+    const rawRes = bridge.replyToUniversalNotification(
+      approval.replyTarget ?? approval.recipient,
+      approval.message
+    );
+    const parsed = safeParseJson<UniversalReplyBridgeResult>(rawRes, {});
+    if (parsed.ok === true) {
+      const sender = (parsed.senderName || approval.recipient).trim();
+      const app = (parsed.appLabel || approval.app).trim();
+      saveSessionEntities({ lastContactName: sender });
+      return `Replied '${approval.message}' to ${sender} on ${app}, ${label}.`;
+    }
+  }
+
+  if (approval.app.toLowerCase().includes('whatsapp') && bridge.sendWhatsAppText) {
+    const waRaw = bridge.sendWhatsAppText(approval.recipient, approval.message);
+    const waStatus = parseActionStatus(
+      waRaw,
+      `Unable to send WhatsApp reply to ${approval.recipient}.`
+    );
+    if (waStatus.ok) {
+      saveSessionEntities({ lastContactName: approval.recipient });
+      return `Sent '${approval.message}' to ${approval.recipient} on WhatsApp, ${label}.`;
+    }
+    return waStatus.message;
+  }
+
+  return `Unable to send reply to ${approval.recipient} on ${approval.app}, ${label}.`;
+}
+
 export function parseDictatedReplyCommand(
   rawInput: string
 ): { target: string; replyText: string } | null {
+  if (isRepeatLastResponseCommand(rawInput)) {
+    return null;
+  }
+
   const cleaned = rawInput
     .trim()
     .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
@@ -650,9 +826,9 @@ export function parseDictatedReplyCommand(
     return null;
   }
 
-  // Never hijack "tell me ..." or "tell a joke/story" or "say what/how/why/something"
+  // Never hijack "tell me ...", "tell a joke/story", "say it/that again", or "say what/how/why/something"
   if (
-    /^(?:tell\s+me\b|tell\s+(?:a|an)\s+(?:joke|story|fact|quote)\b|say\s+(?:what|how|why|when|where|who|something\s+about|hello\s+to\s+yourself|hi\s+to\s+yourself)\b)/i.test(
+    /^(?:tell\s+me\b|tell\s+(?:a|an)\s+(?:joke|story|fact|quote)\b|say\s+(?:what|how|why|when|where|who|it\s+again|that\s+again|this\s+again|again|once\s+more|one\s+more\s+time|something\s+about|hello\s+to\s+yourself|hi\s+to\s+yourself)\b)/i.test(
       cleaned
     )
   ) {
@@ -670,9 +846,9 @@ export function parseDictatedReplyCommand(
     }
   }
 
-  // "Reply to [App/Sender] (that|saying|with|:) [message]"
+  // "Reply to [App/Sender] (and say|say|that|saying|with|:) [message]"
   const replyToMatch = cleaned.match(
-    /^reply(?:\s+back)?\s+to\s+(.+?)\s+(?:that|saying|with|:)\s+(.+)$/i
+    /^reply(?:\s+back)?\s+to\s+(.+?)\s+(?:and\s+say|say|that|saying|with|:)\s+(.+)$/i
   );
   if (replyToMatch) {
     const target = replyToMatch[1].trim();
@@ -690,6 +866,18 @@ export function parseDictatedReplyCommand(
   if (tellPronounMatch) {
     const replyText = cleanDictatedReplyText(tellPronounMatch[1]);
     if (replyText) return { target: '', replyText };
+  }
+
+  // "Tell [Contact] on [App] [that/saying/say]? [message]"
+  const tellOnAppMatch = cleaned.match(
+    /^tell\s+(.+?)\s+(?:on|via|in)\s+(?:whatsapp|discord|gmail|instagram|snapchat|telegram|sms|slack|teams|signal|messenger|messages)\s+(?:that\s+|saying\s+|say\s+)?(.+)$/i
+  );
+  if (tellOnAppMatch) {
+    const target = tellOnAppMatch[1].trim();
+    const replyText = cleanDictatedReplyText(tellOnAppMatch[2]);
+    if (target && replyText && !/^(?:me|us)$/i.test(target)) {
+      return { target, replyText };
+    }
   }
 
   // "Tell [Target] that [message]" (when not WhatsApp voice note, which is handled earlier in 0a2)
@@ -1240,6 +1428,11 @@ export async function routeAutonomousCommand(
 
   if (!input) return { handled: false };
 
+  // -1. Intercept "say it again" / "repeat" / "pardon" BEFORE any "say ..." message-reply regex
+  if (isRepeatLastResponseCommand(input)) {
+    return { handled: true, repeatLastResponse: true };
+  }
+
   // 0. Automatic Honorific & Linked ElevenLabs Voice Switch ("Sir" <-> "Ma'am")
   const normalizedConfirm = lower.replace(/[.,!?]/g, '').trim();
   if (
@@ -1411,6 +1604,30 @@ export async function routeAutonomousCommand(
     };
   }
 
+  // 0a1b2. Resolve pending native headphone voice reply approval ("granted" / "cancel")
+  if (bridge?.getPendingVoiceApprovalJson && bridge?.resolvePendingVoiceApproval) {
+    const pendingNative = safeParseJson<{ senderName?: string; draftedReply?: string }>(
+      bridge.getPendingVoiceApprovalJson(),
+      {}
+    );
+    if (pendingNative.senderName && pendingNative.draftedReply) {
+      if (isMessageApprovalCancelCommand(input)) {
+        const res = parseActionStatus(
+          bridge.resolvePendingVoiceApproval(false),
+          `Reply canceled, ${formatHonorificLabel(getStoredHonorific())}.`
+        );
+        return { handled: true, reply: res.message };
+      }
+      if (isMessageApprovalGrantCommand(input)) {
+        const res = parseActionStatus(
+          bridge.resolvePendingVoiceApproval(true),
+          `Could not send reply to ${pendingNative.senderName}.`
+        );
+        return { handled: true, reply: res.message };
+      }
+    }
+  }
+
   const isVerbalCancelDelete =
     options.hasPendingVoiceDelete &&
     (normalizedConfirm === 'cancel' ||
@@ -1452,81 +1669,72 @@ export async function routeAutonomousCommand(
   }
 
   // 0a2. Synthesized WhatsApp Voice Note ("send a voice message to [Contact] saying ...", "tell [Contact] on WhatsApp ...")
+  // ALWAYS staged for explicit Grant & Send confirmation first.
   const parsedVoiceNote = parseWhatsAppVoiceNoteCommand(input, getStoredHonorific());
   if (parsedVoiceNote) {
+    const honorific = getStoredHonorific();
     saveSessionEntities({ lastContactName: parsedVoiceNote.contactName });
     return {
       handled: true,
-      relayPlan: buildWhatsAppVoiceNotePlan(parsedVoiceNote, getStoredHonorific()),
+      pendingMessageApproval: {
+        id: `msg-${Date.now()}`,
+        app: 'WhatsApp',
+        recipient: parsedVoiceNote.contactName,
+        message: parsedVoiceNote.spokenMessage,
+        type: 'voice_note',
+      },
+      reply: formatMessageApprovalPrompt(
+        'WhatsApp',
+        parsedVoiceNote.contactName,
+        parsedVoiceNote.spokenMessage,
+        honorific
+      ),
     };
   }
 
-  // 0a2a. Zero-Cloud Direct WhatsApp & Chained UI Compiler ("open whatsapp search jasikh open the chat type hello and sent", "send hello to jasikh", "message jasikh hello")
+  // 0a2a. Zero-Cloud Direct WhatsApp & Chained UI Compiler — ALWAYS staged for Grant & Send approval
   const parsedDirectWa = parseDirectWhatsAppChainCommand(input);
   if (parsedDirectWa) {
-    const label = formatHonorificLabel(getStoredHonorific());
+    const honorific = getStoredHonorific();
     saveSessionEntities({ lastContactName: parsedDirectWa.contactName });
-    if (bridge?.sendWhatsAppDirect) {
-      const rawRes = bridge.sendWhatsAppDirect(
-        parsedDirectWa.contactName,
-        parsedDirectWa.messageText
-      );
-      if (rawRes && rawRes.trim().startsWith('LOCKED:')) {
-        return { handled: true, reply: rawRes.trim() };
-      }
-      const status = parseActionStatus(
-        rawRes,
-        `Could not open WhatsApp for ${parsedDirectWa.contactName}.`
-      );
-      if (!status.ok) {
-        return { handled: true, reply: status.message };
-      }
-      return {
-        handled: true,
-        reply: `On it, ${label}. Opening WhatsApp to send "${parsedDirectWa.messageText}" to ${parsedDirectWa.contactName}.`,
-      };
-    }
-    if (bridge?.sendWhatsAppText) {
-      const rawRes = bridge.sendWhatsAppText(
-        parsedDirectWa.contactName,
-        parsedDirectWa.messageText
-      );
-      const status = parseActionStatus(
-        rawRes,
-        `Could not open WhatsApp for ${parsedDirectWa.contactName}.`
-      );
-      return {
-        handled: true,
-        reply: status.ok
-          ? `On it, ${label}. Opening WhatsApp to send "${parsedDirectWa.messageText}" to ${parsedDirectWa.contactName}.`
-          : status.message,
-      };
-    }
     return {
       handled: true,
-      reply: `Direct WhatsApp automation runs natively inside the Android APK (queued "${parsedDirectWa.messageText}" to ${parsedDirectWa.contactName}), ${label}.`,
+      pendingMessageApproval: {
+        id: `msg-${Date.now()}`,
+        app: 'WhatsApp',
+        recipient: parsedDirectWa.contactName,
+        message: parsedDirectWa.messageText,
+        type: 'text',
+      },
+      reply: formatMessageApprovalPrompt(
+        'WhatsApp',
+        parsedDirectWa.contactName,
+        parsedDirectWa.messageText,
+        honorific
+      ),
     };
   }
 
   // 0a2b. Autonomous AI Auto-Reply ("Reply yourself", "You reply", "Handle it")
+  // NEVER auto-reply to group chats unless the user explicitly names that group.
   const autoReplyCmd = parseAutonomousAutoReplyCommand(input);
   if (autoReplyCmd) {
-    const label = formatHonorificLabel(getStoredHonorific());
+    const honorific = getStoredHonorific();
+    const label = formatHonorificLabel(honorific);
     let latest: LastIncomingNotification = {};
     if (bridge?.getLastIncomingNotificationJson) {
       latest = safeParseJson<LastIncomingNotification>(bridge.getLastIncomingNotificationJson(), {});
     }
+    const targetLower = autoReplyCmd.target.trim().toLowerCase();
     if ((!latest.senderName && !latest.appLabel && !latest.messageText) && bridge?.getRecentNotifications) {
       const items = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
-      const targetLower = autoReplyCmd.target.toLowerCase();
-      const hit =
-        (targetLower
-          ? items.find(
-              (n) =>
-                (n.title || '').toLowerCase().includes(targetLower) ||
-                (n.app || '').toLowerCase().includes(targetLower)
-            )
-          : undefined) ?? items[0];
+      const hit = targetLower
+        ? items.find(
+            (n) =>
+              (n.title || '').toLowerCase().includes(targetLower) ||
+              (n.app || '').toLowerCase().includes(targetLower)
+          )
+        : items.find((n) => !isLikelyGroupChatName(n.title || ''));
       if (hit) {
         latest = {
           key: hit.key,
@@ -1558,7 +1766,15 @@ export async function routeAutonomousCommand(
       };
     }
 
-    if (senderName) {
+    // Refuse implicit auto-reply to group chats unless explicitly named by the user
+    if (!targetLower && isLikelyGroupChatName(senderName)) {
+      return {
+        handled: true,
+        reply: `Skipped auto-reply to group chat "${senderName}", ${label}. Name the group explicitly if you want me to draft a message for it.`,
+      };
+    }
+
+    if (senderName && !isLikelyGroupChatName(senderName)) {
       saveSessionEntities({ lastContactName: senderName });
     }
 
@@ -1574,31 +1790,24 @@ export async function routeAutonomousCommand(
   }
 
   // 0a2c. Natural Dictated Reply ("Say hi", "Say thanks to him", "Tell him I will come after 10 minutes", "Reply okay")
+  // ALWAYS staged for explicit Grant & Send approval; NEVER auto-targets group chats unless explicitly named.
   const dictatedReply = parseDictatedReplyCommand(input);
   if (dictatedReply) {
-    const label = formatHonorificLabel(getStoredHonorific());
+    const honorific = getStoredHonorific();
+    const label = formatHonorificLabel(honorific);
     let latest: LastIncomingNotification = {};
     if (bridge?.getLastIncomingNotificationJson) {
       latest = safeParseJson<LastIncomingNotification>(bridge.getLastIncomingNotificationJson(), {});
     }
+    const explicitTarget = dictatedReply.target.trim();
     const sessionContact = loadSessionEntities().lastContactName?.trim() || '';
     const hasActiveTarget = Boolean(
-      dictatedReply.target.trim() ||
+      explicitTarget ||
         latest.senderName ||
         latest.title ||
         latest.appLabel ||
         sessionContact
     );
-
-    if (!bridge?.replyToUniversalNotification && !bridge?.sendWhatsAppText) {
-      if (!hasActiveTarget) {
-        return { handled: false };
-      }
-      return {
-        handled: true,
-        reply: `Notification replies run natively inside the Android APK with Notification Listener enabled, ${label}.`,
-      };
-    }
 
     if (!hasActiveTarget) {
       return {
@@ -1607,51 +1816,67 @@ export async function routeAutonomousCommand(
       };
     }
 
-    const effectiveTarget =
-      dictatedReply.target.trim() || (latest.senderName || latest.title ? '' : sessionContact);
-
-    if (bridge?.replyToUniversalNotification) {
-      const rawRes = bridge.replyToUniversalNotification(effectiveTarget, dictatedReply.replyText);
-      const parsed = safeParseJson<UniversalReplyBridgeResult>(rawRes, {});
-      if (parsed.ok === true) {
-        const sender = (parsed.senderName || effectiveTarget || sessionContact || 'them').trim();
-        const app = (parsed.appLabel || 'WhatsApp').trim();
-        if (sender && sender !== 'them') {
-          saveSessionEntities({ lastContactName: sender });
-        }
-        return {
-          handled: true,
-          reply: `Replied "${dictatedReply.replyText}" to ${sender} on ${app}, ${label}.`,
-        };
-      }
-    }
-
-    const fallbackContact =
-      dictatedReply.target.trim() ||
+    const rawRecipient =
+      explicitTarget ||
       (latest.senderName || latest.title || '').trim() ||
       sessionContact;
-    if (fallbackContact && bridge?.sendWhatsAppText) {
-      const waRaw = bridge.sendWhatsAppText(fallbackContact, dictatedReply.replyText);
-      const waStatus = parseActionStatus(
-        waRaw,
-        `Unable to send WhatsApp reply to ${fallbackContact}.`
-      );
-      if (waStatus.ok) {
-        saveSessionEntities({ lastContactName: fallbackContact });
-        return {
-          handled: true,
-          reply: `Sending "${dictatedReply.replyText}" to ${fallbackContact} on WhatsApp, ${label}.`,
-        };
-      }
+
+    // NEVER auto-reply to group chats unless the user explicitly named that group
+    if (!explicitTarget && isLikelyGroupChatName(rawRecipient)) {
       return {
         handled: true,
-        reply: waStatus.message,
+        reply: `Skipped replying to group chat "${rawRecipient}", ${label}. Please name the group explicitly if you want to send "${dictatedReply.replyText}".`,
       };
+    }
+
+    const tellOnAppExplicit = input.match(
+      /\btell\s+.+?\s+(?:on|via|in)\s+(whatsapp|discord|gmail|instagram|snapchat|telegram|sms|slack|teams|signal|messenger|messages)\b/i
+    );
+    const explicitAppLabel = tellOnAppExplicit
+      ? (() => {
+          const a = tellOnAppExplicit[1].toLowerCase();
+          if (a === 'sms' || a === 'messages') return 'SMS';
+          if (a === 'whatsapp') return 'WhatsApp';
+          return a.charAt(0).toUpperCase() + a.slice(1);
+        })()
+      : '';
+    let matchedNotif: NotificationItem | undefined;
+    if (explicitTarget && bridge?.getRecentNotifications) {
+      const targetLower = explicitTarget.toLowerCase();
+      const items = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
+      matchedNotif = items.find((n) => {
+        const titleMatch = (n.title || '').toLowerCase().includes(targetLower);
+        const appMatch = !explicitAppLabel || (n.app || '').toLowerCase().includes(explicitAppLabel.toLowerCase());
+        return titleMatch && appMatch;
+      });
+    }
+    const resolvedRecipient = matchedNotif?.title?.trim() || rawRecipient || 'Recent Sender';
+    const resolvedApp =
+      explicitAppLabel || matchedNotif?.app?.trim() || (latest.appLabel || latest.app || 'WhatsApp').trim() || 'WhatsApp';
+    const effectiveTarget =
+      explicitTarget || (latest.senderName || latest.title ? '' : sessionContact);
+
+    if (resolvedRecipient && !isLikelyGroupChatName(resolvedRecipient)) {
+      saveSessionEntities({ lastContactName: resolvedRecipient });
     }
 
     return {
       handled: true,
-      reply: `Unable to send that reply right now, ${label}.`,
+      pendingMessageApproval: {
+        id: `msg-${Date.now()}`,
+        app: resolvedApp,
+        recipient: resolvedRecipient,
+        message: dictatedReply.replyText,
+        type: explicitAppLabel === 'SMS' ? 'sms' : 'reply',
+        notificationKey: matchedNotif?.hasRemoteInput ? matchedNotif.key : undefined,
+        replyTarget: effectiveTarget,
+      },
+      reply: formatMessageApprovalPrompt(
+        resolvedApp,
+        resolvedRecipient,
+        dictatedReply.replyText,
+        honorific
+      ),
     };
   }
 
@@ -1984,8 +2209,8 @@ export async function routeAutonomousCommand(
     };
   }
 
-  // 4. Reply to recent notification (WhatsApp / Gmail / Telegram / SMS)
-  const replyMatch = input.match(/^reply to\s+(.+?)\s+(?:saying|with|:)\s+(.+)$/i);
+  // 4. Reply to recent notification (WhatsApp / Discord / Gmail / Telegram / SMS)
+  const replyMatch = input.match(/^reply to\s+(.+?)\s+(?:and\s+say|say|saying|that|with|:)\s+(.+)$/i);
   if (replyMatch) {
     const targetName = replyMatch[1].trim();
     const replyBody = replyMatch[2].trim();
@@ -1999,23 +2224,48 @@ export async function routeAutonomousCommand(
         (n.title.toLowerCase().includes(targetName.toLowerCase()) ||
           n.app.toLowerCase().includes(targetName.toLowerCase()))
     );
-    if (!found) {
+    const recipient = found?.title || targetName;
+    const appLabel = found?.app || 'WhatsApp';
+    return {
+      handled: true,
+      reply: formatMessageApprovalPrompt(appLabel, recipient, replyBody, getStoredHonorific()),
+      pendingMessageApproval: {
+        id: `reply-${Date.now()}`,
+        app: appLabel,
+        recipient,
+        message: replyBody,
+        type: 'reply',
+        notificationKey: found?.key,
+        replyTarget: targetName,
+      },
+    };
+  }
+
+  // 4b. Interactive App-by-App Unread Message Hub ("check unread messages", "any new messages", "show unread")
+  const isUnreadHubQuery =
+    /\b(?:check\s+unread(?:\s+messages?)?|show\s+unread(?:\s+messages?)?|any\s+new\s+messages?|any\s+unread(?:\s+messages?)?|unread\s+messages|what\s+are\s+my\s+unread(?:\s+messages?)?|unread\s+notifications?)\b/i.test(
+      lower
+    );
+  if (isUnreadHubQuery) {
+    const label = formatHonorificLabel(getStoredHonorific());
+    if (!bridge?.getUnreadMessagesByAppJson) {
       return {
         handled: true,
-        reply: `No replyable notification found matching "${targetName}". Enable Notification Listener and check recent messages.`,
+        reply: `Live app-by-app unread messages require the Android APK with Notification Listener enabled, ${label}.`,
+      };
+    }
+    const rawGroups = safeParseJson<UnreadAppGroup[]>(bridge.getUnreadMessagesByAppJson(), []);
+    const groups = rawGroups.filter((g) => g && g.unreadCount > 0 && Array.isArray(g.messages));
+    if (groups.length === 0) {
+      return {
+        handled: true,
+        reply: `You have no unread messages right now, ${label}.`,
       };
     }
     return {
       handled: true,
-      reply: `Ready to reply to ${found.title || found.app} on ${found.app}. Please confirm below.`,
-      pendingConfirmation: {
-        id: `reply-${Date.now()}`,
-        kind: 'reply_notification',
-        title: `Reply via ${found.app}`,
-        description: `To ${found.title || found.app}: "${replyBody}"`,
-        confirmLabel: 'SEND REPLY',
-        payload: { key: found.key, body: replyBody },
-      },
+      unreadAppGroups: groups,
+      reply: `${label}, you have unread messages across ${groups.length} app${groups.length === 1 ? '' : 's'}.`,
     };
   }
 
@@ -2100,14 +2350,13 @@ export async function routeAutonomousCommand(
     }
     return {
       handled: true,
-      reply: `Prepared SMS to ${target}. Please confirm before sending.`,
-      pendingConfirmation: {
+      reply: formatMessageApprovalPrompt('SMS', target, body, getStoredHonorific()),
+      pendingMessageApproval: {
         id: `sms-${Date.now()}`,
-        kind: 'send_sms',
-        title: 'Confirm SMS Dispatch',
-        description: `Send to ${target}: "${body}"`,
-        confirmLabel: 'SEND SMS',
-        payload: { target, body },
+        app: 'SMS',
+        recipient: target,
+        message: body,
+        type: 'sms',
       },
     };
   }

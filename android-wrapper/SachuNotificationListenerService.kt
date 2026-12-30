@@ -16,6 +16,9 @@ import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -24,9 +27,16 @@ import android.provider.CallLog
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Universal Notification Listener for ALL communication, social, and email apps
@@ -74,6 +84,20 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         val detail: String
     )
 
+    data class PendingReply(
+        val senderName: String,
+        val appLabel: String,
+        val packageName: String,
+        val draftedReply: String,
+        val createdAt: Long = System.currentTimeMillis()
+    )
+
+    enum class VoiceReplyState {
+        IDLE,
+        AWAITING_REPLY_COMMAND,
+        AWAITING_VOICE_GRANT
+    }
+
     companion object {
         @Volatile
         var instance: SachuNotificationListenerService? = null
@@ -83,11 +107,39 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         var lastIncomingNotification: CachedReplyEntry? = null
             private set
 
+        @Volatile
+        var pendingVoiceApproval: PendingReply? = null
+
+        @Volatile
+        var voiceReplyState: VoiceReplyState = VoiceReplyState.IDLE
+
         private const val MAX_ITEMS = 60
         private const val PREFS_NAME = "sachu_prefs"
         const val KEY_WHISPER_NOTIFICATIONS = "whisper_notifications_enabled"
+        const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val UTTERANCE_WHISPER_REPLY_PREFIX = "sachu_whisper_reply_"
         private const val UTTERANCE_WHISPER_ALERT_PREFIX = "sachu_whisper_alert_"
+        private const val UTTERANCE_VOICE_APPROVAL_PREFIX = "sachu_voice_approval_"
+        private const val UTTERANCE_VOICE_CONFIRM_PREFIX = "sachu_voice_confirm_"
+        private const val REPLY_COMMAND_TIMEOUT_MS = 7000L
+        private const val VOICE_GRANT_TIMEOUT_MS = 6000L
+        private const val GEMINI_TIMEOUT_MS = 2000L
+        private const val GEMINI_FAST_MODEL = "gemini-3.5-flash-lite"
+
+        private val REPLY_YOURSELF_REGEX = Regex(
+            "\\b(reply\\s+yourself|you\\s+reply|auto[\\s-]*reply|handle\\s+it|reply\\s+for\\s+me|respond\\s+yourself|answer\\s+yourself)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val VOICE_GRANT_REGEX = Regex(
+            "\\b(granted|grant|yes\\s+grant|confirm|confirmed|send\\s+it|send)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val VOICE_CANCEL_REGEX = Regex(
+            "\\b(cancel|cancelled|canceled|no|nope|stop|discard|don't|do\\s+not|abort|never\\s+mind)\\b",
+            RegexOption.IGNORE_CASE
+        )
 
         private val recentItems = CopyOnWriteArrayList<CapturedNotification>()
         private val replyEntriesByKey = ConcurrentHashMap<String, CachedReplyEntry>()
@@ -167,6 +219,43 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                     item.category == "call"
             }
         }
+
+        fun generateLocalSmartReply(messageText: String, appLabel: String = ""): String {
+            val msg = messageText.trim().lowercase(Locale.ROOT)
+            val app = appLabel.trim().lowercase(Locale.ROOT)
+            return when {
+                Regex("\\b(how\\s+are\\s+you|how\\s+r\\s+u|hru|how'?s\\s+it\\s+going|what'?s\\s+up|wassup)\\b").containsMatchIn(msg) ->
+                    "I'm doing great! How about you?"
+                Regex("\\b(where\\s+are\\s+you|where\\s+r\\s+u|location|reach|coming|on\\s+your\\s+way)\\b").containsMatchIn(msg) ->
+                    "On my way, will reach shortly!"
+                Regex("\\b(photo|photos|image|images|pic|pics|picture|pictures|selfie|video|videos|reel|clip|sticker|gif)\\b").containsMatchIn(msg) ->
+                    "Looks great, thanks for sharing!"
+                Regex("\\b(dinner|lunch|breakfast|food|eat|eating|hungry|biryani|coffee|tea)\\b").containsMatchIn(msg) ->
+                    "I'll let you know shortly!"
+                Regex("^(hi+|hello+|hey+|hlo+|yo+|sup+|good\\s*(morning|afternoon|evening)|gm)\\b[!.?]*$").containsMatchIn(msg) ->
+                    "Hey! What's up?"
+                Regex("\\b(call|free|talk|available|busy)\\b").containsMatchIn(msg) ->
+                    "Hey, I'm a bit tied up right now. I'll call you back soon."
+                Regex("\\b(thanks|thank\\s*you|thx|ty)\\b").containsMatchIn(msg) ->
+                    "You're welcome!"
+                app.contains("gmail") || app.contains("mail") || app.contains("outlook") ->
+                    "Thank you for your email. I have received it and will respond shortly."
+                else ->
+                    "Got your message! I'll get back to you shortly."
+            }
+        }
+
+        fun getPendingVoiceApprovalJson(): String {
+            val pending = pendingVoiceApproval ?: return "{}"
+            return JSONObject().apply {
+                put("senderName", pending.senderName)
+                put("appLabel", pending.appLabel)
+                put("packageName", pending.packageName)
+                put("draftedReply", pending.draftedReply)
+                put("createdAt", pending.createdAt)
+                put("state", voiceReplyState.name)
+            }.toString()
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -175,7 +264,15 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     private var cachedMaleVoice: Voice? = null
     private var cachedFemaleVoice: Voice? = null
     private var pendingWhisperText: String? = null
-    private var pendingWhisperTriggersMic = false
+    private var pendingWhisperUtterancePrefix: String = UTTERANCE_WHISPER_ALERT_PREFIX
+    private var pendingWhisperFlush: Boolean = false
+
+    private var headphoneRecognizer: SpeechRecognizer? = null
+    private var headphoneRecognizerActive = false
+    private var activeListenMode: VoiceReplyState = VoiceReplyState.IDLE
+    private var listenDeadlineMs: Long = 0L
+    private var listenTimeoutRunnable: Runnable? = null
+    private var wasWakeWordPausedForHeadphone = false
 
     private fun isMasterPowerOn(): Boolean {
         return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
@@ -260,33 +357,460 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
-                        if (utteranceId != null && utteranceId.startsWith(UTTERANCE_WHISPER_REPLY_PREFIX)) {
-                            mainHandler.post {
-                                startVoiceListening()
+                        if (utteranceId == null) return
+                        mainHandler.post {
+                            when {
+                                utteranceId.startsWith(UTTERANCE_WHISPER_REPLY_PREFIX) -> {
+                                    voiceReplyState = VoiceReplyState.AWAITING_REPLY_COMMAND
+                                    startVoiceListening(
+                                        mode = VoiceReplyState.AWAITING_REPLY_COMMAND,
+                                        timeoutMs = REPLY_COMMAND_TIMEOUT_MS
+                                    )
+                                }
+                                utteranceId.startsWith(UTTERANCE_VOICE_APPROVAL_PREFIX) -> {
+                                    if (pendingVoiceApproval != null) {
+                                        voiceReplyState = VoiceReplyState.AWAITING_VOICE_GRANT
+                                        startVoiceListening(
+                                            mode = VoiceReplyState.AWAITING_VOICE_GRANT,
+                                            timeoutMs = VOICE_GRANT_TIMEOUT_MS
+                                        )
+                                    } else {
+                                        voiceReplyState = VoiceReplyState.IDLE
+                                        resumeWakeWordIfPaused()
+                                    }
+                                }
+                                utteranceId.startsWith(UTTERANCE_VOICE_CONFIRM_PREFIX) -> {
+                                    if (pendingVoiceApproval == null) {
+                                        voiceReplyState = VoiceReplyState.IDLE
+                                        resumeWakeWordIfPaused()
+                                    }
+                                }
                             }
                         }
                     }
 
                     @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {}
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId == null) return
+                        mainHandler.post {
+                            if (utteranceId.startsWith(UTTERANCE_VOICE_APPROVAL_PREFIX) && pendingVoiceApproval != null) {
+                                voiceReplyState = VoiceReplyState.AWAITING_VOICE_GRANT
+                                startVoiceListening(
+                                    mode = VoiceReplyState.AWAITING_VOICE_GRANT,
+                                    timeoutMs = VOICE_GRANT_TIMEOUT_MS
+                                )
+                            } else if (utteranceId.startsWith(UTTERANCE_VOICE_CONFIRM_PREFIX)) {
+                                voiceReplyState = VoiceReplyState.IDLE
+                                resumeWakeWordIfPaused()
+                            }
+                        }
+                    }
                 })
             }
 
             val queued = pendingWhisperText
-            val shouldMic = pendingWhisperTriggersMic
+            val queuedPrefix = pendingWhisperUtterancePrefix
+            val queuedFlush = pendingWhisperFlush
             pendingWhisperText = null
-            pendingWhisperTriggersMic = false
+            pendingWhisperUtterancePrefix = UTTERANCE_WHISPER_ALERT_PREFIX
+            pendingWhisperFlush = false
             if (!queued.isNullOrBlank()) {
-                speakWhisperInternal(queued, shouldMic)
+                speakWhisperInternal(queued, queuedPrefix, flush = queuedFlush)
             }
         } else {
             whisperTtsReady = false
         }
     }
 
-    private fun startVoiceListening() {
+    private fun pauseWakeWordForHeadphoneMic() {
+        if (wasWakeWordPausedForHeadphone) return
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean("wake_word_enabled", false)) {
+            wasWakeWordPausedForHeadphone = true
+            WakeWordService.pauseForActiveMic(this)
+        }
+    }
+
+    private fun resumeWakeWordIfPaused() {
+        if (!wasWakeWordPausedForHeadphone) return
+        wasWakeWordPausedForHeadphone = false
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (isMasterPowerOn() && prefs.getBoolean("wake_word_enabled", false)) {
+            WakeWordService.resumeAfterActiveMic(this)
+        }
+    }
+
+    private fun stopHeadphoneRecognizerInternal(resumeWakeWord: Boolean = false) {
+        listenTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        listenTimeoutRunnable = null
+        headphoneRecognizerActive = false
+        try {
+            headphoneRecognizer?.cancel()
+            headphoneRecognizer?.destroy()
+        } catch (_: Exception) {
+            // ignore destroy race
+        }
+        headphoneRecognizer = null
+        if (resumeWakeWord) {
+            resumeWakeWordIfPaused()
+        }
+    }
+
+    private fun startVoiceListening(
+        mode: VoiceReplyState = VoiceReplyState.AWAITING_REPLY_COMMAND,
+        timeoutMs: Long = REPLY_COMMAND_TIMEOUT_MS
+    ) {
         if (!isMasterPowerOn()) return
-        AndroidBridge.startVoiceListeningFromService(this)
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            AndroidBridge.startVoiceListeningFromService(this)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            AndroidBridge.startVoiceListeningFromService(this)
+            return
+        }
+
+        mainHandler.post {
+            activeListenMode = mode
+            voiceReplyState = mode
+            listenDeadlineMs = System.currentTimeMillis() + timeoutMs
+            pauseWakeWordForHeadphoneMic()
+            launchHeadphoneRecognizerAttempt(mode)
+            scheduleHeadphoneListenTimeout(mode, timeoutMs)
+        }
+    }
+
+    private fun scheduleHeadphoneListenTimeout(mode: VoiceReplyState, timeoutMs: Long) {
+        listenTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (activeListenMode != mode) return@Runnable
+            stopHeadphoneRecognizerInternal(resumeWakeWord = false)
+            if (mode == VoiceReplyState.AWAITING_VOICE_GRANT && pendingVoiceApproval != null) {
+                pendingVoiceApproval = null
+                voiceReplyState = VoiceReplyState.IDLE
+                activeListenMode = VoiceReplyState.IDLE
+                val honorific = getHonorificLabel()
+                queueHeadphoneSpeak("Reply canceled, $honorific.", UTTERANCE_VOICE_CONFIRM_PREFIX, flush = true)
+            } else {
+                voiceReplyState = VoiceReplyState.IDLE
+                activeListenMode = VoiceReplyState.IDLE
+                resumeWakeWordIfPaused()
+            }
+        }
+        listenTimeoutRunnable = r
+        mainHandler.postDelayed(r, timeoutMs)
+    }
+
+    private fun launchHeadphoneRecognizerAttempt(mode: VoiceReplyState) {
+        try {
+            try {
+                headphoneRecognizer?.cancel()
+                headphoneRecognizer?.destroy()
+            } catch (_: Exception) {}
+            headphoneRecognizer = null
+
+            val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            headphoneRecognizer = recognizer
+            headphoneRecognizerActive = true
+
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {}
+
+                override fun onResults(results: Bundle?) {
+                    headphoneRecognizerActive = false
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    if (matches.isNotEmpty()) {
+                        val handled = processHeadphoneSpeechResults(matches, fromNativeListener = true)
+                        if (handled) return
+                    }
+                    // If nothing matched and time remains in current window, keep listening
+                    val remaining = listenDeadlineMs - System.currentTimeMillis()
+                    if (activeListenMode == mode && remaining > 1000L && voiceReplyState == mode) {
+                        mainHandler.postDelayed({
+                            if (activeListenMode == mode && voiceReplyState == mode && System.currentTimeMillis() < listenDeadlineMs) {
+                                launchHeadphoneRecognizerAttempt(mode)
+                            }
+                        }, 250L)
+                    } else if (activeListenMode == mode) {
+                        listenTimeoutRunnable?.run()
+                    }
+                }
+
+                override fun onError(error: Int) {
+                    headphoneRecognizerActive = false
+                    val remaining = listenDeadlineMs - System.currentTimeMillis()
+                    val isRetryable = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                    if (isRetryable && activeListenMode == mode && remaining > 1200L && voiceReplyState == mode) {
+                        val retryDelay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 500L else 250L
+                        mainHandler.postDelayed({
+                            if (activeListenMode == mode && voiceReplyState == mode && System.currentTimeMillis() < listenDeadlineMs) {
+                                launchHeadphoneRecognizerAttempt(mode)
+                            }
+                        }, retryDelay)
+                    } else if (activeListenMode == mode && remaining <= 1200L) {
+                        listenTimeoutRunnable?.run()
+                    }
+                }
+            })
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+            }
+            recognizer.startListening(intent)
+        } catch (_: Exception) {
+            headphoneRecognizerActive = false
+        }
+    }
+
+    /**
+     * Handles voice utterances directly inside SachuNotificationListenerService
+     * (works even when screen is off or MainActivity is in the background).
+     * Returns true if the utterance was consumed by the headphone reply state machine.
+     */
+    fun handleExternalVoiceCommand(candidates: List<String>): Boolean {
+        return processHeadphoneSpeechResults(candidates, fromNativeListener = false)
+    }
+
+    private fun processHeadphoneSpeechResults(
+        candidates: List<String>,
+        fromNativeListener: Boolean
+    ): Boolean {
+        if (!isMasterPowerOn() || candidates.isEmpty()) return false
+        val combined = candidates.joinToString(" ")
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[.,!?'\"]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (combined.isEmpty()) return false
+
+        val honorific = getHonorificLabel()
+
+        // 1. AWAITING_VOICE_GRANT state: execute or discard pendingVoiceApproval
+        val pending = pendingVoiceApproval
+        if (voiceReplyState == VoiceReplyState.AWAITING_VOICE_GRANT && pending != null) {
+            if (VOICE_CANCEL_REGEX.containsMatchIn(combined)) {
+                stopHeadphoneRecognizerInternal(resumeWakeWord = false)
+                pendingVoiceApproval = null
+                voiceReplyState = VoiceReplyState.IDLE
+                activeListenMode = VoiceReplyState.IDLE
+                queueHeadphoneSpeak("Reply canceled, $honorific.", UTTERANCE_VOICE_CONFIRM_PREFIX, flush = true)
+                return true
+            }
+            if (VOICE_GRANT_REGEX.containsMatchIn(combined)) {
+                stopHeadphoneRecognizerInternal(resumeWakeWord = false)
+                pendingVoiceApproval = null
+                voiceReplyState = VoiceReplyState.IDLE
+                activeListenMode = VoiceReplyState.IDLE
+                Thread {
+                    val sentOk = AndroidBridge.dispatchUniversalReplyFromService(
+                        applicationContext,
+                        pending.senderName,
+                        pending.draftedReply
+                    )
+                    mainHandler.post {
+                        val confirmMsg = if (sentOk) {
+                            "Granted. Reply sent to ${pending.senderName}, $honorific."
+                        } else {
+                            "Granted, but I could not send the reply to ${pending.senderName}, $honorific."
+                        }
+                        queueHeadphoneSpeak(confirmMsg, UTTERANCE_VOICE_CONFIRM_PREFIX, flush = true)
+                    }
+                }.start()
+                return true
+            }
+            return fromNativeListener
+        }
+
+        // 2. "reply yourself" / "you reply" / "auto reply" / "handle it"
+        if (REPLY_YOURSELF_REGEX.containsMatchIn(combined)) {
+            val targetEntry = lastIncomingNotification ?: return false
+            stopHeadphoneRecognizerInternal(resumeWakeWord = false)
+            activeListenMode = VoiceReplyState.IDLE
+            triggerSmartReplyDraftAndPrompt(targetEntry)
+            return true
+        }
+
+        // 3. Explicit cancel during AWAITING_REPLY_COMMAND
+        if (fromNativeListener && activeListenMode == VoiceReplyState.AWAITING_REPLY_COMMAND) {
+            if (VOICE_CANCEL_REGEX.containsMatchIn(combined)) {
+                stopHeadphoneRecognizerInternal(resumeWakeWord = false)
+                voiceReplyState = VoiceReplyState.IDLE
+                activeListenMode = VoiceReplyState.IDLE
+                queueHeadphoneSpeak("Okay, $honorific.", UTTERANCE_VOICE_CONFIRM_PREFIX, flush = true)
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fun resolvePendingVoiceApprovalFromBridge(granted: Boolean): Pair<Boolean, String> {
+        val pending = pendingVoiceApproval
+            ?: return false to "No pending headphone reply to resolve."
+        val honorific = getHonorificLabel()
+        stopHeadphoneRecognizerInternal(resumeWakeWord = false)
+        pendingVoiceApproval = null
+        voiceReplyState = VoiceReplyState.IDLE
+        activeListenMode = VoiceReplyState.IDLE
+        return if (granted) {
+            val sentOk = AndroidBridge.dispatchUniversalReplyFromService(
+                applicationContext,
+                pending.senderName,
+                pending.draftedReply
+            )
+            val msg = if (sentOk) {
+                "Granted. Reply sent to ${pending.senderName}, $honorific."
+            } else {
+                "Could not send reply to ${pending.senderName}, $honorific."
+            }
+            resumeWakeWordIfPaused()
+            sentOk to msg
+        } else {
+            resumeWakeWordIfPaused()
+            true to "Reply canceled, $honorific."
+        }
+    }
+
+    private fun triggerSmartReplyDraftAndPrompt(entry: CachedReplyEntry) {
+        val honorific = getHonorificLabel()
+        draftSmartReplyWithGeminiFallback(entry) { draftedReply ->
+            mainHandler.post {
+                if (!isMasterPowerOn()) return@post
+                pendingVoiceApproval = PendingReply(
+                    senderName = entry.senderName,
+                    appLabel = entry.appLabel,
+                    packageName = entry.packageName,
+                    draftedReply = draftedReply
+                )
+                voiceReplyState = VoiceReplyState.AWAITING_VOICE_GRANT
+                val prompt = "$honorific, I prepared a reply to ${entry.senderName} on ${entry.appLabel}: '$draftedReply'. Say granted to send, or cancel to discard."
+                queueHeadphoneSpeak(prompt, UTTERANCE_VOICE_APPROVAL_PREFIX, flush = true)
+            }
+        }
+    }
+
+    private fun draftSmartReplyWithGeminiFallback(
+        entry: CachedReplyEntry,
+        onDraftReady: (String) -> Unit
+    ) {
+        val localFallback = generateLocalSmartReply(entry.messageText, entry.appLabel)
+        val apiKey = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(KEY_GEMINI_API_KEY, "")
+            .orEmpty()
+            .trim()
+        val msg = entry.messageText.trim()
+        val isSimpleRule = msg.isEmpty() ||
+            Regex("\\b(how\\s+are\\s+you|how\\s+r\\s+u|hru|where\\s+are\\s+you|where\\s+r\\s+u)\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(msg)
+
+        if (apiKey.isEmpty() || isSimpleRule || !AndroidBridge.checkNetworkAvailable(applicationContext)) {
+            onDraftReady(localFallback)
+            return
+        }
+
+        val delivered = AtomicBoolean(false)
+        val timeoutRunnable = Runnable {
+            if (delivered.compareAndSet(false, true)) {
+                onDraftReady(localFallback)
+            }
+        }
+        mainHandler.postDelayed(timeoutRunnable, GEMINI_TIMEOUT_MS)
+
+        Thread {
+            val draft = try {
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_FAST_MODEL:generateContent?key=$apiKey")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 1500
+                    readTimeout = 1900
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                val promptText = buildString {
+                    append("Draft ONLY a natural, concise 1-sentence first-person reply to send on ")
+                    append(entry.appLabel)
+                    append(" to ")
+                    append(entry.senderName)
+                    append(". Incoming message: \"")
+                    append(msg.take(220))
+                    append("\". No quotes, no labels, no extra commentary.")
+                }
+                val body = JSONObject().apply {
+                    put("contents", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("parts", JSONArray().apply {
+                                put(JSONObject().apply { put("text", promptText) })
+                            })
+                        })
+                    })
+                    put("generationConfig", JSONObject().apply {
+                        put("maxOutputTokens", 48)
+                        put("temperature", 0.5)
+                    })
+                }
+                conn.outputStream.use { os ->
+                    os.write(body.toString().toByteArray(Charsets.UTF_8))
+                }
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                    conn.disconnect()
+                    val json = JSONObject(raw)
+                    val text = json.optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text")
+                        .orEmpty()
+                        .trim()
+                        .replace(Regex("^[\"'“”]+|[\"'“”]+$"), "")
+                        .replace(Regex("^(?:reply|message)\\s*:\\s*", RegexOption.IGNORE_CASE), "")
+                        .trim()
+                    if (text.isNotEmpty()) text else localFallback
+                } else {
+                    conn.disconnect()
+                    localFallback
+                }
+            } catch (_: Exception) {
+                localFallback
+            }
+
+            if (delivered.compareAndSet(false, true)) {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                onDraftReady(draft)
+            }
+        }.start()
+    }
+
+    private fun queueHeadphoneSpeak(text: String, utterancePrefix: String, flush: Boolean = false) {
+        mainHandler.post {
+            if (!isMasterPowerOn()) return@post
+            if (!whisperTtsReady || whisperTts == null) {
+                pendingWhisperText = text
+                pendingWhisperUtterancePrefix = utterancePrefix
+                pendingWhisperFlush = flush
+                initWhisperTtsIfNeeded()
+                return@post
+            }
+            speakWhisperInternal(text, utterancePrefix, flush)
+        }
     }
 
     private fun maybeWhisperNotification(entry: CachedReplyEntry) {
@@ -310,33 +834,31 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
         mainHandler.post {
             if (!isWhisperEnabled() || !areEarphonesConnected()) return@post
-            if (!whisperTtsReady || whisperTts == null) {
-                pendingWhisperText = spoken
-                pendingWhisperTriggersMic = !isCall
-                initWhisperTtsIfNeeded()
-                return@post
-            }
-            speakWhisperInternal(spoken, triggerMicAfter = !isCall)
+            val prefix = if (isCall) UTTERANCE_WHISPER_ALERT_PREFIX else UTTERANCE_WHISPER_REPLY_PREFIX
+            queueHeadphoneSpeak(spoken, prefix, flush = false)
         }
     }
 
-    private fun speakWhisperInternal(text: String, triggerMicAfter: Boolean) {
+    private fun speakWhisperInternal(
+        text: String,
+        utterancePrefix: String,
+        flush: Boolean = false
+    ) {
         val engine = whisperTts ?: return
         try {
             val isFemale = getHonorificLabel() == "Ma'am"
             val chosen = if (isFemale) cachedFemaleVoice else cachedMaleVoice
             if (chosen != null) {
                 engine.voice = chosen
-                engine.setPitch(if (isFemale) 1.08f else 0.72f)
-            } else {
-                engine.setPitch(if (isFemale) 1.08f else 0.72f)
             }
+            engine.setPitch(if (isFemale) 1.08f else 0.72f)
+            engine.setSpeechRate(if (isFemale) 1.00f else 0.92f)
 
-            val prefix = if (triggerMicAfter) UTTERANCE_WHISPER_REPLY_PREFIX else UTTERANCE_WHISPER_ALERT_PREFIX
             val params = Bundle().apply {
-                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 0.72f)
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 0.85f)
             }
-            engine.speak(text, TextToSpeech.QUEUE_ADD, params, "$prefix${System.currentTimeMillis()}")
+            val queueMode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            engine.speak(text, queueMode, params, "$utterancePrefix${System.currentTimeMillis()}")
         } catch (_: Exception) {
             // ignore speak error
         }
@@ -344,8 +866,13 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        stopHeadphoneRecognizerInternal(resumeWakeWord = true)
+        pendingVoiceApproval = null
+        voiceReplyState = VoiceReplyState.IDLE
+        activeListenMode = VoiceReplyState.IDLE
         pendingWhisperText = null
-        pendingWhisperTriggersMic = false
+        pendingWhisperUtterancePrefix = UTTERANCE_WHISPER_ALERT_PREFIX
+        pendingWhisperFlush = false
         whisperTtsReady = false
         try {
             whisperTts?.stop()
@@ -388,7 +915,15 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         sbn ?: return
-        replyEntriesByKey.remove(sbn.key)
+        val removedKey = sbn.key
+        val removedEntry = replyEntriesByKey.remove(removedKey)
+        if (removedEntry != null) {
+            val mapKey = "${removedEntry.appLabel.lowercase(Locale.ROOT)}:${removedEntry.senderName.lowercase(Locale.ROOT)}"
+            if (replyEntriesByAppSender[mapKey]?.key == removedKey) {
+                replyEntriesByAppSender.remove(mapKey)
+            }
+        }
+        recentItems.removeAll { it.key == removedKey }
     }
 
     private fun isCommunicationOrSocialApp(pkg: String, hasRemoteInput: Boolean, category: String): Boolean {
@@ -706,6 +1241,162 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             )
         }
         return array.toString()
+    }
+
+    /**
+     * Returns all active unread notifications across messaging, social, and email apps
+     * grouped by app (ignoring system/ongoing/progress alerts and group summary wrappers).
+     */
+    fun getUnreadMessagesByAppJson(): String {
+        if (!isMasterPowerOn()) return "[]"
+
+        val collected = LinkedHashMap<String, CapturedNotification>()
+
+        // 1. Prefer live activeNotifications from Android NotificationListenerService
+        try {
+            val live = activeNotifications ?: emptyArray()
+            for (sbn in live) {
+                val pkg = sbn.packageName ?: continue
+                if (pkg == packageName || IGNORED_PACKAGES.contains(pkg)) continue
+                val notif = sbn.notification ?: continue
+                if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
+                if (sbn.isOngoing) continue
+                if ((notif.flags and Notification.FLAG_ONGOING_EVENT) != 0) continue
+                if ((notif.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) continue
+
+                val category = notif.category.orEmpty()
+                if (IGNORED_CATEGORIES.contains(category)) continue
+                val extras = notif.extras ?: continue
+                if (extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0) > 0) continue
+
+                val extracted = extractReplyAction(notif)
+                val hasDirectReply = extracted != null
+                if (!isCommunicationOrSocialApp(pkg, hasDirectReply, category)) continue
+
+                val rawConvTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
+                val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                val senderName = cleanSenderTitle(rawTitle.ifBlank { rawConvTitle })
+                    .ifBlank { cleanSenderTitle(rawConvTitle) }
+                val messageText = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+                    ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
+                if (senderName.isEmpty() && messageText.isEmpty()) continue
+                if (NOISE_TEXT_REGEX.containsMatchIn(messageText)) continue
+
+                val appLabel = try {
+                    val info = packageManager.getApplicationInfo(pkg, 0)
+                    packageManager.getApplicationLabel(info).toString().trim().ifBlank { pkg }
+                } catch (_: PackageManager.NameNotFoundException) {
+                    pkg
+                }
+                val resolvedSender = senderName.ifBlank { appLabel }
+
+                // Skip non-replyable promo spam
+                if (!hasDirectReply && (category == Notification.CATEGORY_PROMO || PROMO_SPAM_REGEX.containsMatchIn("$resolvedSender $messageText"))) {
+                    continue
+                }
+
+                // Keep reply cache warm so "reply to X and say Y" works seamlessly
+                val entry = CachedReplyEntry(
+                    key = sbn.key,
+                    senderName = resolvedSender,
+                    appLabel = appLabel,
+                    packageName = pkg,
+                    messageText = messageText,
+                    category = category.ifBlank { if (hasDirectReply) "msg" else "other" },
+                    timestamp = sbn.postTime,
+                    replyAction = extracted?.first,
+                    remoteInput = extracted?.second,
+                    contentIntent = notif.contentIntent
+                )
+                replyEntriesByKey[sbn.key] = entry
+                replyEntriesByAppSender["${appLabel.lowercase(Locale.ROOT)}:${resolvedSender.lowercase(Locale.ROOT)}"] = entry
+
+                collected[sbn.key] = CapturedNotification(
+                    key = sbn.key,
+                    packageName = pkg,
+                    appLabel = appLabel,
+                    title = resolvedSender,
+                    text = messageText,
+                    timestamp = sbn.postTime,
+                    category = entry.category,
+                    canReply = hasDirectReply || notif.contentIntent != null,
+                    hasRemoteInput = hasDirectReply
+                )
+            }
+        } catch (_: Exception) {
+            // Fall through to cached recentItems
+        }
+
+        // 2. Fallback to cached recentItems if activeNotifications returned nothing
+        if (collected.isEmpty()) {
+            for (item in recentItems) {
+                if (item.packageName == packageName || IGNORED_PACKAGES.contains(item.packageName)) continue
+                if (IGNORED_CATEGORIES.contains(item.category)) continue
+                if (NOISE_TEXT_REGEX.containsMatchIn(item.text)) continue
+                if (!item.hasRemoteInput && (item.category == Notification.CATEGORY_PROMO || PROMO_SPAM_REGEX.containsMatchIn("${item.title} ${item.text}"))) {
+                    continue
+                }
+                collected[item.key] = item
+            }
+        }
+
+        data class AppGroup(
+            val appLabel: String,
+            val packageName: String,
+            var latestTimestamp: Long,
+            val messages: MutableList<CapturedNotification>
+        )
+
+        val groups = LinkedHashMap<String, AppGroup>()
+        for (item in collected.values.sortedByDescending { it.timestamp }) {
+            val existing = groups[item.packageName]
+            if (existing == null) {
+                groups[item.packageName] = AppGroup(
+                    appLabel = item.appLabel.ifBlank { item.packageName },
+                    packageName = item.packageName,
+                    latestTimestamp = item.timestamp,
+                    messages = mutableListOf(item)
+                )
+            } else {
+                existing.messages.add(item)
+                if (item.timestamp > existing.latestTimestamp) {
+                    existing.latestTimestamp = item.timestamp
+                }
+            }
+        }
+
+        val timeFmt = SimpleDateFormat("h:mm a", Locale.getDefault())
+        val result = JSONArray()
+        groups.values
+            .sortedWith(compareByDescending<AppGroup> { it.messages.size }.thenByDescending { it.latestTimestamp })
+            .forEach { group ->
+                val msgsArray = JSONArray()
+                group.messages.sortedByDescending { it.timestamp }.forEach { msg ->
+                    val formattedTime = try {
+                        timeFmt.format(Date(msg.timestamp))
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    msgsArray.put(
+                        JSONObject().apply {
+                            put("id", msg.key)
+                            put("sender", msg.title.ifBlank { group.appLabel })
+                            put("text", msg.text)
+                            put("time", formattedTime)
+                            put("hasDirectReply", msg.hasRemoteInput)
+                        }
+                    )
+                }
+                result.put(
+                    JSONObject().apply {
+                        put("appLabel", group.appLabel)
+                        put("packageName", group.packageName)
+                        put("unreadCount", group.messages.size)
+                        put("messages", msgsArray)
+                    }
+                )
+            }
+        return result.toString()
     }
 
     fun replyToNotification(key: String, replyText: String): Boolean {

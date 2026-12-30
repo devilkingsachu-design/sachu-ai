@@ -83,9 +83,14 @@ export class SachuVoiceEngine {
   private isSpeaking = false;
   private usingElevenLabsAudio = false;
   private muted = false;
+  private forceNativeTts = false;
   private speakStartMs = 0;
   private speakWordPulse = 0;
   private nativeTtsPollTimer: number | null = null;
+
+  setForceNativeTts(enabled: boolean): void {
+    this.forceNativeTts = enabled;
+  }
 
   setVoiceConfig(config: { apiKey?: string; honorific?: UserHonorific }): void {
     if (config.apiKey !== undefined) {
@@ -686,7 +691,7 @@ export class SachuVoiceEngine {
 
     const runId = ++this.speakRunId;
 
-    if (this.elevenLabsApiKey.trim() && this.canUseNetwork()) {
+    if (!this.forceNativeTts && this.elevenLabsApiKey.trim() && this.canUseNetwork()) {
       callbacks.onStart?.();
       void this.playElevenLabsAudio(cleaned, runId, callbacks).then((handled) => {
         if (handled || runId !== this.speakRunId || this.muted) return;

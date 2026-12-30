@@ -22,6 +22,21 @@ export interface ChatAttachment {
   sizeBytes?: number;
 }
 
+export interface UnreadMessageItem {
+  id: string;
+  sender: string;
+  text: string;
+  time: string;
+  hasDirectReply: boolean;
+}
+
+export interface UnreadAppGroup {
+  appLabel: string;
+  packageName: string;
+  unreadCount: number;
+  messages: UnreadMessageItem[];
+}
+
 export interface ChatMessage {
   id: string;
   role: 'assistant' | 'user';
@@ -29,6 +44,7 @@ export interface ChatMessage {
   timestamp: string;
   imageDataUrl?: string;
   attachment?: ChatAttachment;
+  unreadAppGroups?: UnreadAppGroup[];
 }
 
 export interface StoredSettings {
@@ -41,6 +57,7 @@ export interface StoredSettings {
   whisperNotificationsEnabled: boolean;
   wallpaperFitnessHudEnabled: boolean;
   honorific: UserHonorific;
+  secretDialCode: string;
 }
 
 export interface PermissionStatus {
@@ -258,6 +275,18 @@ export interface PendingConfirmation {
   payload: Record<string, string>;
 }
 
+export type MessageApprovalType = 'text' | 'reply' | 'voice_note' | 'sms';
+
+export interface PendingMessageApproval {
+  id: string;
+  app: string;
+  recipient: string;
+  message: string;
+  type: MessageApprovalType;
+  notificationKey?: string;
+  replyTarget?: string;
+}
+
 export interface AndroidBridgeAPI {
   // Core Gemini native HTTPS bridge
   httpPost?: (url: string, jsonBody: string) => string;
@@ -308,8 +337,11 @@ export interface AndroidBridgeAPI {
 
   // Communication, contacts & calendar
   getRecentNotifications?: () => string;
+  getUnreadMessagesByAppJson?: () => string;
   replyToNotification?: (key: string, text: string) => string;
   getLastIncomingNotificationJson?: () => string;
+  getPendingVoiceApprovalJson?: () => string;
+  resolvePendingVoiceApproval?: (granted: boolean) => string;
   replyToUniversalNotification?: (targetSenderOrApp: string, replyText: string) => string;
   getCatchUpSummaryJson?: () => string;
   getRecentSms?: (limit: number) => string;
@@ -362,9 +394,18 @@ export interface AndroidBridgeAPI {
   // Native Android TextToSpeech & ElevenLabs voice config sync
   setHonorific?: (honorific: string) => void;
   syncVoiceConfig?: (apiKey: string, voiceId: string, honorific: string) => void;
+  syncGeminiApiKey?: (apiKey: string) => void;
   speak?: (text: string) => void;
   stopSpeaking?: () => void;
   isSpeaking?: () => boolean;
+
+  // Secret "77777" private earpiece voice-call mode
+  setPrivateEarpieceCallMode?: (enabled: boolean) => void;
+  setPrivateCallSpeakerphone?: (enabled: boolean) => void;
+  isPrivateCallSpeakerphoneOn?: () => boolean;
+  playCallEndTone?: () => void;
+  getSecretDialCode?: () => string;
+  setSecretDialCode?: (code: string) => string;
 }
 
 export interface LockscreenTelemetry {
@@ -389,5 +430,6 @@ declare global {
     onDeviceUnlocked?: () => void;
     onDeviceLockBlocked?: (message: string) => void;
     onMasterPowerChanged?: (enabled: boolean) => void;
+    onStartEarpieceAiCall?: () => void;
   }
 }

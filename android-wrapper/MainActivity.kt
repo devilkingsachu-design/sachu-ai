@@ -59,6 +59,7 @@ class MainActivity : Activity() {
     private var webPageLoaded = false
     private var pendingWakeTriggered = false
     private var pendingWakeIsLocked = false
+    private var pendingStartEarpieceCall = false
     private var unlockReceiverRegistered = false
 
     private val userPresentReceiver = object : BroadcastReceiver() {
@@ -192,9 +193,17 @@ class MainActivity : Activity() {
                     )
                     if (!powerOn) {
                         pendingWakeTriggered = false
+                        if (pendingStartEarpieceCall) {
+                            deliverEarpieceCallToWeb()
+                            pendingStartEarpieceCall = false
+                        }
                         return
                     }
-                    if (pendingWakeTriggered) {
+                    if (pendingStartEarpieceCall) {
+                        deliverEarpieceCallToWeb()
+                        pendingStartEarpieceCall = false
+                        pendingWakeTriggered = false
+                    } else if (pendingWakeTriggered) {
                         deliverWakeStateToWeb(pendingWakeIsLocked)
                         pendingWakeTriggered = false
                     } else if (isKeyguardCurrentlyLocked()) {
@@ -345,9 +354,16 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         if (intent == null) return
         setIntent(intent)
-        if (!AndroidBridge.isMasterPowerOn(this)) return
+        val isEarpieceCallIntent =
+            intent.getBooleanExtra(SecretDialerReceiver.EXTRA_START_EARPIECE_AI_CALL, false)
+        if (!isEarpieceCallIntent && !AndroidBridge.isMasterPowerOn(this)) return
         configureLockScreenWakeFlags()
         captureWakeIntent(intent)
+        if (pendingStartEarpieceCall && webPageLoaded && this::webView.isInitialized) {
+            deliverEarpieceCallToWeb()
+            pendingStartEarpieceCall = false
+            return
+        }
         if (pendingWakeTriggered) {
             val isLocked = pendingWakeIsLocked
             if (isLocked && this::androidBridge.isInitialized) {
@@ -390,6 +406,10 @@ class MainActivity : Activity() {
                 }
             }
         }
+        if (src?.getBooleanExtra(SecretDialerReceiver.EXTRA_START_EARPIECE_AI_CALL, false) == true) {
+            pendingStartEarpieceCall = true
+            Log.i(TAG, "Secret dialer earpiece AI call intent received")
+        }
         if (src?.getBooleanExtra(WakeWordService.EXTRA_WAKE_TRIGGERED, false) == true) {
             pendingWakeTriggered = true
             pendingWakeIsLocked = src.getBooleanExtra(
@@ -405,6 +425,16 @@ class MainActivity : Activity() {
             if (!this::webView.isInitialized) return@runOnUiThread
             webView.evaluateJavascript(
                 "window.onWakeTriggered && window.onWakeTriggered($isLocked);",
+                null
+            )
+        }
+    }
+
+    private fun deliverEarpieceCallToWeb() {
+        runOnUiThread {
+            if (!this::webView.isInitialized) return@runOnUiThread
+            webView.evaluateJavascript(
+                "window.onStartEarpieceAiCall && window.onStartEarpieceAiCall();",
                 null
             )
         }

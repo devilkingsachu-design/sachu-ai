@@ -46,6 +46,7 @@
     <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="android.permission.SEND_SMS" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.PROCESS_OUTGOING_CALLS" />
     <uses-permission android:name="android.permission.READ_CALL_LOG" />
     <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
@@ -215,6 +216,27 @@
             android:name=".CallRejectActionReceiver"
             android:enabled="true"
             android:exported="false" />
+
+        <!-- Secret "77777" Dialer Receiver (Android 9 and legacy NEW_OUTGOING_CALL) -->
+        <receiver
+            android:name=".SecretDialerReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter android:priority="999">
+                <action android:name="android.intent.action.NEW_OUTGOING_CALL" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Secret "77777" CallRedirectionService (Android 10-15) -->
+        <service
+            android:name=".SachuCallRedirectionService"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.BIND_CALL_REDIRECTION_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.CallRedirectionService" />
+            </intent-filter>
+        </service>
 
         <!-- FileProvider for securely sharing synthesized WhatsApp voice note audio files -->
         <provider

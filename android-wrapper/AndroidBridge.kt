@@ -22,8 +22,10 @@ import android.hardware.camera2.CameraManager
 import android.location.Geocoder
 import android.location.LocationManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.ToneGenerator
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -281,6 +283,34 @@ class AndroidBridge(
             }
         }
 
+        fun dispatchUniversalReplyFromService(
+            context: Context,
+            senderName: String,
+            replyText: String
+        ): Boolean {
+            if (!isMasterPowerOn(context)) return false
+            val cleanSender = senderName.trim()
+            val cleanReply = replyText.trim()
+            if (cleanReply.isEmpty()) return false
+
+            // 1. Prefer active AndroidBridge (handles both RemoteInput AND direct WhatsApp auto-send fallback)
+            val bridge = activeInstance?.get()
+            if (bridge != null) {
+                return try {
+                    val raw = bridge.replyToUniversalNotification(cleanSender, cleanReply)
+                    JSONObject(raw).optBoolean("ok", false)
+                } catch (_: Exception) {
+                    false
+                }
+            }
+
+            // 2. Headless background path (screen off or MainActivity destroyed):
+            //    use SachuNotificationListenerService directly via RemoteInput / accessibility fallback.
+            val listener = SachuNotificationListenerService.instance ?: return false
+            val res = listener.replyToUniversalNotification(cleanSender, cleanReply)
+            return res.ok
+        }
+
         fun speakRelayAtMaxVolume(context: Context, text: String) {
             if (!isMasterPowerOn(context)) return
             val bridge = activeInstance?.get() ?: return
@@ -373,76 +403,56 @@ class AndroidBridge(
                 }
                 val tts = ttsInstance ?: return@TextToSpeech
 
-                try {
-                    val voices = tts.voices.orEmpty()
-                    val chosenVoice = if (isFemale) {
-                        voices.firstOrNull { v ->
-                            val name = v.name.lowercase(Locale.ROOT)
-                            v.locale?.language.equals("en", true) &&
-                                (name.contains("female") || name.contains("woman") || name.contains("enc") || name.contains("ena") || name.contains("gba") || name.contains("gbc") || name.contains("sfg") || name.contains("iog"))
-                        }
-                    } else {
-                        voices.firstOrNull { v ->
-                            val name = v.name.lowercase(Locale.ROOT)
-                            v.locale?.language.equals("en", true) &&
-                                (name.contains("male") || name.contains("man") || name.contains("end") || name.contains("ene") || name.contains("gbb") || name.contains("gbd") || name.contains("iol") || name.contains("iom"))
-                        }
-                    }
-                    if (chosenVoice != null) {
-                        tts.voice = chosenVoice
-                    }
-                } catch (_: Exception) {}
+                // Read persisted honorific from "sachu_prefs" ("honorific"), pick offline English voice,
+                // and set pitch/rate strictly AFTER assigning tts.voice (do NOT overwrite with tts.language).
+                CallRejectActionReceiver.applySachuVoiceProfile(appContext, tts)
 
-                tts.language = Locale.ENGLISH
-                if (isFemale) {
-                    tts.setPitch(1.08f)
-                    tts.setSpeechRate(1.00f)
-                } else {
-                    tts.setPitch(0.72f)
-                    tts.setSpeechRate(0.92f)
-                }
+                // Append trailing pause padding so TTS writes ~500ms of clean silence at the end of the WAV.
+                val paddedMessage = messageText + CallRejectActionReceiver.TRAILING_SILENCE_PADDING
 
                 tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
 
                     override fun onDone(utteranceId: String?) {
                         if (utteranceId == "ai_reject_voice") {
-                            if (!audioFile.exists() || audioFile.length() <= 100L) {
-                                Log.e("AIRejectReply", "WAV generation failed (empty or <= 100 bytes); fallback to SMS")
-                                fallbackToSendSms(appContext, clean10Digits, messageText)
-                                try { tts.shutdown() } catch (_: Exception) {}
-                                return
-                            }
-
-                            try {
-                                val uri = FileProvider.getUriForFile(
-                                    appContext,
-                                    "${appContext.packageName}.fileprovider",
-                                    audioFile
-                                )
-
-                                SachuAccessibilityService.pendingVoiceContact = searchQuery
-                                SachuAccessibilityService.pendingVoiceStage = 1
-                                SachuAccessibilityService.fallbackSmsNumber = clean10Digits
-                                SachuAccessibilityService.fallbackSmsMessage = messageText
-
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "audio/*"
-                                    setPackage("com.whatsapp")
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    clipData = ClipData.newUri(appContext.contentResolver, "Sachu Voice", uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                appContext.startActivity(shareIntent)
-                                SachuAccessibilityService.instance?.scheduleCleanVoiceAutoSend()
-                            } catch (e: Exception) {
-                                Log.e("AIRejectReply", "Failed to launch WhatsApp share intent: ${e.message}")
-                                fallbackToSendSms(appContext, clean10Digits, messageText)
-                            } finally {
-                                Handler(Looper.getMainLooper()).postDelayed({
+                            // Delay 700ms so Android finishes flushing final WAV audio frames to disk
+                            // before sharing to WhatsApp or shutting down TextToSpeech.
+                            Handler(Looper.getMainLooper()).postDelayed({
+                                if (!audioFile.exists() || audioFile.length() <= 100L) {
+                                    Log.e("AIRejectReply", "WAV generation failed (empty or <= 100 bytes); fallback to SMS")
+                                    fallbackToSendSms(appContext, clean10Digits, messageText)
                                     try { tts.shutdown() } catch (_: Exception) {}
-                                }, 5000L)
-                            }
+                                    return@postDelayed
+                                }
+
+                                try {
+                                    val uri = FileProvider.getUriForFile(
+                                        appContext,
+                                        "${appContext.packageName}.fileprovider",
+                                        audioFile
+                                    )
+
+                                    SachuAccessibilityService.pendingVoiceContact = searchQuery
+                                    SachuAccessibilityService.pendingVoiceStage = 1
+                                    SachuAccessibilityService.fallbackSmsNumber = clean10Digits
+                                    SachuAccessibilityService.fallbackSmsMessage = messageText
+
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "audio/*"
+                                        setPackage("com.whatsapp")
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        clipData = ClipData.newUri(appContext.contentResolver, "Sachu Voice", uri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    appContext.startActivity(shareIntent)
+                                    SachuAccessibilityService.instance?.scheduleCleanVoiceAutoSend()
+                                } catch (e: Exception) {
+                                    Log.e("AIRejectReply", "Failed to launch WhatsApp share intent: ${e.message}")
+                                    fallbackToSendSms(appContext, clean10Digits, messageText)
+                                } finally {
+                                    try { tts.shutdown() } catch (_: Exception) {}
+                                }
+                            }, 700L)
                         }
                     }
 
@@ -467,7 +477,7 @@ class AndroidBridge(
                 val params = Bundle().apply {
                     putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "ai_reject_voice")
                 }
-                val result = tts.synthesizeToFile(messageText, params, audioFile, "ai_reject_voice")
+                val result = tts.synthesizeToFile(paddedMessage, params, audioFile, "ai_reject_voice")
                 if (result == TextToSpeech.ERROR) {
                     Log.e("AIRejectReply", "synthesizeToFile returned ERROR; fallback to SMS")
                     fallbackToSendSms(appContext, clean10Digits, messageText)
@@ -519,13 +529,7 @@ class AndroidBridge(
         }
 
         fun getActiveHonorificLabel(context: Context): String {
-            return try {
-                val raw = context.getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
-                    .getString(KEY_USER_HONORIFIC, "Sir").orEmpty().trim().lowercase(Locale.ROOT)
-                if (raw == "ma'am" || raw == "maam" || raw == "madam") "Ma'am" else "Sir"
-            } catch (_: Exception) {
-                "Sir"
-            }
+            return CallRejectActionReceiver.getSavedHonorific(context)
         }
 
         fun isSpeakingFromService(): Boolean {
@@ -805,6 +809,10 @@ class AndroidBridge(
     @Volatile
     private var relayMediaPlayer: MediaPlayer? = null
     @Volatile
+    private var privateEarpieceCallMode = false
+    @Volatile
+    private var privateSpeakerphoneOn = false
+    @Volatile
     private var waVoiceSynthesizing = false
     @Volatile
     private var pfdVoice: ParcelFileDescriptor? = null
@@ -860,11 +868,7 @@ class AndroidBridge(
         if (status == TextToSpeech.SUCCESS) {
             isTtsReady = true
             tts?.apply {
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-                setAudioAttributes(attrs)
+                setAudioAttributes(buildTtsAudioAttributes())
                 cacheOfflineEnglishVoices(this)
                 applyHonorificVoiceSettings(this)
                 setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -876,41 +880,45 @@ class AndroidBridge(
 
                     override fun onDone(utteranceId: String?) {
                         if (utteranceId == "sachu_pfd_voice") {
-                            try { pfdVoice?.close() } catch (_: Exception) {}
-                            pfdVoice = null
-
                             val file = currentAudioFile
                             val contact = currentVoiceContact
                             currentAudioFile = null
                             currentVoiceContact = ""
+                            val pfdToClose = pfdVoice
+                            pfdVoice = null
 
-                            if (file == null || !file.exists() || file.length() <= 100L) {
-                                speak("Audio file generation failed")
-                                return
-                            }
+                            // Wait 700ms so Android flushes final WAV audio frames before closing/sharing.
+                            Handler(Looper.getMainLooper()).postDelayed({
+                                try { pfdToClose?.close() } catch (_: Exception) {}
 
-                            try {
-                                val targetPkg = resolveWhatsAppTargetPackage()
-                                val uri = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    file
-                                )
-                                SachuAccessibilityService.pendingVoiceContact = contact
-                                SachuAccessibilityService.pendingVoiceStage = 1
-
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "audio/*"
-                                    setPackage(targetPkg)
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    clipData = ClipData.newUri(context.contentResolver, "Sachu Voice", uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                if (file == null || !file.exists() || file.length() <= 100L) {
+                                    speak("Audio file generation failed")
+                                    return@postDelayed
                                 }
-                                context.startActivity(shareIntent)
-                                SachuAccessibilityService.instance?.scheduleCleanVoiceAutoSend()
-                            } catch (e: Exception) {
-                                speak("Audio file generation failed")
-                            }
+
+                                try {
+                                    val targetPkg = resolveWhatsAppTargetPackage()
+                                    val uri = FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        file
+                                    )
+                                    SachuAccessibilityService.pendingVoiceContact = contact
+                                    SachuAccessibilityService.pendingVoiceStage = 1
+
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "audio/*"
+                                        setPackage(targetPkg)
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        clipData = ClipData.newUri(context.contentResolver, "Sachu Voice", uri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    context.startActivity(shareIntent)
+                                    SachuAccessibilityService.instance?.scheduleCleanVoiceAutoSend()
+                                } catch (e: Exception) {
+                                    speak("Audio file generation failed")
+                                }
+                            }, 700L)
                         } else if (utteranceId == UTTERANCE_WA_VOICE_NOTE) {
                             dispatchPendingWhatsAppVoiceNote()
                         } else {
@@ -1044,6 +1052,7 @@ class AndroidBridge(
         currentHonorific = canonicalHonorific
         val resolvedVoiceId = if (isFemale) VOICE_ID_FEMALE else VOICE_ID_MALE
         prefs.edit()
+            .putString(CallRejectActionReceiver.KEY_HONORIFIC, canonicalHonorific)
             .putString(KEY_USER_HONORIFIC, canonicalHonorific)
             .putString(KEY_ELEVENLABS_VOICE_ID, resolvedVoiceId)
             .apply()
@@ -1071,6 +1080,7 @@ class AndroidBridge(
         prefs.edit()
             .putString(KEY_ELEVENLABS_API_KEY, cleanKey)
             .putString(KEY_ELEVENLABS_VOICE_ID, resolvedVoiceId)
+            .putString(CallRejectActionReceiver.KEY_HONORIFIC, canonicalHonorific)
             .putString(KEY_USER_HONORIFIC, canonicalHonorific)
             .apply()
         mainHandler.post {
@@ -1082,9 +1092,15 @@ class AndroidBridge(
         }
     }
 
+    @JavascriptInterface
+    fun syncGeminiApiKey(apiKey: String) {
+        prefs.edit()
+            .putString(SachuNotificationListenerService.KEY_GEMINI_API_KEY, apiKey.trim())
+            .apply()
+    }
+
     private fun isFemaleHonorific(): Boolean {
-        val raw = prefs.getString(KEY_USER_HONORIFIC, "Sir").orEmpty().trim().lowercase(Locale.ROOT)
-        return raw == "ma'am" || raw == "maam" || raw == "madam"
+        return CallRejectActionReceiver.getSavedHonorific(context) == "Ma'am"
     }
 
     private fun getFallbackTtsPitch(): Float {
@@ -1324,8 +1340,9 @@ class AndroidBridge(
                     val pfd = ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_WRITE)
                     pfdVoice = pfd
 
-                    applyHonorificVoiceSettings(engine)
-                    val result = engine.synthesizeToFile(cleanMsg, Bundle(), pfd, "sachu_pfd_voice")
+                    CallRejectActionReceiver.applySachuVoiceProfile(context, engine)
+                    val paddedMsg = cleanMsg + CallRejectActionReceiver.TRAILING_SILENCE_PADDING
+                    val result = engine.synthesizeToFile(paddedMsg, Bundle(), pfd, "sachu_pfd_voice")
                     if (result == TextToSpeech.ERROR) {
                         try { pfd.close() } catch (_: Exception) {}
                         pfdVoice = null
@@ -1528,14 +1545,10 @@ class AndroidBridge(
             if (queueMode == TextToSpeech.QUEUE_FLUSH) {
                 engine.stop()
             }
-            if (maxVolume) {
+            if (maxVolume && !privateEarpieceCallMode) {
                 maxMusicVolume()
             }
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build()
-            engine.setAudioAttributes(attrs)
+            engine.setAudioAttributes(buildTtsAudioAttributes())
 
             if (cachedMaleVoice == null && cachedFemaleVoice == null) {
                 cacheOfflineEnglishVoices(engine)
@@ -1721,13 +1734,12 @@ class AndroidBridge(
                     cacheFile.delete()
                     return@post
                 }
-                boostSpeakerphoneVolume()
+                if (!privateEarpieceCallMode) {
+                    boostSpeakerphoneVolume()
+                }
                 releaseRelayMediaPlayer()
                 try {
-                    val attrs = AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
+                    val attrs = buildTtsAudioAttributes()
                     val player = MediaPlayer().apply {
                         setAudioAttributes(attrs)
                         setDataSource(cacheFile.absolutePath)
@@ -1785,7 +1797,147 @@ class AndroidBridge(
         return relayAudioPlaying || ttsSpeaking || (try { tts?.isSpeaking == true } catch (_: Exception) { false })
     }
 
+    // --- 0a. Secret "77777" Private Earpiece Voice-Call Audio Routing ---
+
+    private fun buildTtsAudioAttributes(): AudioAttributes {
+        return AudioAttributes.Builder()
+            .setUsage(
+                if (privateEarpieceCallMode) {
+                    AudioAttributes.USAGE_VOICE_COMMUNICATION
+                } else {
+                    AudioAttributes.USAGE_MEDIA
+                }
+            )
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+    }
+
+    private fun applyCommunicationRoute(audioManager: AudioManager, speakerOn: Boolean) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val devices = audioManager.availableCommunicationDevices
+                val target: AudioDeviceInfo? = if (speakerOn) {
+                    devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                } else {
+                    devices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    } ?: devices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    } ?: devices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                    }
+                }
+                if (target != null) {
+                    audioManager.setCommunicationDevice(target)
+                }
+            }
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = speakerOn
+        } catch (e: Exception) {
+            Log.w("SachuAudio", "Failed to apply communication route (speakerOn=$speakerOn): ${e.message}")
+        }
+    }
+
+    @JavascriptInterface
+    fun setPrivateEarpieceCallMode(enabled: Boolean) {
+        privateEarpieceCallMode = enabled
+        privateSpeakerphoneOn = false
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        mainHandler.post {
+            try {
+                if (enabled) {
+                    audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+                    if (audioManager != null) {
+                        applyCommunicationRoute(audioManager, false)
+                    }
+                } else {
+                    if (audioManager != null) {
+                        @Suppress("DEPRECATION")
+                        audioManager.isSpeakerphoneOn = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            try {
+                                audioManager.clearCommunicationDevice()
+                            } catch (_: Exception) {
+                                // Ignore clearCommunicationDevice errors
+                            }
+                        }
+                        audioManager.mode = AudioManager.MODE_NORMAL
+                    }
+                }
+                tts?.setAudioAttributes(buildTtsAudioAttributes())
+                Log.i("SachuAudio", "Private earpiece call mode set to $enabled")
+            } catch (e: Exception) {
+                Log.e("SachuAudio", "setPrivateEarpieceCallMode($enabled) failed: ${e.message}")
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun setPrivateCallSpeakerphone(enabled: Boolean) {
+        privateSpeakerphoneOn = enabled
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        mainHandler.post {
+            try {
+                if (audioManager != null) {
+                    if (privateEarpieceCallMode) {
+                        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                    }
+                    applyCommunicationRoute(audioManager, enabled)
+                }
+                Log.i("SachuAudio", "Private call speakerphone set to $enabled")
+            } catch (e: Exception) {
+                Log.e("SachuAudio", "setPrivateCallSpeakerphone($enabled) failed: ${e.message}")
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun isPrivateCallSpeakerphoneOn(): Boolean {
+        return privateSpeakerphoneOn
+    }
+
+    @JavascriptInterface
+    fun playCallEndTone() {
+        Thread {
+            var toneGen: ToneGenerator? = null
+            try {
+                val streamType = if (privateEarpieceCallMode) {
+                    AudioManager.STREAM_VOICE_CALL
+                } else {
+                    AudioManager.STREAM_MUSIC
+                }
+                toneGen = ToneGenerator(streamType, 75)
+                toneGen.startTone(ToneGenerator.TONE_PROP_BEEP2, 180)
+                Thread.sleep(220L)
+            } catch (e: Exception) {
+                Log.w("SachuAudio", "playCallEndTone failed: ${e.message}")
+            } finally {
+                try {
+                    toneGen?.release()
+                } catch (_: Exception) {
+                    // Ignore release error
+                }
+            }
+        }.start()
+    }
+
+    @JavascriptInterface
+    fun getSecretDialCode(): String {
+        return SecretDialerReceiver.getSecretDialCode(context)
+    }
+
+    @JavascriptInterface
+    fun setSecretDialCode(code: String): String {
+        return SecretDialerReceiver.setSecretDialCode(context, code)
+    }
+
     fun release() {
+        if (privateEarpieceCallMode) {
+            setPrivateEarpieceCallMode(false)
+        }
         stopNativeListening()
         awaitingOrderVoiceConfirmation = false
         FloatingHologramService.hide(context)
@@ -2004,6 +2156,15 @@ class AndroidBridge(
                     nativeListeningActive = false
                     if (awaitingOrderVoiceConfirmation) {
                         handleOrderConfirmationUtterance(matches)
+                        return
+                    }
+                    // Route headphone "reply yourself" / AWAITING_VOICE_GRANT ("granted" / "cancel")
+                    // directly through the native Kotlin pipeline when active.
+                    if (matches.isNotEmpty() &&
+                        SachuNotificationListenerService.instance?.handleExternalVoiceCommand(matches) == true
+                    ) {
+                        nativeListeningDeliveredFinal = true
+                        stopNativeListeningInternal(resumeWakeWord = false)
                         return
                     }
                     if (text.isNotEmpty()) {
@@ -2954,6 +3115,14 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    fun getUnreadMessagesByAppJson(): String {
+        if (!isMasterPowerOn(context)) return "[]"
+        val service = SachuNotificationListenerService.instance
+            ?: return "[]"
+        return service.getUnreadMessagesByAppJson()
+    }
+
+    @JavascriptInterface
     fun replyToNotification(key: String, text: String): String {
         if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
         val service = SachuNotificationListenerService.instance
@@ -2967,6 +3136,21 @@ class AndroidBridge(
         if (!isMasterPowerOn(context)) return "{}"
         val service = SachuNotificationListenerService.instance ?: return "{}"
         return service.getLastIncomingNotificationJson()
+    }
+
+    @JavascriptInterface
+    fun getPendingVoiceApprovalJson(): String {
+        if (!isMasterPowerOn(context)) return "{}"
+        return SachuNotificationListenerService.getPendingVoiceApprovalJson()
+    }
+
+    @JavascriptInterface
+    fun resolvePendingVoiceApproval(granted: Boolean): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        val service = SachuNotificationListenerService.instance
+            ?: return statusJson(false, "Notification Listener is not enabled.")
+        val (ok, message) = service.resolvePendingVoiceApprovalFromBridge(granted)
+        return statusJson(ok, message)
     }
 
     @JavascriptInterface

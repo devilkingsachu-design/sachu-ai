@@ -7,6 +7,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
   Camera,
+  ClipboardPaste,
+  ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   Gamepad2,
   Image as ImageIcon,
@@ -23,9 +27,16 @@ import {
   Radio,
   Settings,
   Sparkles,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
-import { BRANDING, getGreetingMessage } from './config/branding';
+import {
+  BRANDING,
+  STORAGE_KEYS,
+  formatHonorificLabel,
+  getGreetingMessage,
+} from './config/branding';
 import { mountEnergyCoreScene, type CoreSceneController } from './core/scene';
 import {
   clearStoredKeys,
@@ -43,8 +54,14 @@ import {
   buildDailyBriefing,
   buildLocalScreenSummary,
   executeConfirmedAction,
+  executePendingMessageApproval,
+  formatMessageApprovalPrompt,
   generateOfflineContextualReply,
   isDeviceOnline,
+  isLikelyGroupChatName,
+  isMessageApprovalCancelCommand,
+  isMessageApprovalGrantCommand,
+  isRepeatLastResponseCommand,
   parseDirectWhatsAppChainCommand,
   routeAutonomousCommand,
 } from './services/agentRouter';
@@ -70,12 +87,12 @@ import type {
   ChatMessage,
   LockscreenTelemetry,
   PendingConfirmation,
+  PendingMessageApproval,
   RoutineMode,
   StoredSettings,
   UserHonorific,
 } from './types/assistant';
 import { OrbAvatar } from './components/OrbAvatar';
-import { InitializeCoreModal } from './components/InitializeCoreModal';
 import { EvoHomeSettings } from './components/EvoHomeSettings';
 import { TelemetryBar } from './components/TelemetryBar';
 import { LockscreenTelemetryHud } from './components/LockscreenTelemetryHud';
@@ -132,13 +149,35 @@ export default function App() {
 
   const [settings, setSettings] = useState<StoredSettings>(() => loadStoredSettings());
   const hasAnyKey = Boolean(settings.geminiKey || settings.openRouterKey);
+  const [skipApiOnboarding, setSkipApiOnboarding] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.SKIP_API_ONBOARDING) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [showApiOnboarding, setShowApiOnboarding] = useState<boolean>(() => {
+    try {
+      const savedUserKey = (localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ?? '').trim();
+      const skipped = localStorage.getItem(STORAGE_KEYS.SKIP_API_ONBOARDING) === 'true';
+      return !savedUserKey && !skipped;
+    } catch {
+      return false;
+    }
+  });
+  const [onboardingKeyInput, setOnboardingKeyInput] = useState('');
+  const [onboardingShowKey, setOnboardingShowKey] = useState(false);
+  const [onboardingError, setOnboardingError] = useState<string | null>(null);
 
   const [showSettings, setShowSettings] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [liveCallActive, setLiveCallActive] = useState(false);
+  const [earpieceCallActive, setEarpieceCallActive] = useState(false);
+  const [earpieceSpeakerOn, setEarpieceSpeakerOn] = useState(false);
+  const [earpieceCallSeconds, setEarpieceCallSeconds] = useState(0);
   const [muted, setMuted] = useState(false);
   const [status, setStatus] = useState<AssistantStatus>(() =>
-    hasAnyKey ? 'READY' : 'API KEY REQUIRED'
+    hasAnyKey || skipApiOnboarding ? 'READY' : 'API KEY REQUIRED'
   );
   const [messages, setMessages] = useState<ChatMessage[]>(() => [createGreetingMessage()]);
   const [inputText, setInputText] = useState('');
@@ -148,6 +187,8 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [previewInfoNote, setPreviewInfoNote] = useState<string | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
+  const [pendingMessageApproval, setPendingMessageApproval] = useState<PendingMessageApproval | null>(null);
+  const [expandedUnreadApp, setExpandedUnreadApp] = useState<Record<string, string | null>>({});
   const [sending, setSending] = useState(false);
   const [deviceLocked, setDeviceLocked] = useState(false);
   const [routineMode, setRoutineMode] = useState<RoutineMode>('normal');
@@ -174,6 +215,7 @@ export default function App() {
 
   const toastTimerRef = useRef<number | null>(null);
   const liveCallTimerRef = useRef<number | null>(null);
+  const earpieceTimerRef = useRef<number | null>(null);
   const sleepWindDownTimerRef = useRef<number | null>(null);
   const pendingVoiceDeleteRef = useRef(false);
   const pendingSleepAlarmRef = useRef(false);
@@ -187,7 +229,13 @@ export default function App() {
   const messagesRef = useRef(messages);
   const mutedRef = useRef(muted);
   const liveCallRef = useRef(liveCallActive);
+  const earpieceCallRef = useRef(earpieceCallActive);
+  const pendingMessageApprovalRef = useRef(pendingMessageApproval);
   const statusRef = useRef(status);
+
+  useEffect(() => {
+    pendingMessageApprovalRef.current = pendingMessageApproval;
+  }, [pendingMessageApproval]);
 
   useEffect(() => {
     deviceLockedRef.current = deviceLocked;
@@ -205,8 +253,22 @@ export default function App() {
         window.clearTimeout(sleepWindDownTimerRef.current);
         sleepWindDownTimerRef.current = null;
       }
+      if (earpieceCallRef.current) {
+        earpieceCallRef.current = false;
+        setEarpieceCallActive(false);
+        setEarpieceSpeakerOn(false);
+        setEarpieceCallSeconds(0);
+        if (earpieceTimerRef.current) {
+          window.clearInterval(earpieceTimerRef.current);
+          earpieceTimerRef.current = null;
+        }
+        voiceEngineRef.current?.setForceNativeTts(false);
+        window.AndroidBridge?.setPrivateEarpieceCallMode?.(false);
+      }
       setLiveCallActive(false);
       liveCallRef.current = false;
+      setPendingMessageApproval(null);
+      pendingMessageApprovalRef.current = null;
       voiceEngineRef.current?.stopListening();
       voiceEngineRef.current?.stopSpeaking();
       wakeWordRef.current?.stop();
@@ -628,12 +690,12 @@ export default function App() {
       setStatus('SYSTEM OFFLINE');
       return;
     }
-    if (!hasAnyKey) {
+    if (!hasAnyKey && !skipApiOnboarding) {
       setStatus('API KEY REQUIRED');
     } else if (status === 'API KEY REQUIRED' || status === 'SYSTEM OFFLINE') {
       setStatus('READY');
     }
-  }, [hasAnyKey, masterPowerOn, status]);
+  }, [hasAnyKey, skipApiOnboarding, masterPowerOn, status]);
 
   const handleUpdateSettings = useCallback((patch: Partial<StoredSettings>) => {
     saveStoredSettings(patch);
@@ -650,30 +712,82 @@ export default function App() {
     }
   }, []);
 
-  const handleActivateCore = useCallback(
-    (provider: AIProvider, apiKey: string, honorific: UserHonorific, infoNote?: string) => {
-      const trimmedKey = apiKey.trim();
-      const patch: Partial<StoredSettings> =
-        provider === 'gemini'
-          ? { provider, geminiKey: trimmedKey, honorific }
-          : { provider, openRouterKey: trimmedKey, honorific };
+  const handlePasteOnboardingKey = useCallback(async () => {
+    try {
+      let pasted = '';
+      if (navigator.clipboard?.readText) {
+        pasted = (await navigator.clipboard.readText()).trim();
+      }
+      if (!pasted && window.AndroidBridge?.getClipboardText) {
+        pasted = (window.AndroidBridge.getClipboardText() || '').trim();
+      }
+      if (pasted) {
+        setOnboardingKeyInput(pasted);
+        setOnboardingError(null);
+      } else {
+        setOnboardingError('Clipboard is empty. Copy your Gemini key first.');
+      }
+    } catch {
+      const nativeClip = (window.AndroidBridge?.getClipboardText?.() || '').trim();
+      if (nativeClip) {
+        setOnboardingKeyInput(nativeClip);
+        setOnboardingError(null);
+      } else {
+        setOnboardingError('Unable to read clipboard. Paste the key manually.');
+      }
+    }
+  }, []);
+
+  const handleSaveNeuralLinkKey = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      const trimmed = onboardingKeyInput.trim();
+      if (!trimmed.startsWith('AIza')) {
+        setOnboardingError('Enter a valid Gemini API key starting with "AIza".');
+        return;
+      }
+
+      localStorage.setItem(STORAGE_KEYS.GEMINI_API_KEY, trimmed);
+      localStorage.removeItem(STORAGE_KEYS.SKIP_API_ONBOARDING);
+      const patch: Partial<StoredSettings> = {
+        provider: 'gemini',
+        geminiKey: trimmed,
+      };
       saveStoredSettings(patch);
       setSettings((prev) => ({ ...prev, ...patch }));
-      setMessages((prev) =>
-        prev.map((msg) =>
-          msg.id.startsWith('greet-') ? { ...msg, text: getGreetingMessage(honorific) } : msg
-        )
-      );
+      setSkipApiOnboarding(false);
+      setOnboardingError(null);
+      setShowApiOnboarding(false);
+      setPreviewInfoNote(null);
+      setMasterPowerOn(true);
+      masterPowerRef.current = true;
       setStatus('READY');
-      if (infoNote) {
-        setPreviewInfoNote(infoNote);
-      } else {
-        setPreviewInfoNote(null);
-        showNotice(`${BRANDING.ASSISTANT_SHORT_NAME} core activated.`);
-      }
+      statusRef.current = 'READY';
+
+      // Trigger the existing 1.2s hologram Power-On animation cleanly
+      sceneControllerRef.current?.setMasterPower(false);
+      window.setTimeout(() => {
+        sceneControllerRef.current?.setMasterPower(true);
+      }, 60);
+
+      showNotice(`${BRANDING.ASSISTANT_SHORT_NAME} neural link activated.`);
     },
-    [showNotice]
+    [onboardingKeyInput, showNotice]
   );
+
+  const handleSkipApiOnboarding = useCallback(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.SKIP_API_ONBOARDING, 'true');
+    } catch {
+      // ignore storage errors
+    }
+    setSkipApiOnboarding(true);
+    setShowApiOnboarding(false);
+    setOnboardingError(null);
+    setStatus('READY');
+    statusRef.current = 'READY';
+    showNotice('Local Mode active. Add a Gemini key anytime in Settings.');
+  }, [showNotice]);
 
   const handleClearKeys = useCallback(() => {
     if (liveCallTimerRef.current) {
@@ -760,12 +874,165 @@ export default function App() {
       return;
     }
     if (liveCallTimerRef.current) window.clearTimeout(liveCallTimerRef.current);
+    const delayMs = earpieceCallRef.current ? 350 : 320;
     liveCallTimerRef.current = window.setTimeout(() => {
       liveCallTimerRef.current = null;
       if (!liveCallRef.current || !voiceEngineRef.current) return;
       void startLiveCallListening();
-    }, 320);
+    }, delayMs);
   }, [startLiveCallListening]);
+
+  const endEarpieceCall = useCallback(async () => {
+    if (liveCallTimerRef.current) {
+      window.clearTimeout(liveCallTimerRef.current);
+      liveCallTimerRef.current = null;
+    }
+    if (earpieceTimerRef.current) {
+      window.clearInterval(earpieceTimerRef.current);
+      earpieceTimerRef.current = null;
+    }
+    const wasActive = earpieceCallRef.current;
+    earpieceCallRef.current = false;
+    liveCallRef.current = false;
+    setEarpieceCallActive(false);
+    setEarpieceSpeakerOn(false);
+    setEarpieceCallSeconds(0);
+    setLiveCallActive(false);
+    setInterimTranscript('');
+
+    const engine = voiceEngineRef.current;
+    engine?.stopListening();
+    engine?.stopSpeaking();
+    engine?.setForceNativeTts(false);
+
+    try {
+      if (wasActive) {
+        window.AndroidBridge?.playCallEndTone?.();
+      }
+      window.AndroidBridge?.setPrivateEarpieceCallMode?.(false);
+    } catch {
+      // ignore outside APK
+    }
+
+    setStatus(
+      masterPowerRef.current
+        ? settingsRef.current.geminiKey || settingsRef.current.openRouterKey
+          ? 'READY'
+          : 'API KEY REQUIRED'
+        : 'SYSTEM OFFLINE'
+    );
+    await wakeLockRef.current?.disable();
+    showNotice('Secure voice link ended.');
+  }, [showNotice]);
+
+  const toggleEarpieceSpeaker = useCallback(() => {
+    setEarpieceSpeakerOn((prev) => {
+      const next = !prev;
+      try {
+        window.AndroidBridge?.setPrivateCallSpeakerphone?.(next);
+      } catch {
+        // ignore outside APK
+      }
+      return next;
+    });
+  }, []);
+
+  const startEarpieceCall = useCallback(async () => {
+    if (isWallpaperMode) return;
+    const engine = voiceEngineRef.current;
+    if (!engine) return;
+
+    if (liveCallTimerRef.current) {
+      window.clearTimeout(liveCallTimerRef.current);
+      liveCallTimerRef.current = null;
+    }
+    if (earpieceTimerRef.current) {
+      window.clearInterval(earpieceTimerRef.current);
+      earpieceTimerRef.current = null;
+    }
+
+    if (!masterPowerRef.current) {
+      masterPowerRef.current = true;
+      setMasterPowerOn(true);
+      try {
+        window.AndroidBridge?.setMasterPower?.(true);
+        localStorage.setItem('sachu_master_power_on', 'true');
+      } catch {
+        // ignore
+      }
+    }
+
+    setShowSettings(false);
+    if (mutedRef.current) {
+      setMuted(false);
+      engine.setMuted(false);
+    }
+
+    try {
+      window.AndroidBridge?.setPrivateEarpieceCallMode?.(true);
+    } catch {
+      // ignore outside APK
+    }
+
+    engine.stopListening();
+    engine.stopSpeaking();
+    engine.setForceNativeTts(true);
+
+    earpieceCallRef.current = true;
+    liveCallRef.current = true;
+    setEarpieceSpeakerOn(false);
+    setEarpieceCallSeconds(0);
+    setEarpieceCallActive(true);
+    setLiveCallActive(true);
+    setInterimTranscript('');
+
+    await wakeLockRef.current?.enable();
+
+    earpieceTimerRef.current = window.setInterval(() => {
+      setEarpieceCallSeconds((s) => s + 1);
+    }, 1000);
+
+    const label = formatHonorificLabel(settingsRef.current.honorific);
+    const greeting = `Hello, ${label}. Sachu AI secure voice link connected. How can I help you?`;
+    setStatus('SPEAKING');
+    engine.speak(greeting, {
+      onStart: () => {
+        if (earpieceCallRef.current) setStatus('SPEAKING');
+      },
+      onEnd: () => {
+        if (!earpieceCallRef.current || !liveCallRef.current) return;
+        scheduleLiveCallRelisten();
+      },
+    });
+  }, [isWallpaperMode, scheduleLiveCallRelisten]);
+
+  useEffect(() => {
+    if (isWallpaperMode) return;
+    window.onStartEarpieceAiCall = () => {
+      void startEarpieceCall();
+    };
+    return () => {
+      delete window.onStartEarpieceAiCall;
+    };
+  }, [isWallpaperMode, startEarpieceCall]);
+
+  useEffect(() => {
+    return () => {
+      if (earpieceTimerRef.current) {
+        window.clearInterval(earpieceTimerRef.current);
+        earpieceTimerRef.current = null;
+      }
+      if (earpieceCallRef.current) {
+        earpieceCallRef.current = false;
+        voiceEngineRef.current?.setForceNativeTts(false);
+        try {
+          window.AndroidBridge?.setPrivateEarpieceCallMode?.(false);
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
 
   const handleSend = useCallback(
     async (
@@ -801,25 +1068,18 @@ export default function App() {
       if (!rawText && !fileAttachment) return;
       if (sending) return;
 
-      // Support natural voice/text hang-up during continuous Live Voice Call mode
-      const normalizedCmd = rawText.toLowerCase();
+      // Support natural voice/text hang-up during continuous Live Voice Call or Private Earpiece Call mode
+      const normalizedCmd = rawText.toLowerCase().replace(/[.!?,]/g, '').trim();
       if (
         liveCallRef.current &&
         (normalizedCmd === 'end call' ||
           normalizedCmd === 'stop call' ||
           normalizedCmd === 'hang up' ||
+          normalizedCmd === 'goodbye' ||
+          normalizedCmd === 'good bye' ||
           normalizedCmd === 'call cut pannu' ||
           normalizedCmd === 'call end pannu')
       ) {
-        if (liveCallTimerRef.current) {
-          window.clearTimeout(liveCallTimerRef.current);
-          liveCallTimerRef.current = null;
-        }
-        setLiveCallActive(false);
-        liveCallRef.current = false;
-        voiceEngineRef.current?.stopListening();
-        voiceEngineRef.current?.stopSpeaking();
-        setInterimTranscript('');
         if (overridePrompt === undefined) setInputText('');
         setMessages((prev) => [
           ...prev,
@@ -833,9 +1093,104 @@ export default function App() {
             timestamp: formatTimestamp(),
           },
         ]);
+        if (earpieceCallRef.current) {
+          await endEarpieceCall();
+          return;
+        }
+        if (liveCallTimerRef.current) {
+          window.clearTimeout(liveCallTimerRef.current);
+          liveCallTimerRef.current = null;
+        }
+        setLiveCallActive(false);
+        liveCallRef.current = false;
+        voiceEngineRef.current?.stopListening();
+        voiceEngineRef.current?.stopSpeaking();
+        setInterimTranscript('');
         setStatus('READY');
         void wakeLockRef.current?.disable();
         return;
+      }
+
+      // 1. Intercept "say it again" / "repeat" / "pardon" — ALWAYS re-speak last assistant reply, NEVER send it anywhere
+      if (!fileAttachment && isRepeatLastResponseCommand(rawText)) {
+        const lastAssistantMsg = [...messagesRef.current]
+          .reverse()
+          .find((m) => m.role === 'assistant' && m.text.trim());
+        const textToRepeat =
+          lastAssistantMsg?.text.trim() ||
+          `I have not said anything yet, ${formatHonorificLabel(currentSettings.honorific)}.`;
+        if (overridePrompt === undefined) setInputText('');
+        setInterimTranscript('');
+        if (!mutedRef.current && voiceEngineRef.current) {
+          setStatus('SPEAKING');
+          voiceEngineRef.current.speak(textToRepeat, {
+            onStart: () => setStatus('SPEAKING'),
+            onEnd: () => {
+              if (liveCallRef.current) scheduleLiveCallRelisten();
+              else setStatus('READY');
+            },
+          });
+        } else {
+          showNotice(textToRepeat);
+          setStatus('READY');
+        }
+        return;
+      }
+
+      // 2. Intercept verbal "grant" / "confirm send" / "cancel" for a pending outgoing message approval
+      if (!fileAttachment && pendingMessageApprovalRef.current) {
+        if (isMessageApprovalGrantCommand(rawText)) {
+          const approval = pendingMessageApprovalRef.current;
+          pendingMessageApprovalRef.current = null;
+          setPendingMessageApproval(null);
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          const resultText = executePendingMessageApproval(approval);
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+            { id: `a-${Date.now() + 1}`, role: 'assistant', text: resultText, timestamp: formatTimestamp() },
+          ]);
+          if (!mutedRef.current && voiceEngineRef.current) {
+            setStatus('SPEAKING');
+            voiceEngineRef.current.speak(resultText, {
+              onStart: () => setStatus('SPEAKING'),
+              onEnd: () => {
+                if (liveCallRef.current) scheduleLiveCallRelisten();
+                else setStatus('READY');
+              },
+            });
+          } else {
+            setStatus('READY');
+          }
+          return;
+        }
+        if (isMessageApprovalCancelCommand(rawText)) {
+          const approval = pendingMessageApprovalRef.current;
+          pendingMessageApprovalRef.current = null;
+          setPendingMessageApproval(null);
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          const cancelText = `Cancelled message to ${approval.recipient} on ${approval.app}, ${formatHonorificLabel(currentSettings.honorific)}.`;
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+            { id: `a-${Date.now() + 1}`, role: 'assistant', text: cancelText, timestamp: formatTimestamp() },
+          ]);
+          if (!mutedRef.current && voiceEngineRef.current) {
+            setStatus('SPEAKING');
+            voiceEngineRef.current.speak(cancelText, {
+              onStart: () => setStatus('SPEAKING'),
+              onEnd: () => {
+                if (liveCallRef.current) scheduleLiveCallRelisten();
+                else setStatus('READY');
+              },
+            });
+          } else {
+            setStatus('READY');
+          }
+          return;
+        }
       }
 
       const defaultLabel =
@@ -947,8 +1302,34 @@ export default function App() {
             routineModeRef.current = routed.routineMode;
             setRoutineMode(routed.routineMode);
           }
+          if (routed.repeatLastResponse) {
+            localActionHandled = true;
+            const lastAssistantMsg = [...historySnapshot]
+              .reverse()
+              .find((m) => m.role === 'assistant' && m.text.trim());
+            speakAndAppend(
+              lastAssistantMsg?.text.trim() ||
+                `I have not said anything yet, ${formatHonorificLabel(currentSettings.honorific)}.`
+            );
+            return;
+          }
           if (routed.pendingConfirmation) {
             setPendingConfirmation(routed.pendingConfirmation);
+          }
+          if (routed.pendingMessageApproval) {
+            pendingMessageApprovalRef.current = routed.pendingMessageApproval;
+            setPendingMessageApproval(routed.pendingMessageApproval);
+            localActionHandled = true;
+            speakAndAppend(
+              routed.reply ||
+                formatMessageApprovalPrompt(
+                  routed.pendingMessageApproval.app,
+                  routed.pendingMessageApproval.recipient,
+                  routed.pendingMessageApproval.message,
+                  currentSettings.honorific
+                )
+            );
+            return;
           }
           if (routed.honorificChanged) {
             const nextHonorific = routed.honorificChanged;
@@ -968,7 +1349,38 @@ export default function App() {
             if (outcome.pendingConfirmation) {
               setPendingConfirmation(outcome.pendingConfirmation);
             }
+            if (outcome.pendingMessageApproval) {
+              pendingMessageApprovalRef.current = outcome.pendingMessageApproval;
+              setPendingMessageApproval(outcome.pendingMessageApproval);
+            }
             speakAndAppend(outcome.spokenReply);
+            return;
+          }
+          if (routed.unreadAppGroups && routed.unreadAppGroups.length > 0 && routed.reply) {
+            localActionHandled = true;
+            const summaryText = routed.reply;
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `unread-${Date.now()}`,
+                role: 'assistant',
+                text: summaryText,
+                timestamp: formatTimestamp(),
+                unreadAppGroups: routed.unreadAppGroups,
+              },
+            ]);
+            if (!mutedRef.current && voiceEngineRef.current) {
+              setStatus('SPEAKING');
+              voiceEngineRef.current.speak(summaryText, {
+                onStart: () => setStatus('SPEAKING'),
+                onEnd: () => {
+                  if (liveCallRef.current) scheduleLiveCallRelisten();
+                  else setStatus('READY');
+                },
+              });
+            } else {
+              setStatus('READY');
+            }
             return;
           }
           if (routed.handled && routed.reply) {
@@ -1106,53 +1518,31 @@ export default function App() {
               generatedReply = localSmartReply;
             }
 
-            const rawResult = window.AndroidBridge?.replyToUniversalNotification?.(target, generatedReply);
-            let parsedResult: { ok?: boolean; senderName?: string; appLabel?: string; message?: string } = {};
-            if (rawResult) {
-              try {
-                parsedResult = JSON.parse(rawResult) as typeof parsedResult;
-              } catch {
-                parsedResult = {};
-              }
-            }
-
-            if (parsedResult.ok === true) {
-              const resolvedSender = (parsedResult.senderName || senderName).trim();
-              const resolvedApp = (parsedResult.appLabel || appLabel).trim();
-              if (resolvedSender && resolvedSender !== 'Unknown sender') {
-                saveSessionEntities({ lastContactName: resolvedSender });
-              }
+            // NEVER auto-reply to group chats unless the user explicitly named that group
+            if (!target.trim() && isLikelyGroupChatName(senderName)) {
               speakAndAppend(
-                `I have replied to ${resolvedSender} on ${resolvedApp} saying: '${generatedReply}', ${label}.`
+                `Skipped auto-reply to group chat "${senderName}", ${label}. Name the group explicitly if you want me to draft a message for it.`
               );
               return;
             }
 
-            const fallbackContact =
-              target.trim() ||
-              (senderName && senderName !== 'Unknown sender' ? senderName : '') ||
-              loadSessionEntities().lastContactName?.trim() ||
-              '';
-            if (fallbackContact && window.AndroidBridge?.sendWhatsAppText) {
-              const waRaw = window.AndroidBridge.sendWhatsAppText(fallbackContact, generatedReply);
-              let waParsed: { ok?: boolean; message?: string } = {};
-              try {
-                waParsed = JSON.parse(waRaw) as typeof waParsed;
-              } catch {
-                waParsed = {};
-              }
-              if (waParsed.ok === true) {
-                saveSessionEntities({ lastContactName: fallbackContact });
-                speakAndAppend(
-                  `Sending '${generatedReply}' to ${fallbackContact} on WhatsApp, ${label}.`
-                );
-                return;
-              }
-            }
-
+            const approval: PendingMessageApproval = {
+              id: `msg-${Date.now()}`,
+              app: appLabel || 'WhatsApp',
+              recipient: senderName || target || 'Recent Sender',
+              message: generatedReply,
+              type: 'reply',
+              replyTarget: target,
+            };
+            pendingMessageApprovalRef.current = approval;
+            setPendingMessageApproval(approval);
             speakAndAppend(
-              parsedResult.message ||
-                `Unable to send the reply to ${senderName} on ${appLabel}, ${label}.`
+              formatMessageApprovalPrompt(
+                approval.app,
+                approval.recipient,
+                approval.message,
+                currentSettings.honorific
+              )
             );
             return;
           }
@@ -1172,6 +1562,10 @@ export default function App() {
             }
             if (outcome.pendingConfirmation) {
               setPendingConfirmation(outcome.pendingConfirmation);
+            }
+            if (outcome.pendingMessageApproval) {
+              pendingMessageApprovalRef.current = outcome.pendingMessageApproval;
+              setPendingMessageApproval(outcome.pendingMessageApproval);
             }
             speakAndAppend(outcome.spokenReply);
             return;
@@ -1216,10 +1610,22 @@ export default function App() {
         if (!fileAttachment && rawText) {
           const directWa = parseDirectWhatsAppChainCommand(rawText);
           if (directWa) {
-            const label = settingsRef.current.honorific === "ma'am" ? "Ma'am" : 'Sir';
-            window.AndroidBridge?.sendWhatsAppDirect?.(directWa.contactName, directWa.messageText);
+            const approval: PendingMessageApproval = {
+              id: `msg-${Date.now()}`,
+              app: 'WhatsApp',
+              recipient: directWa.contactName,
+              message: directWa.messageText,
+              type: 'text',
+            };
+            pendingMessageApprovalRef.current = approval;
+            setPendingMessageApproval(approval);
             speakAndAppend(
-              `On it, ${label}. Opening WhatsApp to send "${directWa.messageText}" to ${directWa.contactName}.`
+              formatMessageApprovalPrompt(
+                approval.app,
+                approval.recipient,
+                approval.message,
+                settingsRef.current.honorific
+              )
             );
             return;
           }
@@ -1231,6 +1637,10 @@ export default function App() {
             }
             if (outcome.pendingConfirmation) {
               setPendingConfirmation(outcome.pendingConfirmation);
+            }
+            if (outcome.pendingMessageApproval) {
+              pendingMessageApprovalRef.current = outcome.pendingMessageApproval;
+              setPendingMessageApproval(outcome.pendingMessageApproval);
             }
             speakAndAppend(outcome.spokenReply);
             return;
@@ -1257,7 +1667,7 @@ export default function App() {
         setSending(false);
       }
     },
-    [attachedFile, inputText, scheduleLiveCallRelisten, sending]
+    [attachedFile, endEarpieceCall, inputText, scheduleLiveCallRelisten, sending]
   );
 
   const handleConfirmPending = useCallback(() => {
@@ -1293,6 +1703,68 @@ export default function App() {
       });
     }
   }, [pendingConfirmation, showNotice]);
+
+  const handleGrantMessageApproval = useCallback(() => {
+    if (!masterPowerRef.current) return;
+    const current = pendingMessageApprovalRef.current;
+    if (!current) return;
+    if (deviceLockedRef.current || window.AndroidBridge?.isDeviceLocked?.() === true) {
+      const lockMsg = 'LOCKED: Please unlock your device first.';
+      deviceLockedRef.current = true;
+      setDeviceLocked(true);
+      showNotice(lockMsg);
+      return;
+    }
+    pendingMessageApprovalRef.current = null;
+    setPendingMessageApproval(null);
+    const outcome = executePendingMessageApproval(current);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `msg-sent-${Date.now()}`,
+        role: 'assistant',
+        text: outcome,
+        timestamp: formatTimestamp(),
+      },
+    ]);
+    if (!mutedRef.current && voiceEngineRef.current) {
+      setStatus('SPEAKING');
+      voiceEngineRef.current.speak(outcome, {
+        onStart: () => setStatus('SPEAKING'),
+        onEnd: () => {
+          if (liveCallRef.current) scheduleLiveCallRelisten();
+          else setStatus('READY');
+        },
+      });
+    }
+  }, [scheduleLiveCallRelisten, showNotice]);
+
+  const handleCancelMessageApproval = useCallback(() => {
+    const current = pendingMessageApprovalRef.current;
+    pendingMessageApprovalRef.current = null;
+    setPendingMessageApproval(null);
+    if (!current) return;
+    const msg = `Cancelled message to ${current.recipient} on ${current.app}, ${formatHonorificLabel(settingsRef.current.honorific)}.`;
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `msg-cancel-${Date.now()}`,
+        role: 'assistant',
+        text: msg,
+        timestamp: formatTimestamp(),
+      },
+    ]);
+    if (!mutedRef.current && voiceEngineRef.current) {
+      setStatus('SPEAKING');
+      voiceEngineRef.current.speak(msg, {
+        onStart: () => setStatus('SPEAKING'),
+        onEnd: () => {
+          if (liveCallRef.current) scheduleLiveCallRelisten();
+          else setStatus('READY');
+        },
+      });
+    }
+  }, [scheduleLiveCallRelisten]);
 
   const handleToggleConfirmedFile = useCallback((path: string) => {
     setPendingConfirmation((prev) => {
@@ -1931,6 +2403,95 @@ export default function App() {
                     <p className="text-[13.5px] leading-relaxed text-slate-100 sm:text-sm">
                       {msg.text}
                     </p>
+
+                    {msg.unreadAppGroups && msg.unreadAppGroups.length > 0 && (
+                      <div className="mt-3 space-y-2.5">
+                        <div className="flex flex-wrap gap-2">
+                          {msg.unreadAppGroups.map((group) => {
+                            const isOpen = expandedUnreadApp[msg.id] === group.packageName;
+                            return (
+                              <button
+                                key={group.packageName}
+                                type="button"
+                                aria-expanded={isOpen}
+                                onClick={() =>
+                                  setExpandedUnreadApp((prev) => ({
+                                    ...prev,
+                                    [msg.id]: isOpen ? null : group.packageName,
+                                  }))
+                                }
+                                className={`inline-flex cursor-pointer items-center gap-2.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-all ${
+                                  isOpen
+                                    ? 'border-cyan-300/80 bg-cyan-400/20 text-white shadow-[0_0_16px_rgba(34,211,238,0.28)]'
+                                    : 'border-white/15 bg-black/45 text-slate-100 hover:border-cyan-300/45 hover:bg-cyan-400/10'
+                                }`}
+                              >
+                                <span className="tracking-[0.04em]">{group.appLabel}</span>
+                                <span
+                                  className="inline-flex min-w-[1.25rem] items-center justify-center rounded-md bg-cyan-400/20 px-1.5 py-0.5 text-[11px] font-bold text-cyan-200 tabular-nums"
+                                  style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                                >
+                                  {group.unreadCount}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {(() => {
+                          const activePkg = expandedUnreadApp[msg.id];
+                          if (!activePkg) return null;
+                          const activeGroup = msg.unreadAppGroups.find(
+                            (g) => g.packageName === activePkg
+                          );
+                          if (!activeGroup) return null;
+                          return (
+                            <div className="rounded-xl border border-cyan-300/25 bg-black/55 p-3 transition-all">
+                              <div className="mb-2 flex items-center justify-between gap-2 border-b border-white/10 pb-1.5">
+                                <span className="text-[11px] font-semibold tracking-[0.14em] text-cyan-200 uppercase">
+                                  {activeGroup.appLabel} · {activeGroup.unreadCount} Unread
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedUnreadApp((prev) => ({
+                                      ...prev,
+                                      [msg.id]: null,
+                                    }))
+                                  }
+                                  className="cursor-pointer text-[10px] tracking-[0.12em] text-slate-400 uppercase hover:text-white"
+                                >
+                                  Close
+                                </button>
+                              </div>
+                              <ul className="max-h-56 space-y-2 overflow-y-auto pr-1">
+                                {activeGroup.messages.map((item) => (
+                                  <li
+                                    key={item.id}
+                                    className="rounded-lg border border-white/8 bg-[#0D131C]/90 px-3 py-2 text-xs leading-relaxed"
+                                  >
+                                    <div className="flex items-baseline justify-between gap-2">
+                                      <span className="truncate font-semibold text-cyan-100">
+                                        {item.sender}
+                                      </span>
+                                      {item.time && (
+                                        <span
+                                          className="shrink-0 text-[10px] text-slate-500 tabular-nums"
+                                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                                        >
+                                          {item.time}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="mt-0.5 text-slate-200">{item.text}</p>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    )}
                   </article>
                 );
               })}
@@ -2008,6 +2569,68 @@ export default function App() {
                     className="h-9 cursor-pointer rounded-xl bg-amber-300 px-4 text-[11px] font-semibold tracking-[0.12em] text-black hover:bg-amber-200"
                   >
                     {pendingConfirmation.confirmLabel}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Mandatory "Grant & Send" Holographic Approval Card for ALL outgoing messages */}
+            {pendingMessageApproval && (
+              <div
+                role="alertdialog"
+                aria-label="Message Send Approval"
+                className="pointer-events-auto rounded-2xl border border-cyan-300/45 bg-[#07131A]/95 p-4 shadow-[0_12px_40px_rgba(0,0,0,0.9),0_0_24px_rgba(34,211,238,0.18)] backdrop-blur-md"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold tracking-[0.2em] text-cyan-200 uppercase">
+                    PERMISSION APPROVAL
+                  </span>
+                  <span className="rounded-md border border-cyan-300/35 bg-cyan-400/15 px-2 py-0.5 text-[10px] font-semibold tracking-[0.14em] text-cyan-100 uppercase">
+                    {pendingMessageApproval.app} · {pendingMessageApproval.type === 'voice_note' ? 'VOICE NOTE' : pendingMessageApproval.type.toUpperCase()}
+                  </span>
+                </div>
+
+                <div className="mt-3 space-y-2 text-xs">
+                  <div className="flex items-baseline justify-between gap-3">
+                    <span className="shrink-0 text-[10px] font-semibold tracking-[0.16em] text-slate-400 uppercase">
+                      App
+                    </span>
+                    <span className="truncate font-medium text-white">
+                      {pendingMessageApproval.app}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-3">
+                    <span className="shrink-0 text-[10px] font-semibold tracking-[0.16em] text-slate-400 uppercase">
+                      To:
+                    </span>
+                    <span className="truncate font-semibold text-cyan-100">
+                      {pendingMessageApproval.recipient}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-semibold tracking-[0.16em] text-slate-400 uppercase">
+                      Exact Message
+                    </span>
+                    <p className="mt-1 rounded-xl border border-white/15 bg-black/55 px-3 py-2 text-xs leading-relaxed text-white">
+                      {pendingMessageApproval.message}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-3.5 flex items-center justify-end gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleCancelMessageApproval}
+                    className="h-9 cursor-pointer rounded-xl border border-rose-400/35 bg-rose-500/15 px-4 text-[11px] font-semibold tracking-[0.12em] text-rose-200 transition-colors hover:border-rose-300/60 hover:bg-rose-500/25"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleGrantMessageApproval}
+                    className="h-9 cursor-pointer rounded-xl bg-gradient-to-r from-cyan-400 to-emerald-400 px-4 text-[11px] font-bold tracking-[0.12em] text-[#041214] shadow-[0_0_18px_rgba(34,211,238,0.35)] transition-opacity hover:opacity-95"
+                  >
+                    Grant &amp; Send
                   </button>
                 </div>
               </div>
@@ -2278,14 +2901,186 @@ export default function App() {
         />
       )}
 
-      {/* First-Launch INITIALIZE CORE Onboarding Modal (hidden in Wallpaper or Offline mode) */}
-      {!isWallpaperMode && masterPowerOn && !hasAnyKey && !showSettings && (
-        <InitializeCoreModal
-          initialProvider={settings.provider}
-          initialHonorific={settings.honorific}
-          geminiModel={settings.geminiModel}
-          onActivate={handleActivateCore}
-        />
+      {/* First-Launch ACTIVATE NEURAL LINK Holographic Onboarding Modal */}
+      {!isWallpaperMode && masterPowerOn && showApiOnboarding && !showSettings && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="neural-link-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-5 py-6 backdrop-blur-md"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-cyan-300/25 bg-[#060A11]/82 p-6 shadow-[0_24px_90px_rgba(0,0,0,0.92),0_0_48px_rgba(34,211,238,0.1)] backdrop-blur-2xl sm:p-7">
+            <div className="mb-5 flex items-center gap-3.5">
+              <OrbAvatar size={46} />
+              <div>
+                <h2
+                  id="neural-link-title"
+                  className="text-base font-semibold tracking-[0.2em] text-cyan-100"
+                >
+                  ACTIVATE NEURAL LINK
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  Connect your own free Gemini API key to unlock cloud intelligence.
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleSaveNeuralLinkKey} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="neural-link-api-key"
+                  className="mb-2 block text-[11px] font-medium tracking-[0.16em] text-slate-300"
+                >
+                  GEMINI API KEY
+                </label>
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <input
+                      id="neural-link-api-key"
+                      type={onboardingShowKey ? 'text' : 'password'}
+                      value={onboardingKeyInput}
+                      onChange={(e) => {
+                        setOnboardingKeyInput(e.target.value);
+                        if (onboardingError) setOnboardingError(null);
+                      }}
+                      placeholder="Paste your Gemini API key (AIza...)"
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="h-12 w-full rounded-xl border border-cyan-200/20 bg-[#03060B]/85 pr-10 pl-4 text-sm text-white placeholder:text-slate-500 focus:border-cyan-300/65 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setOnboardingShowKey((v) => !v)}
+                      aria-label={onboardingShowKey ? 'Hide API key' : 'Show API key'}
+                      className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition-colors hover:text-cyan-100"
+                    >
+                      {onboardingShowKey ? (
+                        <EyeOff className="h-4 w-4" aria-hidden="true" />
+                      ) : (
+                        <Eye className="h-4 w-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handlePasteOnboardingKey()}
+                    className="flex h-12 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-cyan-200/25 bg-cyan-400/10 px-3.5 text-xs font-medium text-cyan-100 transition-colors hover:border-cyan-300/50 hover:bg-cyan-400/20"
+                  >
+                    <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Paste</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    window.open('https://google.com', '_blank', 'noopener,noreferrer')
+                  }
+                  className="mt-3 flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-cyan-300/35 bg-cyan-400/10 px-4 text-xs font-semibold tracking-[0.08em] text-cyan-200 transition-colors hover:border-cyan-200/60 hover:bg-cyan-400/20"
+                >
+                  <span>Create Free API Key ↗</span>
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+
+              {onboardingError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-400/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+                >
+                  {onboardingError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="flex h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-200 via-white to-cyan-200 text-xs font-semibold tracking-[0.18em] text-slate-950 shadow-[0_0_24px_rgba(103,232,249,0.28)] transition-opacity hover:opacity-95"
+              >
+                <Sparkles className="h-4 w-4" aria-hidden="true" />
+                <span>Save &amp; Ignite Core</span>
+              </button>
+
+              <div className="pt-1 text-center">
+                <button
+                  type="button"
+                  onClick={handleSkipApiOnboarding}
+                  className="cursor-pointer text-[11px] font-medium text-slate-400 underline-offset-4 transition-colors hover:text-cyan-200 hover:underline"
+                >
+                  Use Local Mode Only (Skip for now)
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Secret "77777" Private Earpiece Voice-Call Overlay */}
+      {!isWallpaperMode && earpieceCallActive && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Sachu AI Secure Voice Link"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-gradient-to-b from-[#050508]/85 via-transparent to-[#050508]/90 px-6 py-14"
+        >
+          <div className="flex flex-col items-center text-center">
+            <span className="h-2.5 w-2.5 rounded-full bg-cyan-300 shadow-[0_0_16px_rgba(103,232,249,0.95)]" />
+            <h2 className="mt-4 text-sm font-semibold tracking-[0.26em] text-cyan-200">
+              SACHU AI — SECURE VOICE LINK
+            </h2>
+            <p className="mt-2 font-mono text-2xl font-light tracking-[0.18em] text-white">
+              {String(Math.floor(earpieceCallSeconds / 60)).padStart(2, '0')}:
+              {String(earpieceCallSeconds % 60).padStart(2, '0')}
+            </p>
+            <p className="mt-2 text-xs tracking-[0.22em] text-slate-300 uppercase">
+              {earpieceSpeakerOn ? 'SPEAKERPHONE' : 'EARPIECE PRIVATE'} · {status}
+            </p>
+          </div>
+
+          <div className="flex max-w-sm flex-col items-center text-center">
+            {interimTranscript ? (
+              <p className="rounded-2xl border border-cyan-300/25 bg-black/50 px-5 py-3 text-sm text-cyan-100">
+                {interimTranscript}
+              </p>
+            ) : (
+              <p className="text-xs tracking-[0.14em] text-slate-400">
+                Say &ldquo;End call&rdquo; or &ldquo;Goodbye&rdquo; to disconnect
+              </p>
+            )}
+          </div>
+
+          <div className="flex items-center gap-8">
+            <button
+              type="button"
+              onClick={toggleEarpieceSpeaker}
+              aria-pressed={earpieceSpeakerOn}
+              aria-label={earpieceSpeakerOn ? 'Switch to earpiece' : 'Switch to speakerphone'}
+              className={`flex h-16 w-16 cursor-pointer flex-col items-center justify-center rounded-full border transition-colors ${
+                earpieceSpeakerOn
+                  ? 'border-cyan-300 bg-cyan-400/25 text-cyan-100'
+                  : 'border-white/20 bg-white/10 text-white hover:bg-white/20'
+              }`}
+            >
+              {earpieceSpeakerOn ? (
+                <Volume2 className="h-6 w-6" />
+              ) : (
+                <VolumeX className="h-6 w-6" />
+              )}
+              <span className="mt-1 text-[9px] font-semibold tracking-[0.14em]">
+                {earpieceSpeakerOn ? 'SPEAKER' : 'EAR'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void endEarpieceCall()}
+              aria-label="End call"
+              className="flex h-18 w-18 cursor-pointer flex-col items-center justify-center rounded-full bg-rose-600 text-white shadow-[0_0_28px_rgba(225,29,72,0.65)] transition-colors hover:bg-rose-500"
+            >
+              <PhoneOff className="h-7 w-7" />
+              <span className="mt-1 text-[9px] font-semibold tracking-[0.14em]">END</span>
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

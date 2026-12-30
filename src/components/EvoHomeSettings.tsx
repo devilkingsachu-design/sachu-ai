@@ -444,12 +444,36 @@ export function EvoHomeSettings({
             {/* e) API KEYS */}
             <section className="rounded-2xl border border-white/10 bg-[#0E1218] p-5 space-y-4">
               <div>
-                <label
-                  htmlFor="settings-gemini-key"
-                  className="mb-2 block text-[11px] font-semibold tracking-[0.16em] text-white"
-                >
-                  GOOGLE GEMINI API KEY
-                </label>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="settings-gemini-key"
+                    className="block text-[11px] font-semibold tracking-[0.16em] text-white"
+                  >
+                    GOOGLE GEMINI API KEY
+                  </label>
+                  <div className="flex items-center gap-3">
+                    {settings.geminiKey && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onUpdateSettings({ geminiKey: '' });
+                          setTestResult(null);
+                          onNotice('Gemini API key cleared.');
+                        }}
+                        className="cursor-pointer text-[11px] font-medium text-rose-300 transition-colors hover:text-rose-200"
+                      >
+                        Clear
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => window.open('https://google.com', '_blank', 'noopener,noreferrer')}
+                      className="cursor-pointer text-[11px] font-medium text-cyan-300 transition-colors hover:text-cyan-200"
+                    >
+                      Get Free Key ↗
+                    </button>
+                  </div>
+                </div>
                 <div className="relative">
                   <input
                     id="settings-gemini-key"
@@ -459,7 +483,7 @@ export function EvoHomeSettings({
                       onUpdateSettings({ geminiKey: e.target.value });
                       setTestResult(null);
                     }}
-                    placeholder="Paste your Gemini API key…"
+                    placeholder="Paste your Gemini API key (AIza...)"
                     autoComplete="off"
                     spellCheck={false}
                     className="h-11 w-full rounded-xl border border-white/15 bg-black/60 pr-11 pl-4 text-sm text-white placeholder:text-slate-500 focus:border-cyan-300/60 focus:outline-none"
@@ -473,6 +497,9 @@ export function EvoHomeSettings({
                     {showGeminiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
                 </div>
+                <p className="mt-1.5 text-[10px] text-slate-500">
+                  Stored locally in sachu_user_gemini_api_key.
+                </p>
               </div>
 
               <div>
@@ -624,6 +651,34 @@ export function EvoHomeSettings({
                   );
                 })}
               </div>
+            </section>
+
+            {/* g) SECRET DIALER CODE (PRIVATE EARPIECE VOICE LINK) */}
+            <section className="rounded-2xl border border-white/10 bg-[#0E1218] p-5">
+              <label
+                htmlFor="settings-secret-dial-code"
+                className="block text-xs font-semibold tracking-[0.18em] text-cyan-200"
+              >
+                SECRET DIALER CODE
+              </label>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+                Dial this code from your Phone app to open a private earpiece voice link with Sachu AI without placing a cellular call.
+              </p>
+              <input
+                id="settings-secret-dial-code"
+                type="text"
+                inputMode="numeric"
+                maxLength={12}
+                value={settings.secretDialCode}
+                onChange={(e) => {
+                  const cleaned = e.target.value.replace(/[^0-9*#]/g, '');
+                  onUpdateSettings({ secretDialCode: cleaned || '77777' });
+                }}
+                placeholder="77777"
+                autoComplete="off"
+                spellCheck={false}
+                className="mt-3 h-11 w-full rounded-xl border border-white/15 bg-black/60 px-4 font-mono text-sm tracking-[0.22em] text-white placeholder:text-slate-500 focus:border-cyan-300/60 focus:outline-none"
+              />
             </section>
           </div>
         )}

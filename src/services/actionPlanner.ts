@@ -1,6 +1,8 @@
 import { callJsonPlanner, isAllGeminiModelsBusyError } from './aiClient';
 import { formatHonorificLabel, getStoredHonorific } from '../config/branding';
 import {
+  formatMessageApprovalPrompt,
+  isRepeatLastResponseCommand,
   parseDirectWhatsAppChainCommand,
   parseLocalAppSearchPlan,
   parseLocalCameraCapturePlan,
@@ -34,6 +36,7 @@ import type {
   ActionStep,
   ActionStepType,
   PendingConfirmation,
+  PendingMessageApproval,
   PrepareDeleteResult,
   StoredSettings,
   UserHonorific,
@@ -692,6 +695,9 @@ export function parseOfflineActionPlan(rawInput: string): ActionPlan | null {
   const lower = input.toLowerCase();
   if (!input) return null;
 
+  // 0. Never convert "say it again" / "repeat" / "pardon" into any message-sending plan
+  if (isRepeatLastResponseCommand(input)) return null;
+
   // 1. Offline recent downloaded movie/video/file deletion
   const deletePlan = parseLocalDownloadDeletePlan(input);
   if (deletePlan) return deletePlan;
@@ -812,6 +818,7 @@ export function looksLikeActionCommand(text: string): boolean {
 export interface ActionExecutionOutcome {
   spokenReply: string;
   pendingConfirmation?: PendingConfirmation;
+  pendingMessageApproval?: PendingMessageApproval;
   awaitingVerbalDelete?: boolean;
 }
 
@@ -1048,49 +1055,47 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
     }
   }
 
-  // Handle single-step SEND_WHATSAPP_VOICE_NOTE directly via AndroidBridge.sendWhatsAppVoiceNote()
+  // Handle single-step SEND_WHATSAPP_VOICE_NOTE — ALWAYS require explicit Grant & Send approval
   if (plan.steps.length === 1 && plan.steps[0].type === 'SEND_WHATSAPP_VOICE_NOTE') {
     const step = plan.steps[0];
-    if (bridge.sendWhatsAppVoiceNote && step.contactName && step.spokenMessage) {
-      const rawNote = bridge.sendWhatsAppVoiceNote(step.contactName, step.spokenMessage);
-      if (rawNote && rawNote.trim().startsWith('LOCKED:')) {
-        return { spokenReply: rawNote.trim() };
-      }
-      const parsedNote = safeParse<{ ok?: boolean; message?: string }>(rawNote, { ok: true });
-      if (parsedNote.ok === false) {
-        return {
-          spokenReply: parsedNote.message || `Could not synthesize voice message for ${step.contactName}.`,
-        };
-      }
+    if (step.contactName && step.spokenMessage) {
       return {
-        spokenReply:
-          plan.spokenSummary ||
-          `Synthesizing voice message for ${step.contactName}, ${formatHonorificLabel(getStoredHonorific())}.`,
+        pendingMessageApproval: {
+          id: `msg-${Date.now()}`,
+          app: 'WhatsApp',
+          recipient: step.contactName,
+          message: step.spokenMessage,
+          type: 'voice_note',
+        },
+        spokenReply: formatMessageApprovalPrompt(
+          'WhatsApp',
+          step.contactName,
+          step.spokenMessage,
+          getStoredHonorific()
+        ),
       };
     }
   }
 
-  // Handle single-step SEND_WHATSAPP_DIRECT directly via AndroidBridge.sendWhatsAppDirect()
+  // Handle single-step SEND_WHATSAPP_DIRECT — ALWAYS require explicit Grant & Send approval
   if (plan.steps.length === 1 && plan.steps[0].type === 'SEND_WHATSAPP_DIRECT') {
     const step = plan.steps[0];
     const msgText = (step.inputText ?? step.spokenMessage ?? step.text ?? '').trim();
     if (step.contactName && msgText) {
-      const rawDirect = bridge.sendWhatsAppDirect
-        ? bridge.sendWhatsAppDirect(step.contactName, msgText)
-        : bridge.sendWhatsAppText?.(step.contactName, msgText);
-      if (rawDirect && rawDirect.trim().startsWith('LOCKED:')) {
-        return { spokenReply: rawDirect.trim() };
-      }
-      const parsedDirect = safeParse<{ ok?: boolean; message?: string }>(rawDirect, { ok: true });
-      if (parsedDirect.ok === false) {
-        return {
-          spokenReply: parsedDirect.message || `Could not open WhatsApp for ${step.contactName}.`,
-        };
-      }
       return {
-        spokenReply:
-          plan.spokenSummary ||
-          `On it, ${formatHonorificLabel(getStoredHonorific())}. Opening WhatsApp to send "${msgText}" to ${step.contactName}.`,
+        pendingMessageApproval: {
+          id: `msg-${Date.now()}`,
+          app: 'WhatsApp',
+          recipient: step.contactName,
+          message: msgText,
+          type: 'text',
+        },
+        spokenReply: formatMessageApprovalPrompt(
+          'WhatsApp',
+          step.contactName,
+          msgText,
+          getStoredHonorific()
+        ),
       };
     }
   }

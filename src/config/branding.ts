@@ -22,7 +22,9 @@ export const BRANDING = {
 } as const;
 
 export const STORAGE_KEYS = {
-  GEMINI_API_KEY: 'user_gemini_api_key',
+  GEMINI_API_KEY: 'sachu_user_gemini_api_key',
+  LEGACY_GEMINI_API_KEY: 'user_gemini_api_key',
+  SKIP_API_ONBOARDING: 'sachu_skip_api_onboarding',
   OPENROUTER_API_KEY: 'user_openrouter_api_key',
   ELEVENLABS_API_KEY: 'sachu_elevenlabs_api_key',
   USER_HONORIFIC: 'user_honorific',
@@ -32,6 +34,7 @@ export const STORAGE_KEYS = {
   WHISPER_NOTIFICATIONS: 'sachu_whisper_notifications',
   WALLPAPER_FITNESS_HUD: 'sachu_wallpaper_fitness_hud',
   MANUAL_STEPS: 'sachu_manual_steps',
+  SECRET_DIAL_CODE: 'sachu_secret_dial_code',
 } as const;
 
 export const ELEVENLABS_VOICES = {

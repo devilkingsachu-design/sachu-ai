@@ -57,7 +57,8 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
         SCANNING,
         LISTENING,
         SPEAKING,
-        AWAITING_CONFIRM
+        AWAITING_CONFIRM,
+        AWAITING_VOICE_GRANT
     }
 
     companion object {
@@ -562,7 +563,15 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                     recognizerActive = false
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                     if (matches.isNotEmpty()) {
-                        handleVoiceCommandMatches(matches)
+                        val consumedByReplyHub = handleVoiceCommandMatches(matches)
+                        if (consumedByReplyHub) {
+                            return
+                        }
+                    }
+                    if (SachuNotificationListenerService.voiceReplyState ==
+                        SachuNotificationListenerService.VoiceReplyState.AWAITING_VOICE_GRANT
+                    ) {
+                        return
                     }
                     if (continuousListeningEnabled && isTaskActive()) {
                         scheduleNextContinuousCycle(delayMs = if (ttsSpeaking) 650L else 350L)
@@ -574,6 +583,11 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
 
                 override fun onError(error: Int) {
                     recognizerActive = false
+                    if (SachuNotificationListenerService.voiceReplyState ==
+                        SachuNotificationListenerService.VoiceReplyState.AWAITING_VOICE_GRANT
+                    ) {
+                        return
+                    }
                     if (!isTaskActive()) {
                         stopAllAndFinish()
                         return
@@ -618,14 +632,31 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
         speechRecognizer = null
     }
 
-    private fun handleVoiceCommandMatches(candidates: List<String>) {
-        if (candidates.isEmpty()) return
+    private fun handleVoiceCommandMatches(candidates: List<String>): Boolean {
+        if (candidates.isEmpty()) return false
         val combined = candidates.joinToString(" ")
             .lowercase(Locale.ROOT)
             .replace(Regex("[.,!?]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
-        if (combined.isEmpty()) return
+        if (combined.isEmpty()) return false
+
+        // 0. Delegate headphone "reply yourself" / AWAITING_VOICE_GRANT ("granted" / "cancel")
+        //    directly to SachuNotificationListenerService so it works identically across overlays.
+        val notifListener = SachuNotificationListenerService.instance
+        if (notifListener != null && notifListener.handleExternalVoiceCommand(candidates)) {
+            continuousListeningEnabled = false
+            stopRecognizerInternal()
+            if (SachuNotificationListenerService.voiceReplyState ==
+                SachuNotificationListenerService.VoiceReplyState.AWAITING_VOICE_GRANT
+            ) {
+                applyVisualState(OverlayState.AWAITING_VOICE_GRANT, "Reply Approval")
+            } else {
+                applyVisualState(OverlayState.SPEAKING, "Reply Approval")
+                scheduleIdleAutoDismiss(4000L)
+            }
+            return true
+        }
 
         val service = SachuAccessibilityService.instance
         val honorific = AndroidBridge.getActiveHonorificLabel(this)
@@ -647,7 +678,7 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             } catch (_: Exception) {
                 // ignore
             }
-            return
+            return false
         }
 
         // 2. Dismiss overlay / stop viewing
@@ -655,21 +686,21 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             continuousListeningEnabled = false
             service?.stopViewingAndCancel()
             stopAllAndFinish()
-            return
+            return false
         }
 
         // 3. Direct UI navigation commands while viewing any external app
         if (Regex("\\b(scroll down|page down|swipe down)\\b").containsMatchIn(combined)) {
             service?.scroll("down")
-            return
+            return false
         }
         if (Regex("\\b(scroll up|page up|swipe up)\\b").containsMatchIn(combined)) {
             service?.scroll("up")
-            return
+            return false
         }
         if (Regex("\\b(go back|navigate back|press back)\\b").containsMatchIn(combined)) {
             service?.performGlobalNavigation("back")
-            return
+            return false
         }
 
         // 4. Explicit option selection ("select first one", "select second one", "third one")
@@ -688,7 +719,7 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             } else {
                 service?.clickNthOption(ordinalIndex)
             }
-            return
+            return false
         }
 
         // 5. Confirm / proceed (travel booking or food/shopping order)
@@ -698,7 +729,7 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                 service?.isAwaitingOrderConfirmation() == true -> service.confirmPendingOrder()
                 else -> service?.clickByText("Continue", confirmed = true)
             }
-            return
+            return false
         }
 
         // 6. Cancel current external-app flow
@@ -718,7 +749,9 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                     speakInternal("Standing by, $honorific.", listenAfter = true)
                 }
             }
+            return false
         }
+        return false
     }
 
     private fun stopAllAndFinish() {
@@ -952,12 +985,14 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                 OverlayState.SPEAKING -> 2.0f
                 OverlayState.LISTENING -> 1.4f
                 OverlayState.AWAITING_CONFIRM -> 1.25f
+                OverlayState.AWAITING_VOICE_GRANT -> 1.35f
                 OverlayState.SCANNING -> 1.0f
             }
             val pulseAmp = when (activeState) {
                 OverlayState.SPEAKING -> 0.14f
                 OverlayState.LISTENING -> 0.11f
                 OverlayState.AWAITING_CONFIRM -> 0.09f
+                OverlayState.AWAITING_VOICE_GRANT -> 0.12f
                 OverlayState.SCANNING -> 0.07f
             }
             val pulse = (1.0f - pulseAmp * 0.5f) + pulseAmp * sin(phase * Math.PI * 2.0 * stateSpeedMul).toFloat()
