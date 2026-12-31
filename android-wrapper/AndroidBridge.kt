@@ -1163,7 +1163,7 @@ class AndroidBridge(
 
         fun hasPendingCaptureWait(): Boolean = pendingCaptureLatch != null
 
-        fun notifyPhotoCaptured(uri: Uri?, lensLabel: String) {
+        fun notifyPhotoCaptured(uri: Uri?, lensLabel: String): Boolean {
             if (uri != null) {
                 lastCapturedPhotoUri = uri
             }
@@ -1173,6 +1173,7 @@ class AndroidBridge(
             val latch = pendingCaptureLatch
             pendingCaptureLatch = null
             latch?.countDown()
+            return latch != null
         }
 
         fun bringMainActivityToFront(context: Context) {
