@@ -2,12 +2,16 @@ import { callJsonPlanner, isAllGeminiModelsBusyError } from './aiClient';
 import { formatHonorificLabel, getStoredHonorific } from '../config/branding';
 import {
   formatMessageApprovalPrompt,
+  isCompoundMultiStepCommand,
   isRepeatLastResponseCommand,
   parseDirectWhatsAppChainCommand,
   parseLocalAppSearchPlan,
   parseLocalCameraCapturePlan,
   parseLocalDownloadDeletePlan,
 } from './agentRouter';
+
+export { isCompoundMultiStepCommand };
+export const MAX_PIPELINE_STEPS = 15;
 import {
   buildCallRelayActionPlan,
   buildWhatsAppVoiceNotePlan,
@@ -44,6 +48,17 @@ import type {
 
 const ALLOWED_STEP_TYPES = new Set<ActionStepType>([
   'OPEN_APP',
+  'CAPTURE_PHOTO',
+  'YOUTUBE_SEARCH',
+  'YOUTUBE_CLICK_VIDEO',
+  'YOUTUBE_SKIP_SECONDS',
+  'TOGGLE_SETTING',
+  'SET_ALARM_TIMER',
+  'SYSTEM_BACK_HOME',
+  'SEND_WHATSAPP_MESSAGE',
+  'SEND_WHATSAPP_MEDIA',
+  'SEND_SMS',
+  'SEND_EMAIL',
   'CAPTURE_GALLERY_PHOTO',
   'CALL_AND_SPEAK_RELAY',
   'SEND_WHATSAPP_VOICE_NOTE',
@@ -67,12 +82,21 @@ const ALLOWED_STEP_TYPES = new Set<ActionStepType>([
   'prepare_delete_recent_file',
   'OPEN_CAMERA',
   'SWITCH_SELFIE',
-  'CAPTURE_PHOTO',
-  'SEND_WHATSAPP_MEDIA',
 ]);
 
 const ATOMIC_SEQUENCE_TYPES = new Set<ActionStepType>([
   'OPEN_APP',
+  'CAPTURE_PHOTO',
+  'YOUTUBE_SEARCH',
+  'YOUTUBE_CLICK_VIDEO',
+  'YOUTUBE_SKIP_SECONDS',
+  'TOGGLE_SETTING',
+  'SET_ALARM_TIMER',
+  'SYSTEM_BACK_HOME',
+  'SEND_WHATSAPP_MESSAGE',
+  'SEND_WHATSAPP_MEDIA',
+  'SEND_SMS',
+  'SEND_EMAIL',
   'CAPTURE_GALLERY_PHOTO',
   'CALL_AND_SPEAK_RELAY',
   'SEND_WHATSAPP_VOICE_NOTE',
@@ -82,8 +106,6 @@ const ATOMIC_SEQUENCE_TYPES = new Set<ActionStepType>([
   'READ_SCREEN_AND_DECIDE',
   'OPEN_CAMERA',
   'SWITCH_SELFIE',
-  'CAPTURE_PHOTO',
-  'SEND_WHATSAPP_MEDIA',
 ]);
 
 const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
@@ -108,7 +130,18 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
           action: {
             type: 'STRING',
             enum: [
+              'CAPTURE_PHOTO',
               'OPEN_APP',
+              'YOUTUBE_SEARCH',
+              'YOUTUBE_CLICK_VIDEO',
+              'YOUTUBE_SKIP_SECONDS',
+              'TOGGLE_SETTING',
+              'SET_ALARM_TIMER',
+              'SYSTEM_BACK_HOME',
+              'SEND_WHATSAPP_MESSAGE',
+              'SEND_WHATSAPP_MEDIA',
+              'SEND_SMS',
+              'SEND_EMAIL',
               'CAPTURE_GALLERY_PHOTO',
               'CALL_AND_SPEAK_RELAY',
               'SEND_WHATSAPP_VOICE_NOTE',
@@ -123,8 +156,6 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
               'BOOK_TRAVEL_OR_RIDE',
               'OPEN_CAMERA',
               'SWITCH_SELFIE',
-              'CAPTURE_PHOTO',
-              'SEND_WHATSAPP_MEDIA',
               'open_app',
               'tap_search_and_type',
               'click_nth_result',
@@ -139,18 +170,29 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
           type: { type: 'STRING' },
           appName: { type: 'STRING' },
           packageName: { type: 'STRING' },
+          camera: { type: 'STRING', enum: ['front', 'rear'] },
           lens: { type: 'STRING', enum: ['front', 'back'] },
           saveToGallery: { type: 'BOOLEAN' },
           shareToWhatsAppContact: { type: 'STRING' },
           contactName: { type: 'STRING' },
           spokenMessage: { type: 'STRING' },
-          intent: { type: 'STRING', enum: ['CLICK', 'TYPE', 'SCROLL', 'BACK', 'HOME'] },
+          intent: { type: 'STRING', enum: ['CLICK', 'TYPE', 'SCROLL', 'BACK', 'HOME', 'RECENTS'] },
           targetText: { type: 'STRING' },
           inputText: { type: 'STRING' },
           goal: { type: 'STRING' },
           platform: { type: 'STRING', enum: ['swiggy', 'zomato', 'amazon', 'flipkart', 'auto'] },
           itemQuery: { type: 'STRING' },
           contact: { type: 'STRING' },
+          mediaType: { type: 'STRING', enum: ['photo', 'file'] },
+          recipient: { type: 'STRING' },
+          subject: { type: 'STRING' },
+          body: { type: 'STRING' },
+          setting: { type: 'STRING' },
+          state: { type: 'STRING' },
+          secondsFromNow: { type: 'INTEGER' },
+          hour: { type: 'INTEGER' },
+          minute: { type: 'INTEGER' },
+          label: { type: 'STRING' },
           query: { type: 'STRING' },
           submit: { type: 'BOOLEAN' },
           index: { type: 'INTEGER' },
@@ -160,7 +202,7 @@ const ACTION_PLAN_SCHEMA: Record<string, unknown> = {
           ms: { type: 'INTEGER' },
           category: { type: 'STRING', enum: ['video', 'any'] },
           folder: { type: 'STRING' },
-          mode: { type: 'STRING', enum: ['gaming', 'sleep', 'focus', 'normal'] },
+          mode: { type: 'STRING', enum: ['gaming', 'sleep', 'focus', 'normal', 'alarm', 'timer'] },
           alarmTime: { type: 'STRING' },
           reminderKind: { type: 'STRING', enum: ['time', 'location'] },
           reminderTask: { type: 'STRING' },
@@ -192,65 +234,70 @@ Decide if the user's request asks to operate the Android device or execute one o
 If it is purely conversation, tutoring, explanation, or general Q&A, return:
 { "isActionPlan": false, "spokenSummary": "", "steps": [] }
 
-Otherwise, break ANY natural language request into an ordered "steps" array using these atomic actions:
-1. OPEN_APP — { "action": "OPEN_APP", "appName": "YouTube", "packageName": "com.google.android.youtube" }
-   Known packages: YouTube=com.google.android.youtube, Chrome=com.android.chrome, WhatsApp=com.whatsapp, Settings=com.android.settings, Maps=com.google.android.apps.maps, Spotify=com.spotify.music, Instagram=com.instagram.android, Telegram=org.telegram.messenger, Gmail=com.google.android.gm, Play Store=com.android.vending.
-2. CAPTURE_GALLERY_PHOTO — { "action": "CAPTURE_GALLERY_PHOTO", "lens": "front" | "back", "saveToGallery": true, "shareToWhatsAppContact": "optional name" }
-   ALWAYS prefer CAPTURE_GALLERY_PHOTO when the user wants to take a photo or selfie and save it to Gallery and/or send it on WhatsApp! Use lens="front" for selfies, lens="back" otherwise.
-3. CALL_AND_SPEAK_RELAY — { "action": "CALL_AND_SPEAK_RELAY", "contactName": "Mom", "spokenMessage": "Hello, this is Sachu AI speaking on behalf of ${label}. ${label === "Ma'am" ? 'She' : 'He'} wanted me to inform you that ${pronoun} does not want dinner today." }
-   Use whenever the user asks to call someone and tell/inform/say/ask/let know a message to them aloud! Extract ONLY the contact name (before any separator like "tell", "inform", "say", "ask", "and tell", "to tell") into contactName. Rewrite first-person words ("I", "I'm", "my", "me") into third-person matching "${label}".
-3b. SEND_WHATSAPP_VOICE_NOTE — { "action": "SEND_WHATSAPP_VOICE_NOTE", "contactName": "Mom", "spokenMessage": "Hello, this is Sachu AI speaking on behalf of ${label}. ${label === "Ma'am" ? 'She' : 'He'} wanted me to inform you that ${pronoun} will be home late." }
-   Use whenever the user asks to send a voice message/note on WhatsApp or tell/inform someone a message on WhatsApp! Extract ONLY the contact name into contactName and rewrite first-person words into third-person matching "${label}".
-3c. ORDER_FOOD_OR_PRODUCT — { "action": "ORDER_FOOD_OR_PRODUCT", "platform": "swiggy" | "zomato" | "amazon" | "flipkart", "itemQuery": "biryani" }
-   Use whenever the user asks to order food or buy a product (Swiggy/Zomato for food, Amazon/Flipkart for products). Default to "swiggy" for food and "amazon" for products when platform is unspecified.
-4. UI_INTERACT — { "action": "UI_INTERACT", "intent": "CLICK" | "TYPE" | "SCROLL" | "BACK" | "HOME", "targetText": "...", "inputText": "..." }
-5. READ_SCREEN_AND_DECIDE — { "action": "READ_SCREEN_AND_DECIDE", "goal": "concise description of the goal to accomplish on the current app screen" }
-   Use for open-ended, unfamiliar, or multi-screen app tasks where Sachu AI should inspect live screen nodes and decide step-by-step until done!
-6. tap_search_and_type — { "action": "tap_search_and_type", "query": "...", "submit": true }
-7. click_nth_result — { "action": "click_nth_result", "index": 3 } (1-based index)
-8. seek_video_seconds — { "action": "seek_video_seconds", "seconds": 60 } (forward +, rewind -)
-9. wait_ms — { "action": "wait_ms", "ms": 1500 }
-10. prepare_delete_recent_file — { "action": "prepare_delete_recent_file", "category": "video" | "any", "folder": "Download" }
-   ALWAYS use prepare_delete_recent_file (never blind deletion) whenever asked to find/delete a recently downloaded movie/file.
-11. EXECUTE_ROUTINE — { "action": "EXECUTE_ROUTINE", "mode": "gaming" | "sleep" | "focus" | "normal", "alarmTime": "optional HH:MM" }
-   Use for Gaming Mode, Sleep Mode, Work/Focus Mode, or restoring Normal Mode.
-12. DAILY_BRIEFING — { "action": "DAILY_BRIEFING" }
-   Use for morning briefing, status report, or daily summary requests.
-13. ANALYZE_CURRENT_SCREEN — { "action": "ANALYZE_CURRENT_SCREEN", "goal": "question or request about the active screen" }
-   Use when the user asks "analyze my screen", "what's on my screen", "summarize this", or "help me reply to this".
-14. SET_SMART_REMINDER — { "action": "SET_SMART_REMINDER", "reminderKind": "time" | "location", "reminderTask": "...", "triggerAtMs": 1735490000000, "placeQuery": "Ongur", "locationMode": "arrive" | "leave" }
-   Use whenever the user asks to be reminded at a time/delay or when reaching/leaving a location.
-15. BOOK_TRAVEL_OR_RIDE — { "action": "BOOK_TRAVEL_OR_RIDE", "travelMode": "bus" | "train" | "cab" | "bike", "origin": "optional source city", "destination": "target city or drop", "travelDate": "Today/Tomorrow/Weekday" }
-   Use for Bus (redBus/AbhiBus), Train (ixigo/IRCTC), or Cab/Bike (Uber/Rapido) booking commands.
+CRITICAL DECOMPOSITION RULES:
+- Decompose ANY compound multi-part voice/text command into an explicit ordered array of up to ${MAX_PIPELINE_STEPS} atomic steps. NEVER collapse a multi-part command into 1 step!
+- ALWAYS schedule any CAPTURE_PHOTO step BEFORE steps that launch or switch to external apps (YouTube, WhatsApp, Gmail, Settings, etc.) so Sachu AI captures cleanly while foregrounded and saves the FileProvider URI for later attachment.
+- Any sending step (SEND_WHATSAPP_MESSAGE, SEND_WHATSAPP_MEDIA, SEND_SMS, SEND_EMAIL) is automatically paused by Sachu AI for user Grant & Send confirmation; include it cleanly in order in the array.
 
-Tone for spokenSummary: calm, crisp, poised Ultron-style confirmation in one short sentence addressing "${label}" (e.g., "Understood, ${label}. Capturing a front-facing photo to your gallery and dispatching it to Mom on WhatsApp." or "Consider it done, ${label}. Calling Amma on speakerphone to deliver your message.").
+Supported atomic actions:
+1. CAPTURE_PHOTO — { "action": "CAPTURE_PHOTO", "camera": "front" | "rear" }
+   Use camera="front" for selfies / front camera, camera="rear" for back/rear photos. Captures to gallery + internal FileProvider cache URI for attachment.
+2. OPEN_APP — { "action": "OPEN_APP", "appName": "YouTube", "packageName": "com.google.android.youtube" }
+   Known packages: YouTube=com.google.android.youtube, Chrome=com.android.chrome, WhatsApp=com.whatsapp, Settings=com.android.settings, Maps=com.google.android.apps.maps, Spotify=com.spotify.music, Instagram=com.instagram.android, Telegram=org.telegram.messenger, Gmail=com.google.android.gm, Play Store=com.android.vending, Clock=com.google.android.deskclock.
+3. YOUTUBE_SEARCH — { "action": "YOUTUBE_SEARCH", "query": "Tamil songs" }
+   Use for searching inside YouTube.
+4. YOUTUBE_CLICK_VIDEO — { "action": "YOUTUBE_CLICK_VIDEO", "index": 2 }
+   1-based index (1..10) to tap the N-th video result in YouTube.
+5. YOUTUBE_SKIP_SECONDS — { "action": "YOUTUBE_SKIP_SECONDS", "seconds": 30 }
+   Positive seconds skip forward (double-taps right side), negative seconds rewind.
+6. TOGGLE_SETTING — { "action": "TOGGLE_SETTING", "setting": "flashlight" | "dnd" | "brightness" | "volume_media" | "volume_ring" | "volume_alarm" | "wifi" | "bluetooth" | "dark_theme", "state": "on" | "off" | "0..100" }
+7. SET_ALARM_TIMER — { "action": "SET_ALARM_TIMER", "mode": "alarm" | "timer", "secondsFromNow": 300, "hour": 7, "minute": 30, "label": "Sachu" }
+   For timers/countdowns set mode="timer" and secondsFromNow. For clock alarms set mode="alarm", hour (0-23), minute (0-59).
+8. SYSTEM_BACK_HOME — { "action": "SYSTEM_BACK_HOME", "intent": "BACK" | "HOME" | "RECENTS" }
+9. SEND_WHATSAPP_MESSAGE — { "action": "SEND_WHATSAPP_MESSAGE", "contact": "Mom", "text": "Hello" }
+10. SEND_WHATSAPP_MEDIA — { "action": "SEND_WHATSAPP_MEDIA", "contact": "Mom", "mediaType": "photo" | "file" }
+    Use mediaType="photo" when forwarding a captured photo/selfie to a WhatsApp contact.
+11. SEND_SMS — { "action": "SEND_SMS", "contact": "Dad", "text": "On my way" }
+12. SEND_EMAIL — { "action": "SEND_EMAIL", "recipient": "boss@company.com", "subject": "Update", "body": "Running late." }
+13. CALL_AND_SPEAK_RELAY — { "action": "CALL_AND_SPEAK_RELAY", "contactName": "Mom", "spokenMessage": "..." }
+14. SEND_WHATSAPP_VOICE_NOTE — { "action": "SEND_WHATSAPP_VOICE_NOTE", "contactName": "Mom", "spokenMessage": "..." }
+15. UI_INTERACT — { "action": "UI_INTERACT", "intent": "CLICK" | "TYPE" | "SCROLL" | "BACK" | "HOME", "targetText": "...", "inputText": "..." }
+16. READ_SCREEN_AND_DECIDE — { "action": "READ_SCREEN_AND_DECIDE", "goal": "..." }
+17. tap_search_and_type — { "action": "tap_search_and_type", "query": "...", "submit": true } (for non-YouTube apps)
+18. click_nth_result — { "action": "click_nth_result", "index": 3 } (for non-YouTube apps)
+19. wait_ms — { "action": "wait_ms", "ms": 1500 }
+20. prepare_delete_recent_file — { "action": "prepare_delete_recent_file", "category": "video" | "any", "folder": "Download" }
+21. EXECUTE_ROUTINE — { "action": "EXECUTE_ROUTINE", "mode": "gaming" | "sleep" | "focus" | "normal", "alarmTime": "optional HH:MM" }
+22. SET_SMART_REMINDER — { "action": "SET_SMART_REMINDER", "reminderKind": "time" | "location", "reminderTask": "...", "triggerAtMs": 1735490000000, "placeQuery": "Ongur", "locationMode": "arrive" | "leave" }
 
-Examples:
-User: "take a selfie and send it to Mom on WhatsApp"
+Tone for spokenSummary: calm, crisp, poised Ultron-style confirmation in one short sentence addressing "${label}" (e.g., "Understood, ${label}. Executing your 7-step workflow now.").
+
+Example 1 (Multi-App Autonomous Sequence):
+User: "Take a selfie, open YouTube, search Tamil songs, play the 2nd video, skip 30 seconds, turn on flashlight, and send the selfie to Mom on WhatsApp"
 -> {
   "isActionPlan": true,
-  "spokenSummary": "Understood, ${label}. Capturing a selfie to your gallery and forwarding it to Mom on WhatsApp.",
+  "spokenSummary": "Understood, ${label}. Capturing your selfie first, then running your YouTube, flashlight, and WhatsApp steps.",
   "steps": [
-    { "action": "CAPTURE_GALLERY_PHOTO", "lens": "front", "saveToGallery": true, "shareToWhatsAppContact": "Mom" }
+    { "action": "CAPTURE_PHOTO", "camera": "front" },
+    { "action": "OPEN_APP", "appName": "YouTube", "packageName": "com.google.android.youtube" },
+    { "action": "YOUTUBE_SEARCH", "query": "Tamil songs" },
+    { "action": "YOUTUBE_CLICK_VIDEO", "index": 2 },
+    { "action": "YOUTUBE_SKIP_SECONDS", "seconds": 30 },
+    { "action": "TOGGLE_SETTING", "setting": "flashlight", "state": "on" },
+    { "action": "SEND_WHATSAPP_MEDIA", "contact": "Mom", "mediaType": "photo" }
   ]
 }
 
-User: "call Mom and tell her I don't want dinner today"
+Example 2 (Settings + Alarm + Email):
+User: "Turn off DND, set an alarm for 6:30 AM, go home, and send an email to ravi@gmail.com with subject Leave saying I need a day off"
 -> {
   "isActionPlan": true,
-  "spokenSummary": "Understood, ${label}. Placing a speakerphone call to Mom and relaying your message once she answers.",
+  "spokenSummary": "At once, ${label}. Disabling DND, setting your 6:30 AM alarm, returning home, and preparing your email to Ravi.",
   "steps": [
-    { "action": "CALL_AND_SPEAK_RELAY", "contactName": "Mom", "spokenMessage": "Hello, this is Sachu AI speaking on behalf of ${label}. ${label === "Ma'am" ? 'She' : 'He'} wanted me to inform you that ${pronoun} doesn't want dinner today." }
-  ]
-}
-
-User: "open Settings and turn on Dark theme"
--> {
-  "isActionPlan": true,
-  "spokenSummary": "At once, ${label}. Opening Settings and locating the Dark theme toggle.",
-  "steps": [
-    { "action": "OPEN_APP", "appName": "Settings", "packageName": "com.android.settings" },
-    { "action": "READ_SCREEN_AND_DECIDE", "goal": "Open Display settings and turn on Dark theme." }
+    { "action": "TOGGLE_SETTING", "setting": "dnd", "state": "off" },
+    { "action": "SET_ALARM_TIMER", "mode": "alarm", "hour": 6, "minute": 30, "label": "Sachu Alarm" },
+    { "action": "SYSTEM_BACK_HOME", "intent": "HOME" },
+    { "action": "SEND_EMAIL", "recipient": "ravi@gmail.com", "subject": "Leave", "body": "I need a day off" }
   ]
 }
 
@@ -435,16 +482,200 @@ function normalizeStep(raw: Record<string, unknown>): ActionStep | null {
     };
   }
 
-  if (upper === 'OPEN_CAMERA' || upper === 'SWITCH_SELFIE' || upper === 'CAPTURE_PHOTO') {
-    const canonical = upper as ActionStepType;
-    return { type: canonical, action: canonical };
+  if (upper === 'CAPTURE_PHOTO') {
+    const camRaw = String(raw.camera ?? raw.lens ?? 'rear').toLowerCase();
+    const camera: 'front' | 'rear' = camRaw.includes('front') || camRaw.includes('selfie') ? 'front' : 'rear';
+    return {
+      type: 'CAPTURE_PHOTO',
+      action: 'CAPTURE_PHOTO',
+      camera,
+      lens: camera === 'front' ? 'front' : 'back',
+      saveToGallery: raw.saveToGallery !== false,
+    };
   }
+
+  if (upper === 'YOUTUBE_SEARCH') {
+    const query = String(raw.query ?? raw.text ?? raw.itemQuery ?? '').trim();
+    if (!query) return null;
+    return {
+      type: 'YOUTUBE_SEARCH',
+      action: 'YOUTUBE_SEARCH',
+      query,
+      submit: true,
+    };
+  }
+
+  if (upper === 'YOUTUBE_CLICK_VIDEO') {
+    const num = Number(raw.index ?? 1);
+    const index = Number.isFinite(num) ? Math.max(1, Math.min(10, Math.round(num))) : 1;
+    return {
+      type: 'YOUTUBE_CLICK_VIDEO',
+      action: 'YOUTUBE_CLICK_VIDEO',
+      index,
+    };
+  }
+
+  if (upper === 'YOUTUBE_SKIP_SECONDS') {
+    const num = Number(raw.seconds ?? 30);
+    const seconds = Number.isFinite(num) ? Math.max(-600, Math.min(600, Math.round(num))) : 30;
+    return {
+      type: 'YOUTUBE_SKIP_SECONDS',
+      action: 'YOUTUBE_SKIP_SECONDS',
+      seconds,
+    };
+  }
+
+  if (upper === 'TOGGLE_SETTING') {
+    const setting = String(raw.setting ?? raw.targetText ?? '').trim().toLowerCase();
+    const state = String(raw.state ?? raw.inputText ?? 'on').trim().toLowerCase();
+    if (!setting) return null;
+    return {
+      type: 'TOGGLE_SETTING',
+      action: 'TOGGLE_SETTING',
+      setting,
+      state,
+    };
+  }
+
+  if (upper === 'SET_ALARM_TIMER') {
+    const modeRaw = String(raw.mode ?? 'alarm').toLowerCase();
+    const mode: 'alarm' | 'timer' = modeRaw === 'timer' || modeRaw === 'countdown' ? 'timer' : 'alarm';
+    const secondsFromNow = Number.isFinite(Number(raw.secondsFromNow))
+      ? Math.max(0, Math.round(Number(raw.secondsFromNow)))
+      : 0;
+    const hour = Number.isFinite(Number(raw.hour)) ? Math.max(0, Math.min(23, Math.round(Number(raw.hour)))) : 0;
+    const minute = Number.isFinite(Number(raw.minute)) ? Math.max(0, Math.min(59, Math.round(Number(raw.minute)))) : 0;
+    const label = String(raw.label ?? (mode === 'timer' ? 'Sachu Timer' : 'Sachu Alarm')).trim();
+    return {
+      type: 'SET_ALARM_TIMER',
+      action: 'SET_ALARM_TIMER',
+      mode,
+      secondsFromNow,
+      hour,
+      minute,
+      label,
+    };
+  }
+
+  if (upper === 'SYSTEM_BACK_HOME') {
+    const rawIntent = String(raw.intent ?? raw.action ?? 'HOME').trim().toUpperCase();
+    const intent: 'BACK' | 'HOME' | 'RECENTS' =
+      rawIntent === 'BACK' ? 'BACK' : rawIntent === 'RECENTS' ? 'RECENTS' : 'HOME';
+    return {
+      type: 'SYSTEM_BACK_HOME',
+      action: 'SYSTEM_BACK_HOME',
+      intent,
+    };
+  }
+
+  if (upper === 'SEND_WHATSAPP_MESSAGE') {
+    const contact = String(raw.contact ?? raw.contactName ?? raw.recipient ?? '').trim();
+    const text = String(raw.text ?? raw.inputText ?? raw.spokenMessage ?? raw.body ?? '').trim();
+    if (!contact || !text) return null;
+    return {
+      type: 'SEND_WHATSAPP_MESSAGE',
+      action: 'SEND_WHATSAPP_MESSAGE',
+      contact,
+      contactName: contact,
+      text,
+      inputText: text,
+    };
+  }
+
   if (upper === 'SEND_WHATSAPP_MEDIA') {
-    const contact = String(raw.contact ?? raw.recipient ?? raw.to ?? raw.name ?? '').trim();
+    const contact = String(raw.contact ?? raw.contactName ?? raw.recipient ?? raw.to ?? raw.name ?? '').trim();
+    const mediaRaw = String(raw.mediaType ?? 'photo').trim().toLowerCase();
+    const mediaType: 'photo' | 'file' = mediaRaw === 'file' ? 'file' : 'photo';
     return {
       type: 'SEND_WHATSAPP_MEDIA',
       action: 'SEND_WHATSAPP_MEDIA',
-      ...(contact ? { contact } : {}),
+      ...(contact ? { contact, contactName: contact } : {}),
+      mediaType,
+    };
+  }
+
+  if (upper === 'SEND_SMS') {
+    const contact = String(raw.contact ?? raw.contactName ?? raw.recipient ?? '').trim();
+    const text = String(raw.text ?? raw.body ?? raw.inputText ?? '').trim();
+    if (!contact || !text) return null;
+    return {
+      type: 'SEND_SMS',
+      action: 'SEND_SMS',
+      contact,
+      text,
+    };
+  }
+
+  if (upper === 'SEND_EMAIL') {
+    const recipient = String(raw.recipient ?? raw.contact ?? raw.contactName ?? '').trim();
+    const subject = String(raw.subject ?? 'Message from Sachu AI').trim();
+    const body = String(raw.body ?? raw.text ?? raw.inputText ?? '').trim();
+    if (!recipient || !body) return null;
+    return {
+      type: 'SEND_EMAIL',
+      action: 'SEND_EMAIL',
+      recipient,
+      subject,
+      body,
+    };
+  }
+
+  if (upper === 'OPEN_CAMERA' || upper === 'SWITCH_SELFIE') {
+    const canonical = upper as ActionStepType;
+    return { type: canonical, action: canonical };
+  }
+
+  if (upper === 'SET_SMART_REMINDER') {
+    const reminderKind = String(raw.reminderKind ?? 'time').toLowerCase() === 'location' ? 'location' : 'time';
+    const reminderTask = String(raw.reminderTask ?? raw.text ?? '').trim();
+    if (!reminderTask) return null;
+    return {
+      type: 'SET_SMART_REMINDER',
+      action: 'SET_SMART_REMINDER',
+      reminderKind,
+      reminderTask,
+      ...(typeof raw.triggerAtMs === 'number' ? { triggerAtMs: raw.triggerAtMs } : {}),
+      ...(typeof raw.placeQuery === 'string' && raw.placeQuery.trim()
+        ? { placeQuery: raw.placeQuery.trim() }
+        : {}),
+      locationMode: String(raw.locationMode ?? 'arrive').toLowerCase() === 'leave' ? 'leave' : 'arrive',
+    };
+  }
+
+  if (upper === 'BOOK_TRAVEL_OR_RIDE') {
+    const modeRaw = String(raw.travelMode ?? 'bus').toLowerCase();
+    const travelMode: 'bus' | 'train' | 'cab' | 'bike' =
+      modeRaw === 'train' || modeRaw === 'cab' || modeRaw === 'bike' ? modeRaw : 'bus';
+    const destination = String(raw.destination ?? raw.query ?? '').trim();
+    if (!destination) return null;
+    return {
+      type: 'BOOK_TRAVEL_OR_RIDE',
+      action: 'BOOK_TRAVEL_OR_RIDE',
+      travelMode,
+      origin: String(raw.origin ?? '').trim(),
+      destination,
+      travelDate: String(raw.travelDate ?? 'Today').trim(),
+      ...(typeof raw.preferredPackage === 'string' && raw.preferredPackage.trim()
+        ? { preferredPackage: raw.preferredPackage.trim() }
+        : {}),
+      ...(typeof raw.passengerJson === 'string' ? { passengerJson: raw.passengerJson } : {}),
+    };
+  }
+
+  if (upper === 'EXECUTE_ROUTINE') {
+    const modeRaw = String(raw.mode ?? 'normal').toLowerCase();
+    const mode = (['gaming', 'sleep', 'focus', 'normal'].includes(modeRaw) ? modeRaw : 'normal') as
+      | 'gaming'
+      | 'sleep'
+      | 'focus'
+      | 'normal';
+    return {
+      type: 'EXECUTE_ROUTINE',
+      action: 'EXECUTE_ROUTINE',
+      mode,
+      ...(typeof raw.alarmTime === 'string' && raw.alarmTime.trim()
+        ? { alarmTime: raw.alarmTime.trim() }
+        : {}),
     };
   }
 
@@ -548,8 +779,8 @@ function normalizeStep(raw: Record<string, unknown>): ActionStep | null {
 }
 
 /**
- * Sends a voice/multi-step user command to Gemini (or OpenRouter fallback)
- * to produce a structured JSON array of primitive Android actions.
+ * Sends a voice/multi-step user command to Gemini (`gemini-3.5-flash-lite` -> `gemini-2.5-flash`)
+ * with `responseMimeType: "application/json"` (no `googleSearch`) to produce a structured array of up to 15 atomic Android steps.
  */
 export async function planCommandWithAI(
   userCommand: string,
@@ -560,43 +791,47 @@ export async function planCommandWithAI(
     return { isActionPlan: false, spokenSummary: '', steps: [] };
   }
 
-  // Deterministic WhatsApp voice note, direct WhatsApp text chain, food/product order & call+message splits before consulting Gemini
-  const parsedVoiceNote = parseWhatsAppVoiceNoteCommand(clean, settings.honorific);
-  if (parsedVoiceNote) {
-    return buildWhatsAppVoiceNotePlan(parsedVoiceNote, settings.honorific);
-  }
+  const compound = isCompoundMultiStepCommand(clean);
 
-  const parsedDirectWa = parseDirectWhatsAppChainCommand(clean);
-  if (parsedDirectWa) {
-    const label = formatHonorificLabel(settings.honorific);
-    saveSessionEntities({ lastContactName: parsedDirectWa.contactName });
-    return {
-      isActionPlan: true,
-      spokenSummary: `On it, ${label}. Opening WhatsApp to send "${parsedDirectWa.messageText}" to ${parsedDirectWa.contactName}.`,
-      steps: [
-        {
-          type: 'SEND_WHATSAPP_DIRECT',
-          action: 'SEND_WHATSAPP_DIRECT',
-          contactName: parsedDirectWa.contactName,
-          inputText: parsedDirectWa.messageText,
-        },
-      ],
-    };
-  }
+  // Only run deterministic single-intent shortcuts when NOT a compound multi-step command
+  if (!compound) {
+    const parsedVoiceNote = parseWhatsAppVoiceNoteCommand(clean, settings.honorific);
+    if (parsedVoiceNote) {
+      return buildWhatsAppVoiceNotePlan(parsedVoiceNote, settings.honorific);
+    }
 
-  const parsedOrder = parseOrderCommand(clean);
-  if (parsedOrder) {
-    return buildOrderActionPlan(parsedOrder, settings.honorific);
-  }
+    const parsedDirectWa = parseDirectWhatsAppChainCommand(clean);
+    if (parsedDirectWa) {
+      const label = formatHonorificLabel(settings.honorific);
+      saveSessionEntities({ lastContactName: parsedDirectWa.contactName });
+      return {
+        isActionPlan: true,
+        spokenSummary: `On it, ${label}. Opening WhatsApp to send "${parsedDirectWa.messageText}" to ${parsedDirectWa.contactName}.`,
+        steps: [
+          {
+            type: 'SEND_WHATSAPP_DIRECT',
+            action: 'SEND_WHATSAPP_DIRECT',
+            contactName: parsedDirectWa.contactName,
+            inputText: parsedDirectWa.messageText,
+          },
+        ],
+      };
+    }
 
-  const parsedTravel = parseTravelCommand(clean);
-  if (parsedTravel) {
-    return buildTravelBookingPlan(parsedTravel, settings.honorific);
-  }
+    const parsedOrder = parseOrderCommand(clean);
+    if (parsedOrder) {
+      return buildOrderActionPlan(parsedOrder, settings.honorific);
+    }
 
-  const parsedRelay = parseCallAndRelayCommand(clean, settings.honorific);
-  if (parsedRelay?.isRelay && parsedRelay.spokenMessage) {
-    return buildCallRelayActionPlan(parsedRelay, settings.honorific);
+    const parsedTravel = parseTravelCommand(clean);
+    if (parsedTravel) {
+      return buildTravelBookingPlan(parsedTravel, settings.honorific);
+    }
+
+    const parsedRelay = parseCallAndRelayCommand(clean, settings.honorific);
+    if (parsedRelay?.isRelay && parsedRelay.spokenMessage) {
+      return buildCallRelayActionPlan(parsedRelay, settings.honorific);
+    }
   }
 
   const rawJson = await callJsonPlanner({
@@ -604,6 +839,7 @@ export async function planCommandWithAI(
     systemPrompt: buildPlannerSystemPrompt(settings.honorific),
     userPrompt: clean,
     responseSchema: ACTION_PLAN_SCHEMA,
+    modelChain: ['gemini-3.5-flash-lite', 'gemini-2.5-flash'],
   });
 
   const parsed = JSON.parse(stripCodeFences(rawJson)) as {
@@ -616,13 +852,24 @@ export async function planCommandWithAI(
     return { isActionPlan: false, spokenSummary: '', steps: [] };
   }
 
-  const steps = parsed.steps
+  const normalized = parsed.steps
     .map((s) => (s && typeof s === 'object' ? normalizeStep(s) : null))
-    .filter((s): s is ActionStep => s !== null);
+    .filter((s): s is ActionStep => s !== null)
+    .slice(0, MAX_PIPELINE_STEPS);
 
-  if (steps.length === 0) {
+  if (normalized.length === 0) {
     return { isActionPlan: false, spokenSummary: '', steps: [] };
   }
+
+  // Always schedule CAPTURE_PHOTO / CAPTURE_GALLERY_PHOTO before switching to external apps
+  // so MainActivity captures cleanly while foregrounded and stores the FileProvider URI.
+  const captureSteps = normalized.filter(
+    (s) => s.type === 'CAPTURE_PHOTO' || s.type === 'CAPTURE_GALLERY_PHOTO'
+  );
+  const nonCaptureSteps = normalized.filter(
+    (s) => s.type !== 'CAPTURE_PHOTO' && s.type !== 'CAPTURE_GALLERY_PHOTO'
+  );
+  const steps = [...captureSteps, ...nonCaptureSteps].slice(0, MAX_PIPELINE_STEPS);
 
   return {
     isActionPlan: true,
@@ -808,7 +1055,7 @@ export function parseOfflineActionPlan(rawInput: string): ActionPlan | null {
 export function looksLikeActionCommand(text: string): boolean {
   const lower = text.toLowerCase();
   return (
-    /\b(open|launch|search|find|play|skip|forward|rewind|seek|scroll|click|tap|press|type|delete|remove|download|downloaded|movie|video|youtube|chrome|whatsapp|instagram|spotify|telegram|gmail|settings|maps|camera|selfie|photo|picture|pic|snap|capture|shutter|flip|send|voice|note|message|order|buy|purchase|swiggy|zomato|amazon|flipkart|book|bus|train|cab|taxi|uber|rapido|redbus|abhibus|ixigo|irctc|stop viewing|call|ring|dial|phone|inform|tell|gallery|back|home|screen|remind|reminder|catch me up|what did i miss)\b/.test(
+    /\b(open|launch|search|find|play|skip|forward|rewind|seek|scroll|click|tap|press|type|delete|remove|download|downloaded|movie|video|youtube|chrome|whatsapp|instagram|spotify|telegram|gmail|email|e-mail|mail|settings|maps|camera|selfie|rear|front|photo|picture|pic|snap|capture|shutter|flip|send|voice|note|message|sms|text|order|buy|purchase|swiggy|zomato|amazon|flipkart|book|bus|train|cab|taxi|uber|rapido|redbus|abhibus|ixigo|irctc|stop viewing|call|ring|dial|phone|inform|tell|gallery|back|home|recents|screen|remind|reminder|catch me up|what did i miss|flashlight|torch|dnd|do not disturb|brightness|volume|wifi|wi-fi|bluetooth|dark theme|dark mode|alarm|timer|countdown)\b/.test(
       lower
     ) ||
     /\b(thedu|odura|podu|pannu|click pannu|delete pannu|play pannu|open pannu|photo edu|selfie edu|anuppu|call pannu|sollu)\b/.test(lower)
@@ -886,6 +1133,7 @@ function serializeStepsForBridge(steps: ActionStep[]): Array<Record<string, unkn
       const payload: Record<string, unknown> = { action: step.type };
       if (step.appName) payload.appName = step.appName;
       if (step.packageName) payload.packageName = step.packageName;
+      if (step.camera) payload.camera = step.camera;
       if (step.lens) payload.lens = step.lens;
       if (step.saveToGallery !== undefined) payload.saveToGallery = step.saveToGallery;
       if (step.shareToWhatsAppContact) payload.shareToWhatsAppContact = step.shareToWhatsAppContact;
@@ -897,6 +1145,22 @@ function serializeStepsForBridge(steps: ActionStep[]): Array<Record<string, unkn
       if (step.direction) payload.direction = step.direction;
       if (step.goal) payload.goal = step.goal;
       if (step.contact) payload.contact = step.contact;
+      if (step.query) payload.query = step.query;
+      if (step.submit !== undefined) payload.submit = step.submit;
+      if (step.index !== undefined) payload.index = step.index;
+      if (step.seconds !== undefined) payload.seconds = step.seconds;
+      if (step.secondsFromNow !== undefined) payload.secondsFromNow = step.secondsFromNow;
+      if (step.hour !== undefined) payload.hour = step.hour;
+      if (step.minute !== undefined) payload.minute = step.minute;
+      if (step.label) payload.label = step.label;
+      if (step.mode) payload.mode = step.mode;
+      if (step.setting) payload.setting = step.setting;
+      if (step.state !== undefined) payload.state = step.state;
+      if (step.mediaType) payload.mediaType = step.mediaType;
+      if (step.recipient) payload.recipient = step.recipient;
+      if (step.subject) payload.subject = step.subject;
+      if (step.body) payload.body = step.body;
+      if (step.text !== undefined) payload.text = step.text;
       return payload;
     }
     return { ...step, action: step.action ?? step.type };
@@ -1103,7 +1367,14 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
   // Handle single-step EXECUTE_ROUTINE directly via native routine macro runner
   if (plan.steps.length === 1 && plan.steps[0].type === 'EXECUTE_ROUTINE') {
     const step = plan.steps[0];
-    const mode = step.mode ?? 'normal';
+    const rawMode = step.mode;
+    const mode =
+      rawMode === 'gaming' ||
+      rawMode === 'sleep' ||
+      rawMode === 'focus' ||
+      rawMode === 'normal'
+        ? rawMode
+        : 'normal';
     const res = executeRoutineMacro(mode, { honorific: getStoredHonorific() });
     return {
       spokenReply: res.reply,
@@ -1201,11 +1472,15 @@ export function executeActionPlanWithBridge(plan: ActionPlan): ActionExecutionOu
     }
   }
 
-  const executor = bridge.executeAutonomousTask ?? bridge.executeSequence ?? bridge.executeActionPlan;
+  const executor =
+    bridge.executeActionPipeline ??
+    bridge.executeAutonomousTask ??
+    bridge.executeSequence ??
+    bridge.executeActionPlan;
   if (!executor) {
     return {
       spokenReply:
-        'Update your Android APK wrapper to enable executeAutonomousTask for universal autonomous actions.',
+        'Update your Android APK wrapper to enable executeActionPipeline for universal autonomous actions.',
     };
   }
 

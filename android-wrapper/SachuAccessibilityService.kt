@@ -40,6 +40,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -337,6 +338,24 @@ class SachuAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var lastStatusCallback: ((JSONObject) -> Unit)? = null
+
+    @Volatile
+    private var pausedPipelineSteps: JSONArray? = null
+
+    @Volatile
+    private var pausedPipelineIndex: Int = -1
+
+    @Volatile
+    private var pausedPipelinePlanId: Long = 0L
+
+    @Volatile
+    private var pausedPipelineResults: JSONArray? = null
+
+    @Volatile
+    private var pausedPipelineContext: PlanContext? = null
+
+    @Volatile
+    private var pausedPipelineDynamicLoop: Boolean = false
 
     private val voiceNoteAutomationRunning = AtomicBoolean(false)
     private var cleanVoiceSearchAttempts = 0
@@ -1029,6 +1048,11 @@ class SachuAccessibilityService : AccessibilityService() {
 
     fun cancelActivePlan() {
         activePlanId += 1L
+        pausedPipelineSteps = null
+        pausedPipelineIndex = -1
+        pausedPipelineResults = null
+        pausedPipelineContext = null
+        pausedPipelineDynamicLoop = false
         runnerHandler?.removeCallbacksAndMessages(null)
     }
 
@@ -1654,42 +1678,196 @@ class SachuAccessibilityService : AccessibilityService() {
         val handler = ensureRunner()
 
         handler.post {
-            val results = JSONArray()
-            val ctx = PlanContext()
-            var allOk = true
-            var triggeredDynamicLoop = false
+            runPipelineFromIndex(
+                steps = steps,
+                startIndex = 0,
+                planId = planId,
+                results = JSONArray(),
+                ctx = PlanContext(),
+                initialDynamicLoop = false,
+                onStatus = onStatus
+            )
+        }
 
-            for (i in 0 until total) {
-                if (isPlanCancelled(planId)) {
-                    onStatus(
-                        JSONObject().apply {
-                            put("phase", "cancelled")
-                            put("step", i)
-                            put("total", total)
-                            put("ok", false)
-                            put("message", "Previous action plan cancelled.")
-                        }
-                    )
-                    return@post
-                }
+        return true to total
+    }
 
-                val step = steps.optJSONObject(i) ?: continue
-                val type = resolveStepType(step)
-                if (type == "read_screen_and_decide") {
-                    triggeredDynamicLoop = true
-                }
+    private fun isSendStepType(type: String): Boolean {
+        return type in setOf(
+            "send_whatsapp_message",
+            "send_whatsapp_media",
+            "send_sms",
+            "send_email",
+            "send_whatsapp_direct",
+            "send_whatsapp_voice_note"
+        )
+    }
 
-                // If the next step requires live online results and device is offline, stop cleanly before failing/hanging
-                if ((type == "click_nth_result" || type == "seek_video_seconds") &&
-                    !AndroidBridge.checkNetworkAvailable(this)
-                ) {
-                    val offlineMsg = if (ctx.lastAppName.isNotEmpty() && ctx.lastSearchQuery.isNotEmpty()) {
-                        "I opened ${ctx.lastAppName} and searched for ${ctx.lastSearchQuery}, but you are offline so I stopped here until your internet connection returns."
-                    } else if (ctx.lastAppName.isNotEmpty()) {
-                        "I opened ${ctx.lastAppName}, but you are offline so I stopped here until your internet connection returns."
-                    } else {
-                        "You are offline, so I stopped before loading online results until your internet connection returns."
+    private fun buildApprovalMetadata(step: JSONObject, type: String): JSONObject {
+        val rawContact = step.optString("contact")
+            .ifEmpty { step.optString("contactName") }
+            .ifEmpty { step.optString("recipient") }
+            .ifEmpty { step.optString("to") }
+            .ifEmpty { step.optString("name") }
+            .trim()
+        val rawText = step.optString("text")
+            .ifEmpty { step.optString("body") }
+            .ifEmpty { step.optString("message") }
+            .ifEmpty { step.optString("inputText") }
+            .ifEmpty { step.optString("spokenMessage") }
+            .ifEmpty { step.optString("caption") }
+            .trim()
+        val subject = step.optString("subject").trim()
+        val mediaType = step.optString("mediaType", "photo").trim().lowercase(Locale.ROOT).ifEmpty { "photo" }
+
+        val (appLabel, approvalType, attachmentLabel) = when (type) {
+            "send_whatsapp_media" -> Triple(
+                "WhatsApp",
+                "media",
+                if (mediaType == "file") "Recent downloaded file"
+                else "Captured ${AndroidBridge.lastCapturedPhotoLens} camera photo"
+            )
+            "send_sms" -> Triple("Messages (SMS)", "sms", "")
+            "send_email" -> Triple("Gmail", "email", "")
+            else -> Triple("WhatsApp", "whatsapp", "")
+        }
+
+        return JSONObject().apply {
+            put("approvalType", approvalType)
+            put("app", appLabel)
+            put("recipient", rawContact.ifEmpty { "Recipient" })
+            put("message", rawText)
+            if (subject.isNotEmpty()) put("subject", subject)
+            if (type == "send_whatsapp_media") {
+                put("mediaType", mediaType)
+                put("attachmentLabel", attachmentLabel)
+            }
+        }
+    }
+
+    private fun runPipelineFromIndex(
+        steps: JSONArray,
+        startIndex: Int,
+        planId: Long,
+        results: JSONArray,
+        ctx: PlanContext,
+        initialDynamicLoop: Boolean,
+        onStatus: (JSONObject) -> Unit
+    ) {
+        val total = steps.length()
+        var allOk = true
+        var triggeredDynamicLoop = initialDynamicLoop
+
+        for (i in startIndex until total) {
+            if (isPlanCancelled(planId)) {
+                onStatus(
+                    JSONObject().apply {
+                        put("phase", "cancelled")
+                        put("step", i)
+                        put("total", total)
+                        put("ok", false)
+                        put("message", "Previous action plan cancelled.")
                     }
+                )
+                return
+            }
+
+            val step = steps.optJSONObject(i) ?: continue
+            val type = resolveStepType(step)
+            if (type == "read_screen_and_decide") {
+                triggeredDynamicLoop = true
+            }
+
+            // Pause immediately BEFORE any outgoing send step so the user sees Recipient + Payload in Grant & Send
+            if (isSendStepType(type)) {
+                val meta = buildApprovalMetadata(step, type)
+                pausedPipelineSteps = steps
+                pausedPipelineIndex = i
+                pausedPipelinePlanId = planId
+                pausedPipelineResults = results
+                pausedPipelineContext = ctx
+                pausedPipelineDynamicLoop = triggeredDynamicLoop
+                lastStatusCallback = onStatus
+
+                AndroidBridge.bringMainActivityToFront(this)
+
+                val statusObj = JSONObject().apply {
+                    put("phase", "approval_required")
+                    put("step", i + 1)
+                    put("total", total)
+                    put("type", type)
+                    put("ok", true)
+                    put(
+                        "message",
+                        "Paused at step ${i + 1}/$total for user permission to send via ${meta.optString("app")}."
+                    )
+                    val keys = meta.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        put(k, meta.get(k))
+                    }
+                }
+                onStatus(statusObj)
+                return
+            }
+
+            // If the next step requires live online results and device is offline, stop cleanly before failing/hanging
+            if ((type == "click_nth_result" || type == "seek_video_seconds" ||
+                    type == "youtube_click_video" || type == "youtube_skip_seconds") &&
+                !AndroidBridge.checkNetworkAvailable(this)
+            ) {
+                val offlineMsg = if (ctx.lastAppName.isNotEmpty() && ctx.lastSearchQuery.isNotEmpty()) {
+                    "I opened ${ctx.lastAppName} and searched for ${ctx.lastSearchQuery}, but you are offline so I stopped here until your internet connection returns."
+                } else if (ctx.lastAppName.isNotEmpty()) {
+                    "I opened ${ctx.lastAppName}, but you are offline so I stopped here until your internet connection returns."
+                } else {
+                    "You are offline, so I stopped before loading online results until your internet connection returns."
+                }
+                onStatus(
+                    JSONObject().apply {
+                        put("phase", "plan_complete")
+                        put("step", i + 1)
+                        put("total", total)
+                        put("type", type)
+                        put("ok", true)
+                        put("offlineStopped", true)
+                        put("message", offlineMsg)
+                        put("speak", offlineMsg)
+                        put("results", results)
+                    }
+                )
+                return
+            }
+
+            val (ok, message, extraJson) = executeSingleStep(step, type, planId, ctx)
+            results.put(
+                JSONObject().apply {
+                    put("step", i)
+                    put("type", type)
+                    put("ok", ok)
+                    put("message", message)
+                }
+            )
+
+            // After searching inside an online app while offline, stop right here if further online steps remain
+            if (ok && (type == "tap_search_and_type" || type == "youtube_search") &&
+                !AndroidBridge.checkNetworkAvailable(this)
+            ) {
+                var hasOnlineFollowUp = false
+                for (j in (i + 1) until total) {
+                    val nextObj = steps.optJSONObject(j) ?: continue
+                    val nextType = resolveStepType(nextObj)
+                    if (nextType in setOf("click_nth_result", "seek_video_seconds", "youtube_click_video", "youtube_skip_seconds")) {
+                        hasOnlineFollowUp = true
+                        break
+                    }
+                }
+                val isOnlineApp = ctx.lastAppName.isEmpty() ||
+                    ONLINE_APPS.contains(ctx.lastAppName.lowercase(Locale.ROOT))
+                if (hasOnlineFollowUp || isOnlineApp) {
+                    val appLabel = ctx.lastAppName.ifEmpty { "the app" }
+                    val queryLabel = ctx.lastSearchQuery.ifEmpty { step.optString("query") }
+                    val offlineMsg = "I opened $appLabel and searched for $queryLabel, but you are offline so I stopped here until your internet connection returns."
                     onStatus(
                         JSONObject().apply {
                             put("phase", "plan_complete")
@@ -1703,115 +1881,190 @@ class SachuAccessibilityService : AccessibilityService() {
                             put("results", results)
                         }
                     )
-                    return@post
-                }
-
-                val (ok, message, extraJson) = executeSingleStep(step, type, planId, ctx)
-                results.put(
-                    JSONObject().apply {
-                        put("step", i)
-                        put("type", type)
-                        put("ok", ok)
-                        put("message", message)
-                    }
-                )
-
-                // After searching inside an online app while offline, stop right here if further online steps remain
-                if (ok && type == "tap_search_and_type" && !AndroidBridge.checkNetworkAvailable(this)) {
-                    var hasOnlineFollowUp = false
-                    for (j in (i + 1) until total) {
-                        val nextObj = steps.optJSONObject(j) ?: continue
-                        val nextType = resolveStepType(nextObj)
-                        if (nextType == "click_nth_result" || nextType == "seek_video_seconds") {
-                            hasOnlineFollowUp = true
-                            break
-                        }
-                    }
-                    val isOnlineApp = ctx.lastAppName.isEmpty() ||
-                        ONLINE_APPS.contains(ctx.lastAppName.lowercase(Locale.ROOT))
-                    if (hasOnlineFollowUp || isOnlineApp) {
-                        val appLabel = ctx.lastAppName.ifEmpty { "the app" }
-                        val queryLabel = ctx.lastSearchQuery.ifEmpty { step.optString("query") }
-                        val offlineMsg = "I opened $appLabel and searched for $queryLabel, but you are offline so I stopped here until your internet connection returns."
-                        onStatus(
-                            JSONObject().apply {
-                                put("phase", "plan_complete")
-                                put("step", i + 1)
-                                put("total", total)
-                                put("type", type)
-                                put("ok", true)
-                                put("offlineStopped", true)
-                                put("message", offlineMsg)
-                                put("speak", offlineMsg)
-                                put("results", results)
-                            }
-                        )
-                        return@post
-                    }
-                }
-
-                val statusObj = JSONObject().apply {
-                    put("phase", if (ok) "step_done" else "step_failed")
-                    put("step", i + 1)
-                    put("total", total)
-                    put("type", type)
-                    put("ok", ok)
-                    put("message", message)
-                    if (extraJson != null) {
-                        val keys = extraJson.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            if (!has(k)) put(k, extraJson.get(k))
-                        }
-                    }
-                }
-                onStatus(statusObj)
-
-                if (!ok) {
-                    allOk = false
-                    break
-                }
-
-                // Ensure ~1.6s pacing between consecutive screen-transition steps in chained sequences
-                if (i < total - 1 && type in setOf("open_camera", "switch_selfie", "capture_photo", "send_whatsapp_media")) {
-                    val delayMs = when (type) {
-                        "capture_photo" -> 2000L // allow MediaStore to finish saving the captured image
-                        "open_camera" -> 1800L
-                        else -> 1600L
-                    }
-                    if (!sleepCancellable(delayMs, planId)) {
-                        onStatus(
-                            JSONObject().apply {
-                                put("phase", "cancelled")
-                                put("step", i + 1)
-                                put("total", total)
-                                put("ok", false)
-                                put("message", "Previous action plan cancelled.")
-                            }
-                        )
-                        return@post
-                    }
+                    return
                 }
             }
 
-            if (!isPlanCancelled(planId) && !(triggeredDynamicLoop && allOk)) {
+            val statusObj = JSONObject().apply {
+                put("phase", if (ok) "step_done" else "step_failed")
+                put("step", i + 1)
+                put("total", total)
+                put("type", type)
+                put("ok", ok)
+                put("message", message)
+                if (extraJson != null) {
+                    val keys = extraJson.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (!has(k)) put(k, extraJson.get(k))
+                    }
+                }
+            }
+            onStatus(statusObj)
+
+            if (!ok) {
+                allOk = false
+                break
+            }
+
+            if (i < total - 1 && type in setOf(
+                    "open_camera", "switch_selfie", "capture_photo",
+                    "open_app", "youtube_search", "youtube_click_video",
+                    "toggle_setting", "set_alarm_timer", "system_back_home"
+                )
+            ) {
+                val delayMs = when (type) {
+                    "capture_photo" -> 1200L
+                    "open_camera" -> 1800L
+                    "youtube_search", "youtube_click_video" -> 1300L
+                    "open_app", "system_back_home" -> 1200L
+                    else -> 900L
+                }
+                if (!sleepCancellable(delayMs, planId)) {
+                    onStatus(
+                        JSONObject().apply {
+                            put("phase", "cancelled")
+                            put("step", i + 1)
+                            put("total", total)
+                            put("ok", false)
+                            put("message", "Previous action plan cancelled.")
+                        }
+                    )
+                    return
+                }
+            }
+        }
+
+        if (!isPlanCancelled(planId) && !(triggeredDynamicLoop && allOk)) {
+            onStatus(
+                JSONObject().apply {
+                    put("phase", "plan_complete")
+                    put("total", total)
+                    put("ok", allOk)
+                    put("results", results)
+                    put(
+                        "message",
+                        if (allOk) "Executed all $total action step(s) cleanly."
+                        else "Stopped before completing all steps."
+                    )
+                }
+            )
+        }
+    }
+
+    /**
+     * Resumes (or cancels) a multi-step action pipeline paused at an approval_required send step.
+     */
+    fun resumeActionPipeline(
+        approved: Boolean,
+        onStatus: (JSONObject) -> Unit
+    ): Pair<Boolean, String> {
+        val steps = pausedPipelineSteps
+        val idx = pausedPipelineIndex
+        val planId = pausedPipelinePlanId
+        val results = pausedPipelineResults ?: JSONArray()
+        val ctx = pausedPipelineContext ?: PlanContext()
+        val dynamicLoop = pausedPipelineDynamicLoop
+
+        pausedPipelineSteps = null
+        pausedPipelineIndex = -1
+        pausedPipelineResults = null
+        pausedPipelineContext = null
+        pausedPipelineDynamicLoop = false
+
+        if (steps == null || idx < 0 || idx >= steps.length() || isPlanCancelled(planId)) {
+            return false to "No pending paused action step found to resume."
+        }
+
+        lastStatusCallback = onStatus
+        val total = steps.length()
+        val step = steps.optJSONObject(idx)
+            ?: return false to "Paused step payload missing."
+        val type = resolveStepType(step)
+
+        if (!approved) {
+            onStatus(
+                JSONObject().apply {
+                    put("phase", "cancelled")
+                    put("step", idx + 1)
+                    put("total", total)
+                    put("type", type)
+                    put("ok", false)
+                    put("message", "Cancelled sending step ${idx + 1}/$total.")
+                }
+            )
+            return true to "Cancelled pending send step."
+        }
+
+        val handler = ensureRunner()
+        handler.post {
+            if (isPlanCancelled(planId)) return@post
+
+            val (ok, message, extraJson) = executePausedSendStep(step, type, planId)
+            results.put(
+                JSONObject().apply {
+                    put("step", idx)
+                    put("type", type)
+                    put("ok", ok)
+                    put("message", message)
+                }
+            )
+
+            val stepStatus = JSONObject().apply {
+                put("phase", if (ok) "step_done" else "step_failed")
+                put("step", idx + 1)
+                put("total", total)
+                put("type", type)
+                put("ok", ok)
+                put("message", message)
+                if (extraJson != null) {
+                    val keys = extraJson.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (!has(k)) put(k, extraJson.get(k))
+                    }
+                }
+            }
+            onStatus(stepStatus)
+
+            if (!ok) {
                 onStatus(
                     JSONObject().apply {
                         put("phase", "plan_complete")
                         put("total", total)
-                        put("ok", allOk)
+                        put("ok", false)
                         put("results", results)
-                        put(
-                            "message",
-                            if (allOk) "Executed $total action step(s); verifying on screen."
-                            else "Stopped before completing all steps."
-                        )
+                        put("message", message)
+                    }
+                )
+                return@post
+            }
+
+            if (idx + 1 < total) {
+                if (!sleepCancellable(1400L, planId)) return@post
+                runPipelineFromIndex(
+                    steps = steps,
+                    startIndex = idx + 1,
+                    planId = planId,
+                    results = results,
+                    ctx = ctx,
+                    initialDynamicLoop = dynamicLoop,
+                    onStatus = onStatus
+                )
+            } else {
+                onStatus(
+                    JSONObject().apply {
+                        put("phase", "plan_complete")
+                        put("total", total)
+                        put("ok", true)
+                        put("results", results)
+                        put("message", message)
                     }
                 )
             }
         }
 
-        return true to total
+        return true to "Permission granted; dispatching step ${idx + 1}/$total."
     }
 
     /**
@@ -1885,6 +2138,78 @@ class SachuAccessibilityService : AccessibilityService() {
         return raw.trim().lowercase(Locale.ROOT)
     }
 
+    private fun executePausedSendStep(
+        step: JSONObject,
+        type: String,
+        planId: Long
+    ): Triple<Boolean, String, JSONObject?> {
+        return when (type) {
+            "send_whatsapp_media" -> {
+                val contact = step.optString("contact")
+                    .ifEmpty { step.optString("recipient") }
+                    .ifEmpty { step.optString("to") }
+                    .ifEmpty { step.optString("name") }
+                val uri = AndroidBridge.lastCapturedPhotoUri ?: queryLatestImageUri()
+                val (ok, msg) = if (uri == null) {
+                    false to "No captured photo or recent image found to send on WhatsApp."
+                } else {
+                    shareSpecificImageUriOnWhatsApp(uri, contact, planId)
+                }
+                Triple(ok, msg, null)
+            }
+            "send_whatsapp_message", "send_whatsapp_direct" -> {
+                val contactName = step.optString("contact")
+                    .ifEmpty { step.optString("contactName") }
+                    .ifEmpty { step.optString("recipient") }
+                    .ifEmpty { step.optString("to") }
+                val msgText = step.optString("text")
+                    .ifEmpty { step.optString("message") }
+                    .ifEmpty { step.optString("inputText") }
+                    .ifEmpty { step.optString("spokenMessage") }
+                val deepResult = AndroidBridge.tryWhatsAppDeepLinkFromService(this, contactName, msgText)
+                val (ok, msg) = if (deepResult != null && deepResult.first) {
+                    sleepCancellable(2400L, planId)
+                    deepResult
+                } else {
+                    executeWhatsAppUiChainBlocking(contactName, msgText, planId)
+                }
+                Triple(ok, msg, null)
+            }
+            "send_whatsapp_voice_note" -> {
+                val contactName = step.optString("contactName")
+                    .ifEmpty { step.optString("contact") }
+                    .ifEmpty { step.optString("recipient") }
+                val spokenMessage = step.optString("spokenMessage")
+                    .ifEmpty { step.optString("message") }
+                    .ifEmpty { step.optString("text") }
+                val (ok, msg) = AndroidBridge.sendWhatsAppVoiceNoteFromService(this, contactName, spokenMessage)
+                Triple(ok, msg, null)
+            }
+            "send_sms" -> {
+                val contact = step.optString("contact")
+                    .ifEmpty { step.optString("recipient") }
+                    .ifEmpty { step.optString("to") }
+                val msgText = step.optString("text")
+                    .ifEmpty { step.optString("message") }
+                    .ifEmpty { step.optString("body") }
+                val (ok, msg) = AndroidBridge.sendSmsFromService(this, contact, msgText)
+                Triple(ok, msg, null)
+            }
+            "send_email" -> {
+                val recipient = step.optString("recipient")
+                    .ifEmpty { step.optString("contact") }
+                    .ifEmpty { step.optString("to") }
+                val subject = step.optString("subject").ifEmpty { "Message from Sachu AI" }
+                val body = step.optString("body")
+                    .ifEmpty { step.optString("text") }
+                    .ifEmpty { step.optString("message") }
+                val (ok, msg) = sendEmailViaGmail(recipient, subject, body, planId)
+                Triple(ok, msg, null)
+            }
+            else -> Triple(false, "Unsupported send step type: $type", null)
+        }
+    }
+
     private fun executeSingleStep(
         step: JSONObject,
         type: String,
@@ -1893,10 +2218,10 @@ class SachuAccessibilityService : AccessibilityService() {
     ): Triple<Boolean, String, JSONObject?> {
         val confirmed = step.optBoolean("confirmed", false)
         return when (type) {
-            "global" -> {
-                val action = step.optString("action")
+            "global", "system_back_home" -> {
+                val action = step.optString("intent").ifEmpty { step.optString("action", "HOME") }
                 val ok = performGlobalNavigation(action)
-                Triple(ok, if (ok) "Performed global action '$action'." else "Global action '$action' failed.", null)
+                Triple(ok, if (ok) "Performed navigation action '$action'." else "Navigation action '$action' failed.", null)
             }
             "open_app" -> {
                 val appName = step.optString("appName").ifEmpty { step.optString("app") }
@@ -1910,6 +2235,37 @@ class SachuAccessibilityService : AccessibilityService() {
                 }
                 Triple(ok, msg, null)
             }
+            "youtube_search" -> {
+                val query = step.optString("query").ifEmpty { step.optString("text") }
+                val activePkg = safeRoot()?.packageName?.toString().orEmpty()
+                if (activePkg != "com.google.android.youtube") {
+                    val (opened, openMsg, resolvedPkg) = resolveAndOpenApp("YouTube", "com.google.android.youtube")
+                    if (!opened) {
+                        return Triple(false, openMsg, null)
+                    }
+                    ctx.lastAppName = "YouTube"
+                    waitForPackageWindow(resolvedPkg ?: "com.google.android.youtube", 4500L, planId)
+                    if (!sleepCancellable(1200L, planId)) {
+                        return Triple(false, "Action plan cancelled.", null)
+                    }
+                }
+                val (ok, msg) = tapSearchAndType(query, step.optBoolean("submit", true), planId)
+                if (ok) {
+                    ctx.lastAppName = "YouTube"
+                    ctx.lastSearchQuery = query
+                }
+                Triple(ok, msg, null)
+            }
+            "youtube_click_video", "click_nth_result" -> {
+                val idx = step.optInt("index", 1)
+                val (ok, msg) = clickNthResult(idx, planId)
+                Triple(ok, msg, null)
+            }
+            "youtube_skip_seconds", "seek_video_seconds" -> {
+                val secs = step.optInt("seconds", 60)
+                val (ok, msg) = seekVideoSeconds(secs, planId)
+                Triple(ok, msg, null)
+            }
             "tap_search_and_type" -> {
                 val query = step.optString("query").ifEmpty { step.optString("text") }
                 val submit = step.optBoolean("submit", true)
@@ -1919,14 +2275,19 @@ class SachuAccessibilityService : AccessibilityService() {
                 }
                 Triple(ok, msg, null)
             }
-            "click_nth_result" -> {
-                val idx = step.optInt("index", 1)
-                val (ok, msg) = clickNthResult(idx, planId)
+            "toggle_setting" -> {
+                val setting = step.optString("setting").ifEmpty { step.optString("target") }
+                val state = step.optString("state").ifEmpty { step.optString("value", "on") }
+                val (ok, msg) = AndroidBridge.toggleSettingStatic(this, setting, state)
                 Triple(ok, msg, null)
             }
-            "seek_video_seconds" -> {
-                val secs = step.optInt("seconds", 60)
-                val (ok, msg) = seekVideoSeconds(secs, planId)
+            "set_alarm_timer" -> {
+                val mode = step.optString("mode").ifEmpty { step.optString("typeHint") }
+                val secs = step.optInt("secondsFromNow", 0)
+                val hour = step.optInt("hour", 7)
+                val minute = step.optInt("minute", 0)
+                val label = step.optString("label")
+                val (ok, msg) = AndroidBridge.setAlarmOrTimerStatic(this, mode, secs, hour, minute, label)
                 Triple(ok, msg, null)
             }
             "click_text" -> {
@@ -1968,17 +2329,21 @@ class SachuAccessibilityService : AccessibilityService() {
                 Triple(ok, msg, null)
             }
             "capture_photo" -> {
-                val (ok, msg) = captureCameraPhoto(planId)
+                val requestedLens = step.optString("camera").ifEmpty { step.optString("lens") }.trim()
+                val activePkg = safeRoot()?.packageName?.toString().orEmpty().lowercase(Locale.ROOT)
+                val (ok, msg) = if (requestedLens.isNotEmpty() || !activePkg.contains("camera")) {
+                    capturePhotoViaBridgeActivity(requestedLens.ifEmpty { "rear" }, planId)
+                } else {
+                    captureCameraPhoto(planId)
+                }
                 Triple(ok, msg, null)
             }
-            "send_whatsapp_media" -> {
-                val contact = step.optString("contact")
-                    .ifEmpty { step.optString("recipient") }
-                    .ifEmpty { step.optString("to") }
-                    .ifEmpty { step.optString("name") }
-                val (ok, msg) = sendLatestPhotoOnWhatsApp(contact, planId)
-                Triple(ok, msg, null)
-            }
+            "send_whatsapp_media",
+            "send_whatsapp_message",
+            "send_whatsapp_direct",
+            "send_whatsapp_voice_note",
+            "send_sms",
+            "send_email" -> executePausedSendStep(step, type, planId)
             "capture_gallery_photo" -> {
                 val lens = step.optString("lens", "back")
                 val saveToGallery = step.optBoolean("saveToGallery", true)
@@ -1994,27 +2359,6 @@ class SachuAccessibilityService : AccessibilityService() {
                     .ifEmpty { step.optString("message") }
                     .ifEmpty { step.optString("text") }
                 val (ok, msg) = executeCallAndSpeakRelay(contactName, spokenMessage, planId)
-                Triple(ok, msg, null)
-            }
-            "send_whatsapp_voice_note" -> {
-                val contactName = step.optString("contactName")
-                    .ifEmpty { step.optString("contact") }
-                    .ifEmpty { step.optString("recipient") }
-                val spokenMessage = step.optString("spokenMessage")
-                    .ifEmpty { step.optString("message") }
-                    .ifEmpty { step.optString("text") }
-                val (ok, msg) = AndroidBridge.sendWhatsAppVoiceNoteFromService(this, contactName, spokenMessage)
-                Triple(ok, msg, null)
-            }
-            "send_whatsapp_direct" -> {
-                val contactName = step.optString("contactName")
-                    .ifEmpty { step.optString("contact") }
-                    .ifEmpty { step.optString("recipient") }
-                val msgText = step.optString("inputText")
-                    .ifEmpty { step.optString("spokenMessage") }
-                    .ifEmpty { step.optString("message") }
-                    .ifEmpty { step.optString("text") }
-                val (ok, msg) = executeWhatsAppUiChainAsync(contactName, msgText)
                 Triple(ok, msg, null)
             }
             "order_food_or_product" -> {
@@ -3956,7 +4300,175 @@ class SachuAccessibilityService : AccessibilityService() {
      * 4. Type messageText into com.whatsapp:id/entry (or editable composer)
      * 5. Click Send button (com.whatsapp:id/send or "Send") -> remain on WhatsApp chat (no HOME)
      */
+    private fun capturePhotoViaBridgeActivity(
+        lens: String,
+        planId: Long
+    ): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            return false to "CAMERA permission is required to capture a photo."
+        }
+        return try {
+            val cleanLens = if (lens.trim().equals("front", true)) "front" else "rear"
+            AndroidBridge.lastCapturedPhotoUri = null
+            val latch = AndroidBridge.beginCaptureWait()
+            val intent = CameraCaptureActivity.createIntent(
+                context = this,
+                lens = cleanLens,
+                saveToGallery = true,
+                shareToWhatsAppContact = ""
+            )
+            startActivity(intent)
+
+            val deadline = System.currentTimeMillis() + 9500L
+            while (System.currentTimeMillis() < deadline) {
+                if (isPlanCancelled(planId)) return false to "Action plan cancelled."
+                if (latch.await(150L, TimeUnit.MILLISECONDS)) break
+            }
+
+            val captured = AndroidBridge.lastCapturedPhotoUri
+            if (captured != null) {
+                true to "Captured $cleanLens photo and stored it ready for sharing."
+            } else {
+                false to "Camera capture timed out before saving the photo."
+            }
+        } catch (e: Exception) {
+            false to "Failed to capture $lens photo: ${e.message}"
+        }
+    }
+
+    private fun resolveContactEmailAddress(nameOrEmail: String): String? {
+        val clean = nameOrEmail.trim()
+        if (clean.contains("@")) return clean
+        if (clean.isEmpty()) return null
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return null
+        }
+        return try {
+            contentResolver.query(
+                ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Email.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Email.ADDRESS
+                ),
+                "${ContactsContract.CommonDataKinds.Email.DISPLAY_NAME} LIKE ?",
+                arrayOf("%$clean%"),
+                "${ContactsContract.CommonDataKinds.Email.DISPLAY_NAME} ASC"
+            )?.use { cursor ->
+                val lowerQuery = clean.lowercase(Locale.ROOT)
+                var fallbackEmail: String? = null
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(0)?.trim().orEmpty()
+                    val addr = cursor.getString(1)?.trim().orEmpty()
+                    if (addr.isEmpty()) continue
+                    if (name.lowercase(Locale.ROOT) == lowerQuery) return addr
+                    if (fallbackEmail == null) fallbackEmail = addr
+                }
+                fallbackEmail
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "resolveContactEmailAddress failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun sendEmailViaGmail(
+        recipient: String,
+        subject: String,
+        body: String,
+        planId: Long
+    ): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        if (AndroidBridge.isDeviceLocked(this)) return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        val resolvedEmail = resolveContactEmailAddress(recipient)
+            ?: if (recipient.contains("@")) recipient.trim() else null
+        return try {
+            val gmailPkg = "com.google.android.gm"
+            val hasGmail = packageManager.getLaunchIntentForPackage(gmailPkg) != null
+            val emailIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${Uri.encode(resolvedEmail.orEmpty())}")).apply {
+                if (!resolvedEmail.isNullOrEmpty()) {
+                    putExtra(Intent.EXTRA_EMAIL, arrayOf(resolvedEmail))
+                }
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                putExtra(Intent.EXTRA_TEXT, body)
+                if (hasGmail) setPackage(gmailPkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(emailIntent)
+            if (hasGmail) {
+                waitForPackageWindow(gmailPkg, 4500L, planId)
+            }
+            if (!sleepCancellable(1500L, planId)) return false to "Action plan cancelled."
+
+            if (resolvedEmail.isNullOrEmpty()) {
+                return true to "Opened email draft for $recipient (recipient address not found in contacts)."
+            }
+
+            val sendDeadline = System.currentTimeMillis() + 4500L
+            while (System.currentTimeMillis() < sendDeadline) {
+                if (isPlanCancelled(planId)) return false to "Action plan cancelled."
+                val root = safeRoot()
+                if (root != null) {
+                    val sendBtn = findMatchingActionNode(
+                        root = root,
+                        terms = listOf("send"),
+                        idHints = listOf(":id/send", "send_button", "action_send"),
+                        excludeTerms = listOf("schedule", "feedback", "voice", "attach")
+                    )
+                    if (sendBtn != null && clickNodeOrAncestor(sendBtn)) {
+                        return true to "Sent email to $resolvedEmail."
+                    }
+                }
+                if (!sleepCancellable(300L, planId)) return false to "Action plan cancelled."
+            }
+            false to "Opened email draft to $resolvedEmail, but could not tap the Send button."
+        } catch (e: Exception) {
+            false to "Failed to send email: ${e.message}"
+        }
+    }
+
+    /**
+     * Zero-Cloud Native Kotlin WhatsApp UI Automation Chain:
+     * 1. Launch WhatsApp -> wait 1.5s
+     * 2. Click Search icon -> type contactName via ACTION_SET_TEXT
+     * 3. Wait 1.5s -> click first matching chat row
+     * 4. Type messageText into com.whatsapp:id/entry (or editable composer)
+     * 5. Click Send button (com.whatsapp:id/send or "Send") -> remain on WhatsApp chat (no HOME)
+     */
     fun executeWhatsAppUiChainAsync(contactName: String, messageText: String): Pair<Boolean, String> {
+        if (!AndroidBridge.isMasterPowerOn(this)) {
+            return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
+        }
+        if (AndroidBridge.isDeviceLocked(this)) {
+            return false to AndroidBridge.LOCKED_ERROR_MESSAGE
+        }
+        val cleanContact = contactName.trim()
+        val cleanMsg = messageText.trim()
+        if (cleanContact.isEmpty() || cleanMsg.isEmpty()) {
+            return false to "Contact name and message text are required."
+        }
+        resolveWhatsAppPackage()
+            ?: return false to "WhatsApp is not installed on this device."
+
+        cancelActivePlan()
+        val planId = activePlanId
+        val handler = ensureRunner()
+        handler.post {
+            executeWhatsAppUiChainBlocking(cleanContact, cleanMsg, planId)
+        }
+        return true to "Executing native WhatsApp chain for $cleanContact."
+    }
+
+    private fun executeWhatsAppUiChainBlocking(
+        contactName: String,
+        messageText: String,
+        planId: Long
+    ): Pair<Boolean, String> {
         if (!AndroidBridge.isMasterPowerOn(this)) {
             return false to AndroidBridge.POWER_OFF_ERROR_MESSAGE
         }
@@ -3971,153 +4483,133 @@ class SachuAccessibilityService : AccessibilityService() {
         val targetPkg = resolveWhatsAppPackage()
             ?: return false to "WhatsApp is not installed on this device."
 
-        cancelActivePlan()
-        val planId = activePlanId
-        val handler = ensureRunner()
-
-        handler.post {
-            try {
-                // Step 1: Launch WhatsApp & wait 1.5s for home UI to settle
-                val (opened, openMsg, resolvedPkg) = resolveAndOpenApp("WhatsApp", targetPkg)
-                if (!opened) {
-                    Log.w(TAG, "WhatsApp UI chain open failed: $openMsg")
-                    return@post
-                }
-                val pkgToWait = resolvedPkg ?: targetPkg
-                if (!waitForPackageWindow(pkgToWait, 3500L, planId)) return@post
-                if (!sleepCancellable(1500L, planId)) return@post
-
-                // Step 2: Locate & click Search icon (or search bar)
-                var searchNode: AccessibilityNodeInfo? = null
-                val searchDeadline = System.currentTimeMillis() + 5000L
-                while (System.currentTimeMillis() < searchDeadline) {
-                    if (isPlanCancelled(planId)) return@post
-                    val root = safeRoot()
-                    if (root != null) {
-                        searchNode = findMatchingActionNode(
-                            root = root,
-                            terms = listOf("search"),
-                            idHints = listOf("menuitem_search", ":id/search", "search_icon", "toolbar_search", "search_bar"),
-                            excludeTerms = listOf("voice", "camera", "status", "meta")
-                        ) ?: findSearchTriggerNode(root)
-                        if (searchNode != null) break
-                    }
-                    if (!sleepCancellable(300L, planId)) return@post
-                }
-                if (searchNode == null) {
-                    Log.w(TAG, "WhatsApp UI chain: could not find Search icon.")
-                    return@post
-                }
-                if (!searchNode.isEditable || !searchNode.isFocused) {
-                    clickNodeOrAncestor(searchNode)
-                    if (!sleepCancellable(500L, planId)) return@post
-                }
-
-                // Step 3: Inject contactName into editable Search input via ACTION_SET_TEXT
-                var searchEdit: AccessibilityNodeInfo? = null
-                val editDeadline = System.currentTimeMillis() + 3500L
-                while (System.currentTimeMillis() < editDeadline) {
-                    if (isPlanCancelled(planId)) return@post
-                    val root = safeRoot()
-                    if (root != null) {
-                        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                        searchEdit = if (focused != null && focused.isEditable) focused
-                        else findSearchEditNode(root) ?: findEditableNode(root)
-                        if (searchEdit != null) break
-                    }
-                    if (!sleepCancellable(250L, planId)) return@post
-                }
-                if (searchEdit == null) {
-                    Log.w(TAG, "WhatsApp UI chain: could not find Search input box.")
-                    return@post
-                }
-                val searchArgs = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanContact)
-                }
-                if (!searchEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, searchArgs)) {
-                    clickNodeOrAncestor(searchEdit)
-                    if (!sleepCancellable(250L, planId)) return@post
-                    searchEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, searchArgs)
-                }
-
-                // Step 4: Wait 1.5s for search results, then click first matching chat row
-                if (!sleepCancellable(1500L, planId)) return@post
-                val lowerContact = cleanContact.lowercase(Locale.ROOT)
-                var chatClicked = false
-                val chatDeadline = System.currentTimeMillis() + 3500L
-                while (System.currentTimeMillis() < chatDeadline) {
-                    if (isPlanCancelled(planId)) return@post
-                    val root = safeRoot()
-                    if (root != null) {
-                        val chatRow = findContactRowNode(root, lowerContact)
-                            ?: findFirstWhatsAppChatRow(root)
-                        if (chatRow != null && clickNodeOrAncestor(chatRow)) {
-                            chatClicked = true
-                            break
-                        }
-                    }
-                    if (!sleepCancellable(300L, planId)) return@post
-                }
-                if (!chatClicked) {
-                    Log.w(TAG, "WhatsApp UI chain: could not find chat row for $cleanContact.")
-                    return@post
-                }
-
-                // Step 5: Wait for chat window, type messageText into com.whatsapp:id/entry
-                if (!sleepCancellable(900L, planId)) return@post
-                var composerNode: AccessibilityNodeInfo? = null
-                val composerDeadline = System.currentTimeMillis() + 4000L
-                while (System.currentTimeMillis() < composerDeadline) {
-                    if (isPlanCancelled(planId)) return@post
-                    val root = safeRoot()
-                    if (root != null) {
-                        composerNode = findWhatsAppComposerNode(root) ?: findEditableNode(root)
-                        if (composerNode != null) break
-                    }
-                    if (!sleepCancellable(250L, planId)) return@post
-                }
-                if (composerNode == null) {
-                    Log.w(TAG, "WhatsApp UI chain: could not find message composer.")
-                    return@post
-                }
-                clickNodeOrAncestor(composerNode)
-                if (!sleepCancellable(250L, planId)) return@post
-                val msgArgs = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanMsg)
-                }
-                if (!composerNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, msgArgs)) {
-                    composerNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                    composerNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, msgArgs)
-                }
-
-                // Step 6: Wait briefly and click Send button — stay on WhatsApp chat (NO HOME)
-                if (!sleepCancellable(450L, planId)) return@post
-                val sendDeadline = System.currentTimeMillis() + 3500L
-                while (System.currentTimeMillis() < sendDeadline) {
-                    if (isPlanCancelled(planId)) return@post
-                    val root = safeRoot()
-                    if (root != null) {
-                        val sendBtn = findMatchingActionNode(
-                            root = root,
-                            terms = listOf("send"),
-                            idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "send_button"),
-                            excludeTerms = listOf("voice", "mic", "record", "emoji", "sticker", "camera", "search")
-                        )
-                        if (sendBtn != null && clickNodeOrAncestor(sendBtn)) {
-                            clearWhatsAppAutoSend()
-                            Log.i(TAG, "WhatsApp UI chain sent message to $cleanContact and remained on chat.")
-                            return@post
-                        }
-                    }
-                    if (!sleepCancellable(250L, planId)) return@post
-                }
-                Log.w(TAG, "WhatsApp UI chain typed message for $cleanContact, but Send button was not found.")
-            } catch (e: Exception) {
-                Log.e(TAG, "executeWhatsAppUiChainAsync failed: ${e.message}")
+        return try {
+            val (opened, openMsg, resolvedPkg) = resolveAndOpenApp("WhatsApp", targetPkg)
+            if (!opened) {
+                return false to openMsg
             }
-        }
+            val pkgToWait = resolvedPkg ?: targetPkg
+            if (!waitForPackageWindow(pkgToWait, 3500L, planId)) return false to "Action plan cancelled."
+            if (!sleepCancellable(1500L, planId)) return false to "Action plan cancelled."
 
-        return true to "Executing native WhatsApp chain for $cleanContact."
+            var searchNode: AccessibilityNodeInfo? = null
+            val searchDeadline = System.currentTimeMillis() + 5000L
+            while (System.currentTimeMillis() < searchDeadline) {
+                if (isPlanCancelled(planId)) return false to "Action plan cancelled."
+                val root = safeRoot()
+                if (root != null) {
+                    searchNode = findMatchingActionNode(
+                        root = root,
+                        terms = listOf("search"),
+                        idHints = listOf("menuitem_search", ":id/search", "search_icon", "toolbar_search", "search_bar"),
+                        excludeTerms = listOf("voice", "camera", "status", "meta")
+                    ) ?: findSearchTriggerNode(root)
+                    if (searchNode != null) break
+                }
+                if (!sleepCancellable(300L, planId)) return false to "Action plan cancelled."
+            }
+            if (searchNode == null) {
+                return false to "Could not find WhatsApp Search icon."
+            }
+            if (!searchNode.isEditable || !searchNode.isFocused) {
+                clickNodeOrAncestor(searchNode)
+                if (!sleepCancellable(500L, planId)) return false to "Action plan cancelled."
+            }
+
+            var searchEdit: AccessibilityNodeInfo? = null
+            val editDeadline = System.currentTimeMillis() + 3500L
+            while (System.currentTimeMillis() < editDeadline) {
+                if (isPlanCancelled(planId)) return false to "Action plan cancelled."
+                val root = safeRoot()
+                if (root != null) {
+                    val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    searchEdit = if (focused != null && focused.isEditable) focused
+                    else findSearchEditNode(root) ?: findEditableNode(root)
+                    if (searchEdit != null) break
+                }
+                if (!sleepCancellable(250L, planId)) return false to "Action plan cancelled."
+            }
+            if (searchEdit == null) {
+                return false to "Could not find WhatsApp Search input box."
+            }
+            val searchArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanContact)
+            }
+            if (!searchEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, searchArgs)) {
+                clickNodeOrAncestor(searchEdit)
+                if (!sleepCancellable(250L, planId)) return false to "Action plan cancelled."
+                searchEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, searchArgs)
+            }
+
+            if (!sleepCancellable(1500L, planId)) return false to "Action plan cancelled."
+            val lowerContact = cleanContact.lowercase(Locale.ROOT)
+            var chatClicked = false
+            val chatDeadline = System.currentTimeMillis() + 3500L
+            while (System.currentTimeMillis() < chatDeadline) {
+                if (isPlanCancelled(planId)) return false to "Action plan cancelled."
+                val root = safeRoot()
+                if (root != null) {
+                    val chatRow = findContactRowNode(root, lowerContact)
+                        ?: findFirstWhatsAppChatRow(root)
+                    if (chatRow != null && clickNodeOrAncestor(chatRow)) {
+                        chatClicked = true
+                        break
+                    }
+                }
+                if (!sleepCancellable(300L, planId)) return false to "Action plan cancelled."
+            }
+            if (!chatClicked) {
+                return false to "Could not find WhatsApp chat row matching $cleanContact."
+            }
+
+            if (!sleepCancellable(900L, planId)) return false to "Action plan cancelled."
+            var composerNode: AccessibilityNodeInfo? = null
+            val composerDeadline = System.currentTimeMillis() + 4000L
+            while (System.currentTimeMillis() < composerDeadline) {
+                if (isPlanCancelled(planId)) return false to "Action plan cancelled."
+                val root = safeRoot()
+                if (root != null) {
+                    composerNode = findWhatsAppComposerNode(root) ?: findEditableNode(root)
+                    if (composerNode != null) break
+                }
+                if (!sleepCancellable(250L, planId)) return false to "Action plan cancelled."
+            }
+            if (composerNode == null) {
+                return false to "Could not find WhatsApp message composer for $cleanContact."
+            }
+            clickNodeOrAncestor(composerNode)
+            if (!sleepCancellable(250L, planId)) return false to "Action plan cancelled."
+            val msgArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanMsg)
+            }
+            if (!composerNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, msgArgs)) {
+                composerNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                composerNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, msgArgs)
+            }
+
+            if (!sleepCancellable(450L, planId)) return false to "Action plan cancelled."
+            val sendDeadline = System.currentTimeMillis() + 3500L
+            while (System.currentTimeMillis() < sendDeadline) {
+                if (isPlanCancelled(planId)) return false to "Action plan cancelled."
+                val root = safeRoot()
+                if (root != null) {
+                    val sendBtn = findMatchingActionNode(
+                        root = root,
+                        terms = listOf("send"),
+                        idHints = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send", ":id/send", "send_button"),
+                        excludeTerms = listOf("voice", "mic", "record", "emoji", "sticker", "camera", "search")
+                    )
+                    if (sendBtn != null && clickNodeOrAncestor(sendBtn)) {
+                        clearWhatsAppAutoSend()
+                        return true to "Sent WhatsApp message to $cleanContact."
+                    }
+                }
+                if (!sleepCancellable(250L, planId)) return false to "Action plan cancelled."
+            }
+            false to "Typed message for $cleanContact on WhatsApp, but Send button was not found."
+        } catch (e: Exception) {
+            false to "WhatsApp automation failed: ${e.message}"
+        }
     }
 
     // --- Node search & heuristic helpers ---

@@ -294,8 +294,17 @@ export type ActionStepType =
   | 'OPEN_CAMERA'
   | 'SWITCH_SELFIE'
   | 'CAPTURE_PHOTO'
-  | 'SEND_WHATSAPP_MEDIA'
   | 'OPEN_APP'
+  | 'YOUTUBE_SEARCH'
+  | 'YOUTUBE_CLICK_VIDEO'
+  | 'YOUTUBE_SKIP_SECONDS'
+  | 'TOGGLE_SETTING'
+  | 'SET_ALARM_TIMER'
+  | 'SYSTEM_BACK_HOME'
+  | 'SEND_WHATSAPP_MESSAGE'
+  | 'SEND_WHATSAPP_MEDIA'
+  | 'SEND_SMS'
+  | 'SEND_EMAIL'
   | 'CAPTURE_GALLERY_PHOTO'
   | 'CALL_AND_SPEAK_RELAY'
   | 'SEND_WHATSAPP_VOICE_NOTE'
@@ -312,13 +321,14 @@ export type ActionStepType =
 export interface ActionStep {
   type: ActionStepType;
   action?: string;
+  camera?: 'front' | 'rear';
   contact?: string;
   contactName?: string;
   spokenMessage?: string;
   lens?: 'front' | 'back';
   saveToGallery?: boolean;
   shareToWhatsAppContact?: string;
-  intent?: 'CLICK' | 'TYPE' | 'SCROLL' | 'BACK' | 'HOME';
+  intent?: 'CLICK' | 'TYPE' | 'SCROLL' | 'BACK' | 'HOME' | 'RECENTS';
   targetText?: string;
   inputText?: string;
   goal?: string;
@@ -330,12 +340,22 @@ export interface ActionStep {
   submit?: boolean;
   index?: number;
   seconds?: number;
+  secondsFromNow?: number;
+  hour?: number;
+  minute?: number;
+  label?: string;
+  setting?: string;
+  state?: string;
+  mediaType?: 'photo' | 'file';
+  recipient?: string;
+  subject?: string;
+  body?: string;
   text?: string;
   direction?: 'down' | 'up';
   ms?: number;
   category?: 'video' | 'any';
   folder?: string;
-  mode?: RoutineMode;
+  mode?: RoutineMode | 'alarm' | 'timer';
   alarmTime?: string;
   reminderKind?: 'time' | 'location';
   reminderTask?: string;
@@ -378,6 +398,7 @@ export interface ActionPlanStatusEvent {
     | 'step_failed'
     | 'plan_complete'
     | 'cancelled'
+    | 'approval_required'
     | 'screen_decide_request'
     | 'entity_update'
     | 'analyze_screen_request'
@@ -389,6 +410,12 @@ export interface ActionPlanStatusEvent {
   offlineStopped?: boolean;
   message?: string;
   speak?: string;
+  app?: string;
+  recipient?: string;
+  subject?: string;
+  mediaType?: string;
+  attachmentLabel?: string;
+  approvalType?: MessageApprovalType;
   goal?: string;
   requestId?: string;
   screenNodes?: string;
@@ -422,7 +449,14 @@ export interface PendingConfirmation {
   payload: Record<string, string>;
 }
 
-export type MessageApprovalType = 'text' | 'reply' | 'voice_note' | 'sms';
+export type MessageApprovalType =
+  | 'text'
+  | 'reply'
+  | 'voice_note'
+  | 'sms'
+  | 'media'
+  | 'email'
+  | 'whatsapp';
 
 export interface PendingMessageApproval {
   id: string;
@@ -433,6 +467,9 @@ export interface PendingMessageApproval {
   notificationKey?: string;
   replyTarget?: string;
   strictUnreadLock?: boolean;
+  attachmentLabel?: string;
+  subject?: string;
+  pipelineResume?: boolean;
 }
 
 export interface AndroidBridgeAPI {
@@ -463,6 +500,8 @@ export interface AndroidBridgeAPI {
   // Accessibility UI pilot & autonomous multi-step agent
   performSystemAction?: (action: string) => boolean;
   runPilotAction?: (json: string) => string;
+  executeActionPipeline?: (stepsJson: string) => string;
+  resumeActionPipeline?: (approved: boolean) => string;
   executeActionPlan?: (stepsJson: string) => string;
   executeSequence?: (stepsJson: string) => string;
   executeAutonomousTask?: (taskPlanJson: string) => string;

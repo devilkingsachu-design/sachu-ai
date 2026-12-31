@@ -284,6 +284,77 @@ function isMediaOrVoicePlaceholder(text: string): boolean {
 }
 
 /**
+ * Detects compound multi-step commands spanning >= 2 distinct device/app domains
+ * so single-intent local regex shortcuts do not swallow them before Gemini's multi-step JSON planner.
+ */
+export function isCompoundMultiStepCommand(rawInput: string): boolean {
+  const cleaned = rawInput
+    .trim()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .trim();
+  if (!cleaned) return false;
+
+  const lower = cleaned.toLowerCase();
+
+  let domainHits = 0;
+  if (
+    /\b(?:selfie|take\s+(?:a\s+)?(?:photo|picture|pic|snap)|capture\s+(?:a\s+)?(?:photo|picture|pic)|(?:front|rear|back)\s+camera|open\s+camera|photo\s+edu|selfie\s+edu)\b/.test(
+      lower
+    )
+  ) {
+    domainHits += 1;
+  }
+  if (/\byoutube\b/.test(lower)) {
+    domainHits += 1;
+  }
+  if (
+    /\b(?:open|launch)\s+(?:chrome|spotify|instagram|telegram|gmail|settings|maps|google\s+maps|files|calculator|clock|play\s+store|calendar)\b/.test(
+      lower
+    )
+  ) {
+    domainHits += 1;
+  }
+  if (
+    /\b(?:flashlight|torch|light\s+(?:on|off|podu|aanaichidu)|dnd|do\s+not\s+disturb|brightness|volume|wifi|wi-fi|bluetooth|dark\s+theme|dark\s+mode)\b/.test(
+      lower
+    )
+  ) {
+    domainHits += 1;
+  }
+  if (
+    /\b(?:set\s+(?:an?\s+)?(?:alarm|timer)|wake\s+me(?:\s+up)?\s+(?:in|at|after)|countdown)\b/.test(
+      lower
+    )
+  ) {
+    domainHits += 1;
+  }
+  if (/\bwhatsapp\b/.test(lower)) {
+    domainHits += 1;
+  }
+  if (/\b(?:send\s+(?:an?\s+)?sms|\bsms\s+(?:to|saying)|text\s+[a-z0-9._-]+\s+(?:saying|that|with|:))\b/.test(lower)) {
+    domainHits += 1;
+  }
+  if (/\b(?:send\s+(?:an?\s+)?(?:email|e-mail|mail)|compose\s+(?:an?\s+)?(?:email|mail))\b/.test(lower)) {
+    domainHits += 1;
+  }
+  if (/\b(?:call|dial|ring)\s+(?!me\b)[a-z0-9._-]+\b/.test(lower)) {
+    domainHits += 1;
+  }
+  if (/\b(?:go\s+home|home\s+screen|go\s+back|press\s+back|recent\s+apps)\b/.test(lower)) {
+    domainHits += 1;
+  }
+
+  if (domainHits >= 2) return true;
+
+  const hasCameraOrFile = /\b(?:selfie|photo|picture|pic|snap|file|document|pdf)\b/.test(lower);
+  const hasSendTo =
+    /\b(?:send|share|forward)\s+(?:it|this|that|the\s+(?:selfie|photo|picture|pic|file|document))?\s*(?:to|with)\s+[a-z0-9._-]+\b/.test(
+      lower
+    );
+  return hasCameraOrFile && hasSendTo;
+}
+
+/**
  * Deterministic 100% on-device compiler for multi-step WhatsApp UI chains and direct text sends:
  * - "Open whatsapp search jasikh open the chat type hello and sent"
  * - "open whatsapp, search Mom, type I reached safely and send"
@@ -1907,6 +1978,12 @@ export async function routeAutonomousCommand(
       clearedVerbalDelete: true,
       reply: msg,
     };
+  }
+
+  // Bypass single-intent local shortcuts when online + compound multi-step cross-app command
+  // so Gemini's multi-step JSON planner decomposes the full up-to-15-step sequence cleanly.
+  if (isDeviceOnline() && isCompoundMultiStepCommand(input)) {
+    return { handled: false };
   }
 
   // 0a1d. Local Camera & Gallery Capture (+ optional WhatsApp photo dispatch)

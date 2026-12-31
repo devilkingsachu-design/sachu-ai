@@ -36,6 +36,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -351,16 +352,21 @@ class CameraCaptureActivity : Activity() {
         if (finishedCapture) return
         finishedCapture = true
 
-        val uri = if (saveToGallery) {
+        val fileProviderUri = saveJpegToFileProviderCache(bytes)
+        val galleryUri = if (saveToGallery) {
             saveJpegToGallery(bytes)
         } else {
-            saveJpegToCache(bytes)
+            null
         }
+        val uri = galleryUri ?: fileProviderUri ?: saveJpegToCache(bytes)
 
         if (uri == null) {
             failAndClose("Failed to save captured photo to Gallery.")
             return
         }
+
+        val lensLabel = if (isFrontLens) "front" else "rear"
+        val pipelineWaiting = AndroidBridge.notifyPhotoCaptured(fileProviderUri ?: uri, lensLabel)
 
         val contact = shareWhatsAppContact
         if (contact.isNotEmpty()) {
@@ -386,12 +392,29 @@ class CameraCaptureActivity : Activity() {
                     AndroidBridge.speakFromService(this, "Photo saved to Gallery, but WhatsApp could not be opened.")
                 }
             }
+        } else if (pipelineWaiting) {
+            updateStatus("Captured $lensLabel photo.")
         } else {
             updateStatus("Saved to DCIM/SachuAI.")
             AndroidBridge.speakFromService(this, "Photo captured and saved to your gallery.")
         }
 
         mainHandler.postDelayed({ finish() }, 350L)
+    }
+
+    private fun saveJpegToFileProviderCache(bytes: ByteArray): Uri? {
+        return try {
+            val dir = File(cacheDir, "sachu_captures").apply { mkdirs() }
+            val file = File(dir, "sachu_${System.currentTimeMillis()}.jpg")
+            FileOutputStream(file).use { out ->
+                out.write(bytes)
+                out.flush()
+            }
+            FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+        } catch (e: Exception) {
+            Log.e(TAG, "saveJpegToFileProviderCache failed: ${e.message}")
+            null
+        }
     }
 
     private fun saveJpegToGallery(bytes: ByteArray): Uri? {
@@ -461,6 +484,7 @@ class CameraCaptureActivity : Activity() {
 
     private fun failAndClose(msg: String) {
         Log.e(TAG, msg)
+        AndroidBridge.notifyPhotoCaptured(null, if (isFrontLens) "front" else "rear")
         updateStatus(msg)
         AndroidBridge.speakFromService(this, msg)
         mainHandler.postDelayed({ finish() }, 650L)
@@ -486,6 +510,9 @@ class CameraCaptureActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (!finishedCapture) {
+            AndroidBridge.notifyPhotoCaptured(null, if (isFrontLens) "front" else "rear")
+        }
         closeCamera()
         stopBackgroundThread()
         super.onDestroy()

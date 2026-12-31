@@ -139,6 +139,26 @@
                 android:value="Persistent AI co-pilot overlay, TTS playback, and hands-free voice automation while operating external apps." />
         </service>
 
+        <!-- Smart Lecture & Class Recording Foreground Service -->
+        <service
+            android:name=".LectureRecorderService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="microphone"
+            android:stopWithTask="false" />
+
+        <!-- Nothing OS Quick Settings Tile ("Sachu AI") -->
+        <service
+            android:name=".SachuQuickTileService"
+            android:enabled="true"
+            android:exported="true"
+            android:label="Sachu AI"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.TileService" />
+            </intent-filter>
+        </service>
+
         <!-- Quantum Core Interactive Live Wallpaper -->
         <service
             android:name=".QuantumWallpaperService"

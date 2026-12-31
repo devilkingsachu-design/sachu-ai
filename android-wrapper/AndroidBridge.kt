@@ -88,6 +88,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.function.Consumer
 
@@ -1144,6 +1145,340 @@ class AndroidBridge(
                 put("speak", speakMsg)
             }.toString()
         }
+
+        @Volatile
+        var lastCapturedPhotoUri: Uri? = null
+
+        @Volatile
+        var lastCapturedPhotoLens: String = "rear"
+
+        @Volatile
+        private var pendingCaptureLatch: CountDownLatch? = null
+
+        fun beginCaptureWait(): CountDownLatch {
+            val latch = CountDownLatch(1)
+            pendingCaptureLatch = latch
+            return latch
+        }
+
+        fun hasPendingCaptureWait(): Boolean = pendingCaptureLatch != null
+
+        fun notifyPhotoCaptured(uri: Uri?, lensLabel: String) {
+            if (uri != null) {
+                lastCapturedPhotoUri = uri
+            }
+            if (lensLabel.isNotBlank()) {
+                lastCapturedPhotoLens = lensLabel
+            }
+            val latch = pendingCaptureLatch
+            pendingCaptureLatch = null
+            latch?.countDown()
+        }
+
+        fun bringMainActivityToFront(context: Context) {
+            try {
+                val intent = Intent(context, MainActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                }
+                context.startActivity(intent)
+            } catch (e: Exception) {
+                Log.w("SachuBridge", "bringMainActivityToFront failed: ${e.message}")
+            }
+        }
+
+        fun resolveContactNumberStatic(context: Context, nameQuery: String): String? {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                return null
+            }
+            val bridge = activeInstance?.get()
+            if (bridge != null) {
+                return bridge.resolveContactNumber(nameQuery)
+            }
+            val cleaned = SachuNotificationListenerService.cleanSenderTitle(nameQuery)
+            if (cleaned.isEmpty()) return null
+            return try {
+                context.contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(
+                        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                        ContactsContract.CommonDataKinds.Phone.NUMBER
+                    ),
+                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                    arrayOf("%$cleaned%"),
+                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+                )?.use { cursor ->
+                    val lowerQuery = cleaned.lowercase(Locale.ROOT)
+                    var firstValid: String? = null
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(0)?.trim().orEmpty()
+                        val rawNum = cursor.getString(1)?.trim().orEmpty()
+                        if (name.isEmpty() || rawNum.isEmpty()) continue
+                        val single = normalizeSinglePhoneNumber(rawNum) ?: continue
+                        if (name.lowercase(Locale.ROOT) == lowerQuery) return single
+                        if (firstValid == null) firstValid = single
+                    }
+                    firstValid
+                }
+            } catch (e: Exception) {
+                Log.e("SachuBridge", "resolveContactNumberStatic failed: ${e.message}")
+                null
+            }
+        }
+
+        fun sendSmsFromService(context: Context, target: String, body: String): Pair<Boolean, String> {
+            if (!isMasterPowerOn(context)) return false to POWER_OFF_ERROR_MESSAGE
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+                return false to "SEND_SMS permission is required."
+            }
+            val cleanTarget = target.trim()
+            val cleanBody = body.trim()
+            if (cleanTarget.isEmpty() || cleanBody.isEmpty()) {
+                return false to "Recipient and message text are required for SMS."
+            }
+            val resolvedNumber = if (cleanTarget.any { it.isDigit() } && !cleanTarget.any { it.isLetter() }) {
+                normalizeSinglePhoneNumber(cleanTarget)
+            } else {
+                resolveContactNumberStatic(context, cleanTarget)
+            } ?: return false to "Could not find a phone number for '$cleanTarget'."
+
+            return try {
+                val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    context.getSystemService(SmsManager::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    SmsManager.getDefault()
+                }
+                val parts = smsManager.divideMessage(cleanBody)
+                if (parts.size > 1) {
+                    smsManager.sendMultipartTextMessage(resolvedNumber, null, parts, null, null)
+                } else {
+                    smsManager.sendTextMessage(resolvedNumber, null, cleanBody, null, null)
+                }
+                true to "SMS sent to $cleanTarget ($resolvedNumber)."
+            } catch (e: Exception) {
+                false to (e.message ?: "Failed to send SMS.")
+            }
+        }
+
+        fun tryWhatsAppDeepLinkFromService(
+            context: Context,
+            contactName: String,
+            messageText: String
+        ): Pair<Boolean, String>? {
+            if (!isMasterPowerOn(context)) return false to POWER_OFF_ERROR_MESSAGE
+            val cleanName = contactName.trim()
+            val cleanMsg = messageText.trim()
+            if (cleanName.isEmpty() || cleanMsg.isEmpty()) {
+                return false to "Contact name and message text are required for WhatsApp."
+            }
+            val bridge = activeInstance?.get() ?: return null
+            val cleanDigits = bridge.resolveCleanWhatsAppDigits(cleanName) ?: return null
+            val targetPkg = bridge.resolveWhatsAppTargetPackage()
+            SachuAccessibilityService.armWhatsAppAutoSend(15_000L, cleanMsg, cleanName, targetPkg)
+            return try {
+                val waUri = Uri.parse("https://wa.me/$cleanDigits?text=${Uri.encode(cleanMsg)}")
+                val waIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
+                    setPackage(targetPkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(waIntent)
+                true to "Sent WhatsApp message to $cleanName."
+            } catch (e: Exception) {
+                SachuAccessibilityService.clearWhatsAppAutoSend()
+                Log.w("SachuWA", "tryWhatsAppDeepLinkFromService failed: ${e.message}")
+                null
+            }
+        }
+
+        fun toggleSettingStatic(context: Context, setting: String, state: String): Pair<Boolean, String> {
+            if (!isMasterPowerOn(context)) return false to POWER_OFF_ERROR_MESSAGE
+            val key = setting.trim().lowercase(Locale.ROOT)
+            val normState = state.trim().lowercase(Locale.ROOT)
+            val turnOn = normState in setOf("on", "enable", "enabled", "true", "1", "up", "max", "high")
+            val turnOff = normState in setOf("off", "disable", "disabled", "false", "0", "mute", "silent", "low")
+            val resolvedBool = when {
+                turnOn -> true
+                turnOff -> false
+                else -> true
+            }
+
+            return try {
+                when {
+                    key.contains("flashlight") || key.contains("torch") -> {
+                        val cam = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                        val camId = cam.cameraIdList.firstOrNull()
+                            ?: return false to "No camera flash found on this device."
+                        cam.setTorchMode(camId, resolvedBool)
+                        true to if (resolvedBool) "Flashlight turned on." else "Flashlight turned off."
+                    }
+                    key == "wifi" || key == "wi-fi" -> {
+                        val action = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            Settings.Panel.ACTION_WIFI
+                        } else {
+                            Settings.ACTION_WIFI_SETTINGS
+                        }
+                        context.startActivity(Intent(action).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                        true to "Opened Wi-Fi control panel (${if (resolvedBool) "on" else "off"})."
+                    }
+                    key == "bluetooth" -> {
+                        context.startActivity(
+                            Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                        )
+                        true to "Opened Bluetooth settings (${if (resolvedBool) "on" else "off"})."
+                    }
+                    key == "mobile_data" || key == "data" -> {
+                        val action = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            Settings.Panel.ACTION_INTERNET_CONNECTIVITY
+                        } else {
+                            Settings.ACTION_DATA_ROAMING_SETTINGS
+                        }
+                        context.startActivity(Intent(action).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                        true to "Opened Mobile Data panel."
+                    }
+                    key == "airplane" || key == "airplane_mode" -> {
+                        context.startActivity(
+                            Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                        )
+                        true to "Opened Airplane Mode settings."
+                    }
+                    key == "hotspot" -> {
+                        context.startActivity(
+                            Intent(Settings.ACTION_WIRELESS_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                        )
+                        true to "Opened Hotspot & Wireless settings."
+                    }
+                    key == "location" || key == "gps" -> {
+                        context.startActivity(
+                            Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                        )
+                        true to "Opened Location settings."
+                    }
+                    key == "dnd" || key == "do_not_disturb" -> {
+                        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !nm.isNotificationPolicyAccessGranted) {
+                            context.startActivity(
+                                Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                            return false to "Grant Do Not Disturb access in settings first."
+                        }
+                        nm.setInterruptionFilter(
+                            if (resolvedBool) NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                            else NotificationManager.INTERRUPTION_FILTER_ALL
+                        )
+                        true to if (resolvedBool) "Do Not Disturb enabled." else "Do Not Disturb disabled."
+                    }
+                    key == "auto_rotate" || key == "rotation" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(context)) {
+                            return false to "Modify System Settings permission is required for Auto-Rotate."
+                        }
+                        Settings.System.putInt(
+                            context.contentResolver,
+                            Settings.System.ACCELEROMETER_ROTATION,
+                            if (resolvedBool) 1 else 0
+                        )
+                        true to if (resolvedBool) "Auto-Rotate enabled." else "Auto-Rotate disabled."
+                    }
+                    key == "brightness" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(context)) {
+                            return false to "Modify System Settings permission is required for brightness."
+                        }
+                        val pct = normState.toIntOrNull()?.coerceIn(0, 100)
+                            ?: if (turnOn) 90 else 20
+                        val level = (pct * 255) / 100
+                        Settings.System.putInt(
+                            context.contentResolver,
+                            Settings.System.SCREEN_BRIGHTNESS_MODE,
+                            Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                        )
+                        Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, level)
+                        true to "Brightness set to $pct%."
+                    }
+                    key.contains("volume") || key == "mute" -> {
+                        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        val pct = normState.toIntOrNull()?.coerceIn(0, 100)
+                            ?: if (turnOff || key == "mute") 0 else 75
+                        val target = (pct * maxVol) / 100
+                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
+                        true to "Media volume set to $pct%."
+                    }
+                    else -> {
+                        val bridge = activeInstance?.get()
+                        if (bridge != null) {
+                            val raw = bridge.setSystemSetting(key, normState)
+                            val obj = JSONObject(raw)
+                            obj.optBoolean("ok", false) to obj.optString("message", "Updated $key.")
+                        } else {
+                            false to "Unsupported system setting '$setting'."
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                false to (e.message ?: "Failed to toggle setting '$setting'.")
+            }
+        }
+
+        fun setAlarmOrTimerStatic(
+            context: Context,
+            mode: String,
+            secondsFromNow: Int,
+            hour: Int,
+            minute: Int,
+            label: String
+        ): Pair<Boolean, String> {
+            if (!isMasterPowerOn(context)) return false to POWER_OFF_ERROR_MESSAGE
+            val bridge = activeInstance?.get()
+            val cleanMode = mode.trim().lowercase(Locale.ROOT).ifBlank {
+                if (secondsFromNow > 0) "timer" else "alarm"
+            }
+            val cleanLabel = label.trim().ifBlank {
+                if (cleanMode == "timer" || cleanMode == "countdown") "Sachu Timer" else "Sachu Alarm"
+            }
+            if (bridge != null) {
+                val ok = bridge.setAlarmOrTimer(cleanMode, secondsFromNow, hour, minute, cleanLabel)
+                return if (ok) {
+                    val desc = if (secondsFromNow > 0 || cleanMode == "timer") {
+                        "$cleanLabel set for ${secondsFromNow}s."
+                    } else {
+                        "$cleanLabel set for %02d:%02d.".format(hour.coerceIn(0, 23), minute.coerceIn(0, 59))
+                    }
+                    true to desc
+                } else {
+                    false to bridge.getLastAlarmError().ifBlank { "Unable to set $cleanMode." }
+                }
+            }
+
+            if (secondsFromNow > 0 || cleanMode == "timer" || cleanMode == "countdown") {
+                if (secondsFromNow <= 0) return false to "Timer duration must be greater than zero seconds."
+                val (ok, msg) = ReminderReceiver.scheduleCountdownAlarm(
+                    context = context,
+                    id = "cnt_${System.currentTimeMillis()}",
+                    secondsFromNow = secondsFromNow,
+                    label = cleanLabel
+                )
+                return ok to msg
+            }
+
+            return try {
+                val alarmIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                    putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
+                    putExtra(AlarmClock.EXTRA_MINUTES, minute.coerceIn(0, 59))
+                    putExtra(AlarmClock.EXTRA_MESSAGE, cleanLabel)
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(alarmIntent)
+                true to "$cleanLabel set for %02d:%02d.".format(hour.coerceIn(0, 23), minute.coerceIn(0, 59))
+            } catch (e: Exception) {
+                false to (e.message ?: "Failed to set alarm.")
+            }
+        }
     }
 
     private val webViewRef: WeakReference<WebView>? = webView?.let { WeakReference(it) }
@@ -1544,75 +1879,62 @@ class AndroidBridge(
                 return age in -60_000L until maxStaleMs
             }
 
+            val fusedLocRef = AtomicReference<Location?>(null)
             val gpsLocRef = AtomicReference<Location?>(null)
             val netLocRef = AtomicReference<Location?>(null)
-            val gpsLatch = CountDownLatch(1)
             val anyLatch = CountDownLatch(1)
 
             val isMainThread = Looper.myLooper() == Looper.getMainLooper()
             if (!isMainThread) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val gpsCancel = CancellationSignal()
-                    val netCancel = CancellationSignal()
                     val mainExec = ContextCompat.getMainExecutor(context)
+                    val cancellations = mutableListOf<CancellationSignal>()
+                    val activeProviders = AtomicInteger(0)
 
-                    val gpsEnabled = try {
-                        hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
-                    } catch (_: Exception) {
-                        false
-                    }
-                    val netEnabled = try {
-                        lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
-                    } catch (_: Exception) {
-                        false
-                    }
-
-                    if (gpsEnabled) {
-                        try {
-                            lm.getCurrentLocation(
-                                LocationManager.GPS_PROVIDER,
-                                gpsCancel,
-                                mainExec,
-                                Consumer { loc ->
-                                    if (isFresh(loc)) {
-                                        gpsLocRef.set(loc)
-                                        anyLatch.countDown()
-                                    }
-                                    gpsLatch.countDown()
-                                }
-                            )
+                    fun requestModernProvider(provider: String, targetRef: AtomicReference<Location?>) {
+                        val enabled = try {
+                            if (provider == LocationManager.GPS_PROVIDER && !hasFine) false
+                            else lm.isProviderEnabled(provider)
                         } catch (_: Exception) {
-                            gpsLatch.countDown()
+                            false
                         }
-                    } else {
-                        gpsLatch.countDown()
-                    }
-
-                    if (netEnabled) {
+                        if (!enabled) return
+                        activeProviders.incrementAndGet()
+                        val signal = CancellationSignal()
+                        cancellations.add(signal)
                         try {
                             lm.getCurrentLocation(
-                                LocationManager.NETWORK_PROVIDER,
-                                netCancel,
+                                provider,
+                                signal,
                                 mainExec,
                                 Consumer { loc ->
                                     if (isFresh(loc)) {
-                                        netLocRef.set(loc)
+                                        targetRef.set(loc)
+                                        anyLatch.countDown()
+                                    } else if (activeProviders.decrementAndGet() <= 0) {
                                         anyLatch.countDown()
                                     }
                                 }
                             )
                         } catch (_: Exception) {
-                            // ignore
+                            if (activeProviders.decrementAndGet() <= 0) {
+                                anyLatch.countDown()
+                            }
                         }
                     }
 
-                    // Prefer GPS up to 2.2s, then wait up to 3.5s total for either GPS or Network
-                    gpsLatch.await(2200L, TimeUnit.MILLISECONDS)
-                    if (gpsLocRef.get() == null && netLocRef.get() == null) {
-                        anyLatch.await(1300L, TimeUnit.MILLISECONDS)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        requestModernProvider(LocationManager.FUSED_PROVIDER, fusedLocRef)
                     }
-                    try { gpsCancel.cancel() } catch (_: Exception) {}
-                    try { netCancel.cancel() } catch (_: Exception) {}
+                    requestModernProvider(LocationManager.NETWORK_PROVIDER, netLocRef)
+                    requestModernProvider(LocationManager.GPS_PROVIDER, gpsLocRef)
+
+                    if (activeProviders.get() > 0) {
+                        anyLatch.await(2500L, TimeUnit.MILLISECONDS)
+                    }
+                    cancellations.forEach { sig ->
+                        try { sig.cancel() } catch (_: Exception) {}
+                    }
                 } else {
                     @Suppress("DEPRECATION")
                     val gpsListener = object : LocationListener {
@@ -1621,14 +1943,11 @@ class AndroidBridge(
                                 gpsLocRef.set(location)
                                 anyLatch.countDown()
                             }
-                            gpsLatch.countDown()
                         }
                         @Deprecated("Deprecated in Java")
                         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
                         override fun onProviderEnabled(provider: String) {}
-                        override fun onProviderDisabled(provider: String) {
-                            gpsLatch.countDown()
-                        }
+                        override fun onProviderDisabled(provider: String) {}
                     }
                     @Suppress("DEPRECATION")
                     val netListener = object : LocationListener {
@@ -1659,35 +1978,34 @@ class AndroidBridge(
                         try {
                             @Suppress("DEPRECATION")
                             lm.requestSingleUpdate(LocationManager.GPS_PROVIDER, gpsListener, Looper.getMainLooper())
-                        } catch (_: Exception) {
-                            gpsLatch.countDown()
-                        }
-                    } else {
-                        gpsLatch.countDown()
+                        } catch (_: Exception) {}
                     }
                     if (netEnabled) {
                         try {
                             @Suppress("DEPRECATION")
                             lm.requestSingleUpdate(LocationManager.NETWORK_PROVIDER, netListener, Looper.getMainLooper())
-                        } catch (_: Exception) {
-                            // ignore
-                        }
+                        } catch (_: Exception) {}
                     }
 
-                    gpsLatch.await(2200L, TimeUnit.MILLISECONDS)
-                    if (gpsLocRef.get() == null && netLocRef.get() == null) {
-                        anyLatch.await(1300L, TimeUnit.MILLISECONDS)
+                    if (gpsEnabled || netEnabled) {
+                        anyLatch.await(2500L, TimeUnit.MILLISECONDS)
                     }
                     try { lm.removeUpdates(gpsListener) } catch (_: Exception) {}
                     try { lm.removeUpdates(netListener) } catch (_: Exception) {}
                 }
             }
 
-            var bestLoc = gpsLocRef.get() ?: netLocRef.get()
+            var bestLoc = listOfNotNull(fusedLocRef.get(), gpsLocRef.get(), netLocRef.get())
+                .filter { isFresh(it) }
+                .maxByOrNull { it.time }
+
             if (bestLoc == null) {
+                val fusedLast = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    try { lm.getLastKnownLocation(LocationManager.FUSED_PROVIDER) } catch (_: Exception) { null }
+                } else null
                 val gpsLast = try { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) } catch (_: Exception) { null }
                 val netLast = try { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) } catch (_: Exception) { null }
-                bestLoc = listOfNotNull(gpsLast, netLast)
+                bestLoc = listOfNotNull(fusedLast, gpsLast, netLast)
                     .filter { isFresh(it) }
                     .maxByOrNull { it.time }
             }
@@ -3687,6 +4005,40 @@ class AndroidBridge(
     @JavascriptInterface
     fun executeAutonomousTask(taskPlanJson: String): String {
         return executeActionPlan(taskPlanJson)
+    }
+
+    /**
+     * Executes a full multi-step AI action pipeline sequentially, pausing automatically
+     * before any sending step so the user can review and tap Grant & Send.
+     */
+    @JavascriptInterface
+    fun executeActionPipeline(stepsJson: String): String {
+        return executeActionPlan(stepsJson)
+    }
+
+    /**
+     * Resumes or cancels the paused sending step in an active multi-step action pipeline.
+     */
+    @JavascriptInterface
+    fun resumeActionPipeline(approved: Boolean): String {
+        if (!isMasterPowerOn(context)) {
+            return POWER_OFF_ERROR_MESSAGE
+        }
+        if (isDeviceLocked(context)) {
+            emitSpeechCallback("onDeviceLockBlocked", LOCKED_ERROR_MESSAGE)
+            return LOCKED_ERROR_MESSAGE
+        }
+        val service = SachuAccessibilityService.instance
+            ?: return statusJson(false, "Accessibility service is unavailable to resume pipeline.")
+        val (ok, msg) = service.resumeActionPipeline(approved) { statusObj ->
+            emitActionPlanStatus(statusObj)
+        }
+        return JSONObject().apply {
+            put("ok", ok)
+            put("resumed", ok)
+            put("approved", approved)
+            put("message", msg)
+        }.toString()
     }
 
     /**

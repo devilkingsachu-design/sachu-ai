@@ -90,7 +90,10 @@ import {
 import {
   buildDeleteConfirmationFromResult,
   executeActionPlanWithBridge,
+  isCompoundMultiStepCommand,
+  looksLikeActionCommand,
   parseOfflineActionPlan,
+  planCommandWithAI,
   runDynamicScreenLoop,
 } from './services/actionPlanner';
 import {
@@ -561,9 +564,70 @@ export default function App() {
         return;
       }
 
+      if (payload.phase === 'approval_required') {
+        const appLabel = (payload.app || 'WhatsApp').trim();
+        const recipient = (payload.recipient || 'Recipient').trim();
+        const rawMsg = (payload.message || '').trim();
+        const attachmentLabel = payload.attachmentLabel?.trim();
+        const subject = payload.subject?.trim();
+        const approvalType =
+          payload.approvalType ||
+          (payload.mediaType ? 'media' : payload.type === 'send_email' ? 'email' : 'whatsapp');
+
+        const approval: PendingMessageApproval = {
+          id: `pipe-${Date.now()}`,
+          app: appLabel,
+          recipient,
+          message: rawMsg || (attachmentLabel ? `[${attachmentLabel}]` : ''),
+          type: approvalType,
+          subject,
+          attachmentLabel,
+          pipelineResume: true,
+        };
+        pendingMessageApprovalRef.current = approval;
+        setPendingMessageApproval(approval);
+
+        const honorificLabel = formatHonorificLabel(settingsRef.current.honorific);
+        const itemNoun =
+          approvalType === 'media'
+            ? payload.mediaType === 'file'
+              ? 'this file'
+              : 'this photo'
+            : approvalType === 'email'
+              ? 'this email'
+              : 'this message';
+        const stepBadge =
+          payload.step && payload.total ? ` (Step ${payload.step} / ${payload.total})` : '';
+        const speakPrompt = `${honorificLabel}, permission to send ${itemNoun} to ${recipient} on ${appLabel}? Tap Grant & Send or say granted to proceed.${stepBadge}`;
+
+        showNotice(speakPrompt);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `pipe-ask-${Date.now()}`,
+            role: 'assistant',
+            text: speakPrompt,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+        if (!mutedRef.current && voiceEngineRef.current) {
+          setStatus('SPEAKING');
+          voiceEngineRef.current.speak(speakPrompt, {
+            onStart: () => setStatus('SPEAKING'),
+            onEnd: () => {
+              if (liveCallRef.current) scheduleLiveCallRelisten();
+              else setStatus('READY');
+            },
+          });
+        } else {
+          window.AndroidBridge?.speak?.(speakPrompt);
+        }
+        return;
+      }
+
       if (payload.phase === 'step_done' && msg) {
         const prefix =
-          payload.step && payload.total ? `Step ${payload.step}/${payload.total}: ` : '';
+          payload.step && payload.total ? `Step ${payload.step} / ${payload.total}: ` : '';
         showNotice(`${prefix}${msg}`);
       } else if (payload.phase === 'step_failed' && msg) {
         showNotice(msg);
@@ -571,6 +635,17 @@ export default function App() {
           ...prev,
           {
             id: `plan-err-${Date.now()}`,
+            role: 'assistant',
+            text: msg,
+            timestamp: formatTimestamp(),
+          },
+        ]);
+      } else if (payload.phase === 'cancelled' && msg) {
+        showNotice(msg);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `plan-cancel-${Date.now()}`,
             role: 'assistant',
             text: msg,
             timestamp: formatTimestamp(),
@@ -1980,7 +2055,15 @@ export default function App() {
           setPendingMessageApproval(null);
           if (overridePrompt === undefined) setInputText('');
           setInterimTranscript('');
-          const resultText = executePendingMessageApproval(approval);
+
+          let resultText = '';
+          if (approval.pipelineResume) {
+            window.AndroidBridge?.resumeActionPipeline?.(true);
+            resultText = `Permission granted, ${formatHonorificLabel(currentSettings.honorific)}. Dispatching to ${approval.recipient} via ${approval.app} now.`;
+          } else {
+            resultText = executePendingMessageApproval(approval);
+          }
+
           if (
             approval.strictUnreadLock ||
             (approval.notificationKey &&
@@ -2014,7 +2097,10 @@ export default function App() {
           setPendingMessageApproval(null);
           if (overridePrompt === undefined) setInputText('');
           setInterimTranscript('');
-          const cancelText = `Cancelled message to ${approval.recipient} on ${approval.app}, ${formatHonorificLabel(currentSettings.honorific)}.`;
+          if (approval.pipelineResume) {
+            window.AndroidBridge?.resumeActionPipeline?.(false);
+          }
+          const cancelText = `Cancelled sending to ${approval.recipient} on ${approval.app}, ${formatHonorificLabel(currentSettings.honorific)}.`;
           setMessages((prev) => [
             ...prev,
             { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
@@ -2431,23 +2517,67 @@ export default function App() {
           }
           deviceContext = routed.deviceContext;
 
-          // 2. Local deterministic fallback action check (never calls cloud Gemini planner)
-          const offlinePlan = parseOfflineActionPlan(rawText);
-          if (offlinePlan) {
-            localActionHandled = true;
-            const outcome = executeActionPlanWithBridge(offlinePlan);
-            if (outcome.awaitingVerbalDelete !== undefined) {
-              pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
+          // 2. Local deterministic single-step shortcut check (skipped when command is multi-step compound)
+          const compoundCommand = isCompoundMultiStepCommand(rawText);
+          if (!compoundCommand) {
+            const offlinePlan = parseOfflineActionPlan(rawText);
+            if (offlinePlan) {
+              localActionHandled = true;
+              const outcome = executeActionPlanWithBridge(offlinePlan);
+              if (outcome.awaitingVerbalDelete !== undefined) {
+                pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
+              }
+              if (outcome.pendingConfirmation) {
+                setPendingConfirmation(outcome.pendingConfirmation);
+              }
+              if (outcome.pendingMessageApproval) {
+                pendingMessageApprovalRef.current = outcome.pendingMessageApproval;
+                setPendingMessageApproval(outcome.pendingMessageApproval);
+              }
+              speakAndAppend(outcome.spokenReply);
+              return;
             }
-            if (outcome.pendingConfirmation) {
-              setPendingConfirmation(outcome.pendingConfirmation);
+          }
+
+          // 3. Multi-Step Autonomous AI Action Pipeline (up to 15 atomic steps via gemini-3.5-flash-lite -> gemini-2.5-flash)
+          if (online && (compoundCommand || looksLikeActionCommand(rawText))) {
+            const aiPlan = await planCommandWithAI(rawText, currentSettings);
+            if (aiPlan.isActionPlan && aiPlan.steps.length > 0) {
+              localActionHandled = true;
+              const outcome = executeActionPlanWithBridge(aiPlan);
+              if (outcome.awaitingVerbalDelete !== undefined) {
+                pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
+              }
+              if (outcome.pendingConfirmation) {
+                setPendingConfirmation(outcome.pendingConfirmation);
+              }
+              if (outcome.pendingMessageApproval) {
+                pendingMessageApprovalRef.current = outcome.pendingMessageApproval;
+                setPendingMessageApproval(outcome.pendingMessageApproval);
+              }
+              speakAndAppend(outcome.spokenReply);
+              return;
             }
-            if (outcome.pendingMessageApproval) {
-              pendingMessageApprovalRef.current = outcome.pendingMessageApproval;
-              setPendingMessageApproval(outcome.pendingMessageApproval);
+          }
+
+          if (compoundCommand) {
+            const offlinePlan = parseOfflineActionPlan(rawText);
+            if (offlinePlan) {
+              localActionHandled = true;
+              const outcome = executeActionPlanWithBridge(offlinePlan);
+              if (outcome.awaitingVerbalDelete !== undefined) {
+                pendingVoiceDeleteRef.current = outcome.awaitingVerbalDelete;
+              }
+              if (outcome.pendingConfirmation) {
+                setPendingConfirmation(outcome.pendingConfirmation);
+              }
+              if (outcome.pendingMessageApproval) {
+                pendingMessageApprovalRef.current = outcome.pendingMessageApproval;
+                setPendingMessageApproval(outcome.pendingMessageApproval);
+              }
+              speakAndAppend(outcome.spokenReply);
+              return;
             }
-            speakAndAppend(outcome.spokenReply);
-            return;
           }
         }
 
@@ -2605,7 +2735,15 @@ export default function App() {
     }
     pendingMessageApprovalRef.current = null;
     setPendingMessageApproval(null);
-    const outcome = executePendingMessageApproval(current);
+
+    let outcome = '';
+    if (current.pipelineResume) {
+      window.AndroidBridge?.resumeActionPipeline?.(true);
+      outcome = `Permission granted, ${formatHonorificLabel(settingsRef.current.honorific)}. Dispatching to ${current.recipient} via ${current.app} now.`;
+    } else {
+      outcome = executePendingMessageApproval(current);
+    }
+
     if (
       current.strictUnreadLock ||
       (current.notificationKey &&
@@ -2640,7 +2778,10 @@ export default function App() {
     pendingMessageApprovalRef.current = null;
     setPendingMessageApproval(null);
     if (!current) return;
-    const msg = `Cancelled message to ${current.recipient} on ${current.app}, ${formatHonorificLabel(settingsRef.current.honorific)}.`;
+    if (current.pipelineResume) {
+      window.AndroidBridge?.resumeActionPipeline?.(false);
+    }
+    const msg = `Cancelled sending to ${current.recipient} on ${current.app}, ${formatHonorificLabel(settingsRef.current.honorific)}.`;
     setMessages((prev) => [
       ...prev,
       {
@@ -3672,7 +3813,10 @@ export default function App() {
                     PERMISSION APPROVAL
                   </span>
                   <span className="rounded-md border border-cyan-300/35 bg-cyan-400/15 px-2 py-0.5 text-[10px] font-semibold tracking-[0.14em] text-cyan-100 uppercase">
-                    {pendingMessageApproval.app} · {pendingMessageApproval.type === 'voice_note' ? 'VOICE NOTE' : pendingMessageApproval.type.toUpperCase()}
+                    {pendingMessageApproval.app} ·{' '}
+                    {pendingMessageApproval.type === 'voice_note'
+                      ? 'VOICE NOTE'
+                      : pendingMessageApproval.type.toUpperCase()}
                   </span>
                 </div>
 
@@ -3693,14 +3837,40 @@ export default function App() {
                       {pendingMessageApproval.recipient}
                     </span>
                   </div>
-                  <div>
-                    <span className="block text-[10px] font-semibold tracking-[0.16em] text-slate-400 uppercase">
-                      Exact Message
-                    </span>
-                    <p className="mt-1 rounded-xl border border-white/15 bg-black/55 px-3 py-2 text-xs leading-relaxed text-white">
-                      {pendingMessageApproval.message}
-                    </p>
-                  </div>
+                  {pendingMessageApproval.subject && (
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="shrink-0 text-[10px] font-semibold tracking-[0.16em] text-slate-400 uppercase">
+                        Subject
+                      </span>
+                      <span className="truncate font-medium text-slate-200">
+                        {pendingMessageApproval.subject}
+                      </span>
+                    </div>
+                  )}
+                  {pendingMessageApproval.attachmentLabel && (
+                    <div>
+                      <span className="block text-[10px] font-semibold tracking-[0.16em] text-slate-400 uppercase">
+                        Attachment
+                      </span>
+                      <p className="mt-1 rounded-xl border border-cyan-300/25 bg-cyan-950/35 px-3 py-2 text-xs font-medium text-cyan-100">
+                        {pendingMessageApproval.attachmentLabel}
+                      </p>
+                    </div>
+                  )}
+                  {pendingMessageApproval.message &&
+                    pendingMessageApproval.message !==
+                      `[${pendingMessageApproval.attachmentLabel ?? ''}]` && (
+                      <div>
+                        <span className="block text-[10px] font-semibold tracking-[0.16em] text-slate-400 uppercase">
+                          {pendingMessageApproval.type === 'email'
+                            ? 'Email Body'
+                            : 'Exact Message'}
+                        </span>
+                        <p className="mt-1 rounded-xl border border-white/15 bg-black/55 px-3 py-2 text-xs leading-relaxed text-white">
+                          {pendingMessageApproval.message}
+                        </p>
+                      </div>
+                    )}
                 </div>
 
                 <div className="mt-3.5 flex items-center justify-end gap-2.5">

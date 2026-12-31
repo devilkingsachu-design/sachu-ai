@@ -782,6 +782,7 @@ export interface JsonPlannerParams {
   systemPrompt: string;
   userPrompt: string;
   responseSchema: Record<string, unknown>;
+  modelChain?: readonly string[];
 }
 
 /**
@@ -794,6 +795,7 @@ export async function callJsonPlanner({
   systemPrompt,
   userPrompt,
   responseSchema,
+  modelChain,
 }: JsonPlannerParams): Promise<string> {
   const activeProvider: AIProvider =
     settings.provider === 'openrouter' && settings.openRouterKey
@@ -809,22 +811,27 @@ export async function callJsonPlanner({
     if (!apiKey) {
       throw new Error('No Google Gemini API key saved.');
     }
-    const res = await postGeminiWithFallback(apiKey, settings.geminiModel, {
-      system_instruction: {
-        parts: [{ text: systemPrompt }],
-      },
-      contents: [
-        {
-          role: 'user',
-          parts: [{ text: userPrompt }],
+    const res = await postGeminiWithFallback(
+      apiKey,
+      settings.geminiModel,
+      {
+        system_instruction: {
+          parts: [{ text: systemPrompt }],
         },
-      ],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema,
-        temperature: 0.1,
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: userPrompt }],
+          },
+        ],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          responseSchema,
+          temperature: 0.1,
+        },
       },
-    });
+      modelChain
+    );
 
     if (!res.ok) {
       const msg = res.errorMessage ?? `Gemini planner returned HTTP ${res.status}.`;
