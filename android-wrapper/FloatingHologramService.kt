@@ -589,7 +589,11 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
         if (!earpieceGreetingDelivered) {
             earpieceGreetingDelivered = true
             val honorific = AndroidBridge.getActiveHonorificLabel(this)
-            val greeting = "Hello, $honorific. Sachu AI secure voice link connected. How can I assist you?"
+            val greeting = if (AndroidBridge.isTamilTanglishMode(this)) {
+                "Hello $honorific, Sachu AI connect ஆயிடுச்சு. சொல்லுங்க, என்ன help வேணும்?"
+            } else {
+                "Hello, $honorific. Sachu AI secure voice link connected. How can I assist you?"
+            }
             speakInternal(greeting, listenAfter = true)
         } else if (!ttsSpeaking && !recognizerActive && !earpieceAiThinking) {
             scheduleEarpieceResume(EARPIECE_RESUME_LISTENING_DELAY_MS)
@@ -737,6 +741,46 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun speakInternal(text: String, listenAfter: Boolean) {
+        val prefs = getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
+        val elevenKey = prefs.getString(AndroidBridge.KEY_ELEVENLABS_API_KEY, "").orEmpty().trim()
+        if (elevenKey.isNotEmpty() && AndroidBridge.checkNetworkAvailable(this)) {
+            mainHandler.post {
+                stopRecognizerInternal()
+                ttsSpeaking = true
+                continuousListeningEnabled = listenAfter
+                applyVisualState(OverlayState.SPEAKING, if (earpieceCallMode) "Earpiece Speaking" else "Speaking")
+            }
+            val usage = if (earpieceCallMode) {
+                AudioAttributes.USAGE_VOICE_COMMUNICATION
+            } else {
+                AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY
+            }
+            AndroidBridge.speakOrSynthesizeWithSachuVoice(
+                context = this,
+                text = text,
+                isCallRejection = false,
+                audioUsage = usage
+            ) {
+                ttsSpeaking = false
+                mainHandler.post {
+                    if (earpieceEndAfterSpeak) {
+                        endEarpieceCallInternal(playTone = true)
+                        return@post
+                    }
+                    val keepListening = continuousListeningEnabled &&
+                        (earpieceCallMode || (AndroidBridge.isMasterPowerOn(this@FloatingHologramService) && isTaskActive()))
+                    if (keepListening) {
+                        val delayMs = if (earpieceCallMode) EARPIECE_RESUME_LISTENING_DELAY_MS else RESUME_LISTENING_DELAY_MS
+                        applyVisualState(OverlayState.LISTENING, if (earpieceCallMode) "Earpiece Listening" else "Listening")
+                        scheduleEarpieceResume(delayMs)
+                    } else {
+                        stopAllAndFinish()
+                    }
+                }
+            }
+            return
+        }
+
         mainHandler.post {
             stopRecognizerInternal()
             if (!ttsReady || tts == null) {
@@ -747,13 +791,28 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
             val engine = tts ?: return@post
             try {
                 applyTtsAudioAttributes(engine)
-                val isFemale = AndroidBridge.getActiveHonorificLabel(this) == "Ma'am"
-                val chosen = if (isFemale) cachedFemaleVoice else cachedMaleVoice
-                if (chosen != null) {
-                    engine.voice = chosen
+                val isTamil = AndroidBridge.isTamilTanglishMode(this) ||
+                    Regex("[\\u0B80-\\u0BFF]").containsMatchIn(text)
+                if (isTamil) {
+                    val tamilVoice = engine.voices.orEmpty().firstOrNull {
+                        it.locale?.language.equals("ta", ignoreCase = true) && !it.isNetworkConnectionRequired
+                    }
+                    if (tamilVoice != null) {
+                        engine.voice = tamilVoice
+                    } else {
+                        engine.language = Locale("ta", "IN")
+                    }
+                    engine.setPitch(0.85f)
+                    engine.setSpeechRate(0.95f)
+                } else {
+                    val isFemale = AndroidBridge.getActiveHonorificLabel(this) == "Ma'am"
+                    val chosen = if (isFemale) cachedFemaleVoice else cachedMaleVoice
+                    if (chosen != null) {
+                        engine.voice = chosen
+                    }
+                    engine.setPitch(if (isFemale) 1.08f else 0.72f)
+                    engine.setSpeechRate(if (isFemale) 1.00f else 0.92f)
                 }
-                engine.setPitch(if (isFemale) 1.08f else 0.72f)
-                engine.setSpeechRate(if (isFemale) 1.00f else 0.92f)
                 ttsSpeaking = true
                 continuousListeningEnabled = listenAfter
                 applyVisualState(OverlayState.SPEAKING, if (earpieceCallMode) "Earpiece Speaking" else "Speaking")
@@ -860,7 +919,10 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
 
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE,
+                    if (AndroidBridge.isTamilTanglishMode(this@FloatingHologramService)) "ta-IN" else "en-IN"
+                )
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
@@ -1116,7 +1178,13 @@ class FloatingHologramService : Service(), TextToSpeech.OnInitListener {
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json")
                     }
-                    val prompt = "You are Sachu AI speaking privately through a phone earpiece to the user (address them as $honorific). Answer in 1 to 2 short natural plain-text sentences with no markdown or emojis. User said: $query"
+                    val isTanglish = AndroidBridge.isTamilTanglishMode(applicationContext)
+                    val langPrompt = if (isTanglish) {
+                        "Respond in natural everyday Chennai Tanglish (keep common English nouns like mobile, time, app, message, battery, Sir, Ma'am in English letters and Tamil verbs/connectors in Tamil script). "
+                    } else {
+                        ""
+                    }
+                    val prompt = "You are Sachu AI speaking privately through a phone earpiece to the user (address them as $honorific). ${langPrompt}Answer in 1 to 2 short natural plain-text sentences with no markdown or emojis. User said: $query"
                     val body = JSONObject().apply {
                         put("contents", JSONArray().apply {
                             put(JSONObject().apply {

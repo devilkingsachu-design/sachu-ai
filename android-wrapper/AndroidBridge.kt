@@ -4,10 +4,12 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlarmManager
+import android.app.AppOpsManager
 import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.WallpaperManager
 import android.app.role.RoleManager
+import android.app.usage.UsageStatsManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -24,6 +26,7 @@ import android.graphics.drawable.Drawable
 import android.hardware.camera2.CameraManager
 import android.location.Geocoder
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
@@ -36,6 +39,7 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
@@ -63,6 +67,7 @@ import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Toast
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import org.json.JSONArray
@@ -79,6 +84,12 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import java.util.function.Consumer
 
 /**
  * Full-access native JavaScript bridge exposed to the SACHU AI web app as `window.AndroidBridge`.
@@ -95,9 +106,378 @@ class AndroidBridge(
         const val KEY_ELEVENLABS_API_KEY = "elevenlabs_api_key"
         const val KEY_ELEVENLABS_VOICE_ID = "elevenlabs_voice_id"
         const val KEY_USER_HONORIFIC = "user_honorific"
-        const val VOICE_ID_MALE = "C6J5avpvCt5D3XfSKeaC"
+        const val KEY_VOICE_LANGUAGE = "voice_language"
+        const val VOICE_ID_MALE = "TDTTIZEngvvWARkECefs"
         const val VOICE_ID_FEMALE = "weA4Q36twV5kwSaTEL0Q"
+        const val VOICE_ID_TAMIL_RAJAN = "NsQE1nARp8lz1QelRCh9"
+        const val ELEVENLABS_MODEL_ID = "eleven_multilingual_v2"
         const val UTTERANCE_WA_VOICE_NOTE = "wa_voice_note"
+
+        private val speechExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+
+        @Volatile
+        private var sharedMediaPlayer: MediaPlayer? = null
+
+        fun getVoiceLanguage(context: Context): String {
+            return try {
+                val prefs = context.applicationContext.getSharedPreferences(
+                    CallRejectActionReceiver.PREFS_NAME,
+                    Context.MODE_PRIVATE
+                )
+                val raw = prefs.getString(KEY_VOICE_LANGUAGE, "en").orEmpty().trim().lowercase(Locale.ROOT)
+                if (raw == "ta" || raw == "tamil" || raw == "tanglish") "ta" else "en"
+            } catch (_: Exception) {
+                "en"
+            }
+        }
+
+        fun isTamilTanglishMode(context: Context): Boolean {
+            return getVoiceLanguage(context) == "ta"
+        }
+
+        fun resolveVoiceIdForSpeech(context: Context, isCallRejection: Boolean = false): String {
+            val isFemale = getActiveHonorificLabel(context) == "Ma'am"
+            if (isCallRejection) {
+                return if (isFemale) VOICE_ID_FEMALE else VOICE_ID_MALE
+            }
+            if (isTamilTanglishMode(context)) {
+                return VOICE_ID_TAMIL_RAJAN
+            }
+            return if (isFemale) VOICE_ID_FEMALE else VOICE_ID_MALE
+        }
+
+        fun releaseSharedMediaPlayer() {
+            val player = sharedMediaPlayer
+            sharedMediaPlayer = null
+            if (player != null) {
+                try {
+                    player.setOnCompletionListener(null)
+                    player.setOnErrorListener(null)
+                    if (player.isPlaying) {
+                        player.stop()
+                    }
+                } catch (_: Exception) {
+                    // ignore stop race
+                }
+                try {
+                    player.release()
+                } catch (_: Exception) {
+                    // ignore release race
+                }
+            }
+        }
+
+        fun fetchElevenLabsAudioBytesStatic(text: String, apiKey: String, voiceId: String): ByteArray? {
+            val models = arrayOf(ELEVENLABS_MODEL_ID, "eleven_flash_v2_5", "eleven_turbo_v2_5")
+            val safeVoiceId = Uri.encode(voiceId)
+            for (modelId in models) {
+                var conn: HttpURLConnection? = null
+                try {
+                    val endpoint = URL("https://api.elevenlabs.io/v1/text-to-speech/$safeVoiceId")
+                    if (!endpoint.protocol.equals("https", ignoreCase = true) ||
+                        !endpoint.host.equals("api.elevenlabs.io", ignoreCase = true)
+                    ) {
+                        return null
+                    }
+                    conn = (endpoint.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 10_000
+                        readTimeout = 20_000
+                        doOutput = true
+                        doInput = true
+                        useCaches = false
+                        instanceFollowRedirects = false
+                        setRequestProperty("xi-api-key", apiKey)
+                        setRequestProperty("Accept", "audio/mpeg")
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    }
+                    val payload = JSONObject().apply {
+                        put("text", text)
+                        put("model_id", modelId)
+                        put(
+                            "voice_settings",
+                            JSONObject().apply {
+                                put("stability", 0.45)
+                                put("similarity_boost", 0.80)
+                            }
+                        )
+                    }.toString()
+                    conn.outputStream.use { out ->
+                        out.write(payload.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                    val code = conn.responseCode
+                    if (code in 200..299) {
+                        val bytes = conn.inputStream.use { it.readBytes() }
+                        if (bytes.isNotEmpty()) return bytes
+                    } else if (code == 401 || code == 402 || code == 429) {
+                        Log.w("SachuVoice", "ElevenLabs stopped (HTTP $code) — falling back to native TTS")
+                        return null
+                    } else {
+                        Log.w("SachuVoice", "ElevenLabs model $modelId returned HTTP $code")
+                    }
+                } catch (e: Exception) {
+                    Log.w("SachuVoice", "ElevenLabs fetch failed ($modelId): ${e.message}")
+                } finally {
+                    conn?.disconnect()
+                }
+            }
+            return null
+        }
+
+        private fun applyOfflineTamilMaleVoice(tts: TextToSpeech) {
+            try {
+                val taLocale = Locale("ta", "IN")
+                val tamilMaleVoice = tts.voices.orEmpty().firstOrNull { v ->
+                    v.locale?.language.equals("ta", ignoreCase = true) &&
+                        !v.isNetworkConnectionRequired &&
+                        !v.name.lowercase(Locale.ROOT).contains("female") &&
+                        !v.name.lowercase(Locale.ROOT).contains("woman")
+                } ?: tts.voices.orEmpty().firstOrNull { v ->
+                    v.locale?.language.equals("ta", ignoreCase = true)
+                }
+                if (tamilMaleVoice != null) {
+                    tts.voice = tamilMaleVoice
+                } else {
+                    val res = tts.setLanguage(taLocale)
+                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        tts.language = Locale.ENGLISH
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("SachuVoice", "Tamil voice lookup failed: ${e.message}")
+            }
+            tts.setPitch(0.85f)
+            tts.setSpeechRate(0.95f)
+        }
+
+        private fun speakOrSynthesizeOfflineTts(
+            appCtx: Context,
+            cleaned: String,
+            isCallRejection: Boolean,
+            outputFileOrNull: File?,
+            audioUsage: Int,
+            onComplete: ((Boolean) -> Unit)?
+        ) {
+            val mainHandler = Handler(Looper.getMainLooper())
+            val isTamilMode = !isCallRejection && (
+                isTamilTanglishMode(appCtx) ||
+                    Regex("[\\u0B80-\\u0BFF]").containsMatchIn(cleaned)
+                )
+
+            mainHandler.post {
+                var oneShotTts: TextToSpeech? = null
+                oneShotTts = TextToSpeech(appCtx) { status ->
+                    val tts = oneShotTts ?: return@TextToSpeech
+                    if (status != TextToSpeech.SUCCESS) {
+                        Log.w("SachuVoice", "Offline TTS init failed: status=$status")
+                        try { tts.shutdown() } catch (_: Exception) {}
+                        onComplete?.invoke(false)
+                        return@TextToSpeech
+                    }
+
+                    try {
+                        val attrs = AudioAttributes.Builder()
+                            .setUsage(audioUsage)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                        tts.setAudioAttributes(attrs)
+                    } catch (_: Exception) {
+                        // ignore audio attributes race
+                    }
+
+                    if (isTamilMode) {
+                        applyOfflineTamilMaleVoice(tts)
+                    } else {
+                        CallRejectActionReceiver.applySachuVoiceProfile(appCtx, tts)
+                    }
+
+                    val utteranceId = "sachu_helper_${System.currentTimeMillis()}"
+                    tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(id: String?) {}
+
+                        override fun onDone(id: String?) {
+                            if (id == utteranceId) {
+                                val delayMs = if (outputFileOrNull != null) 650L else 50L
+                                mainHandler.postDelayed({
+                                    val ok = outputFileOrNull == null ||
+                                        (outputFileOrNull.exists() && outputFileOrNull.length() > 100L)
+                                    try { tts.shutdown() } catch (_: Exception) {}
+                                    onComplete?.invoke(ok)
+                                }, delayMs)
+                            }
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(id: String?) {
+                            if (id == utteranceId) {
+                                mainHandler.post {
+                                    try { tts.shutdown() } catch (_: Exception) {}
+                                    onComplete?.invoke(false)
+                                }
+                            }
+                        }
+
+                        override fun onError(id: String?, errorCode: Int) {
+                            if (id == utteranceId) {
+                                mainHandler.post {
+                                    try { tts.shutdown() } catch (_: Exception) {}
+                                    onComplete?.invoke(false)
+                                }
+                            }
+                        }
+                    })
+
+                    if (outputFileOrNull != null) {
+                        val padded = cleaned + CallRejectActionReceiver.TRAILING_SILENCE_PADDING
+                        val params = Bundle().apply {
+                            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+                        }
+                        val res = tts.synthesizeToFile(padded, params, outputFileOrNull, utteranceId)
+                        if (res == TextToSpeech.ERROR) {
+                            try { tts.shutdown() } catch (_: Exception) {}
+                            onComplete?.invoke(false)
+                        }
+                    } else {
+                        val params = Bundle().apply {
+                            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+                            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+                        }
+                        val res = tts.speak(cleaned, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+                        if (res == TextToSpeech.ERROR) {
+                            try { tts.shutdown() } catch (_: Exception) {}
+                            onComplete?.invoke(false)
+                        }
+                    }
+                }
+            }
+        }
+
+        /**
+         * Unified ElevenLabs + Offline Native TTS speech & synthesis helper.
+         * - Respects `voice_language` (`"en"` or `"ta"`) and `honorific` (`"Sir"` / `"Ma'am"`),
+         *   unless `isCallRejection = true`, in which case English (`Sir` / `Ma'am`) is strictly enforced.
+         * - Uses `eleven_multilingual_v2` via ElevenLabs REST API when `elevenlabs_api_key` is set and online.
+         * - Automatically falls back to offline native Android TTS on missing key, offline, or non-200 HTTP.
+         */
+        fun speakOrSynthesizeWithSachuVoice(
+            context: Context,
+            text: String,
+            isCallRejection: Boolean = false,
+            outputFileOrNull: File? = null,
+            audioUsage: Int = AudioAttributes.USAGE_MEDIA,
+            onComplete: ((Boolean) -> Unit)? = null
+        ) {
+            val appCtx = context.applicationContext
+            val mainHandler = Handler(Looper.getMainLooper())
+            if (!isMasterPowerOn(appCtx) && !isCallRejection) {
+                mainHandler.post { onComplete?.invoke(false) }
+                return
+            }
+            val cleaned = text.replace(Regex("[*_`#>\\[\\]]"), "").trim()
+            if (cleaned.isEmpty()) {
+                mainHandler.post { onComplete?.invoke(false) }
+                return
+            }
+
+            speechExecutor.execute {
+                val prefs = appCtx.getSharedPreferences(CallRejectActionReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+                val apiKey = prefs.getString(KEY_ELEVENLABS_API_KEY, "").orEmpty().trim()
+                val voiceId = resolveVoiceIdForSpeech(appCtx, isCallRejection)
+
+                if (apiKey.isNotEmpty() && checkNetworkAvailable(appCtx)) {
+                    val audioBytes = fetchElevenLabsAudioBytesStatic(cleaned, apiKey, voiceId)
+                    if (audioBytes != null && audioBytes.isNotEmpty()) {
+                        if (outputFileOrNull != null) {
+                            try {
+                                outputFileOrNull.parentFile?.mkdirs()
+                                FileOutputStream(outputFileOrNull).use { out ->
+                                    out.write(audioBytes)
+                                    out.flush()
+                                }
+                                mainHandler.post { onComplete?.invoke(true) }
+                                return@execute
+                            } catch (e: Exception) {
+                                Log.w("SachuVoice", "Failed writing ElevenLabs file: ${e.message}")
+                            }
+                        } else {
+                            val tempFile = try {
+                                File(appCtx.cacheDir, "sachu_el_${System.currentTimeMillis()}.mp3").also { f ->
+                                    FileOutputStream(f).use { out ->
+                                        out.write(audioBytes)
+                                        out.flush()
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                Log.w("SachuVoice", "Failed writing ElevenLabs temp MP3: ${e.message}")
+                                null
+                            }
+                            if (tempFile != null) {
+                                mainHandler.post {
+                                    releaseSharedMediaPlayer()
+                                    try {
+                                        val attrs = AudioAttributes.Builder()
+                                            .setUsage(audioUsage)
+                                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                            .build()
+                                        val player = MediaPlayer().apply {
+                                            setAudioAttributes(attrs)
+                                            setDataSource(tempFile.absolutePath)
+                                            setVolume(1.0f, 1.0f)
+                                            setOnCompletionListener {
+                                                releaseSharedMediaPlayer()
+                                                tempFile.delete()
+                                                onComplete?.invoke(true)
+                                            }
+                                            setOnErrorListener { _, _, _ ->
+                                                releaseSharedMediaPlayer()
+                                                tempFile.delete()
+                                                speakOrSynthesizeOfflineTts(
+                                                    appCtx,
+                                                    cleaned,
+                                                    isCallRejection,
+                                                    null,
+                                                    audioUsage,
+                                                    onComplete
+                                                )
+                                                true
+                                            }
+                                            prepare()
+                                            start()
+                                        }
+                                        sharedMediaPlayer = player
+                                        return@post
+                                    } catch (e: Exception) {
+                                        Log.w("SachuVoice", "MediaPlayer failed for ElevenLabs: ${e.message}")
+                                        releaseSharedMediaPlayer()
+                                        tempFile.delete()
+                                        speakOrSynthesizeOfflineTts(
+                                            appCtx,
+                                            cleaned,
+                                            isCallRejection,
+                                            null,
+                                            audioUsage,
+                                            onComplete
+                                        )
+                                    }
+                                }
+                                return@execute
+                            }
+                        }
+                    }
+                }
+
+                // Fallback to offline native Android TextToSpeech
+                speakOrSynthesizeOfflineTts(
+                    appCtx,
+                    cleaned,
+                    isCallRejection,
+                    outputFileOrNull,
+                    audioUsage,
+                    onComplete
+                )
+            }
+        }
 
         /**
          * Normalizes a raw contact phone value into ONE clean dialable number (max 13 chars).
@@ -389,109 +769,78 @@ class AndroidBridge(
 
             if (!hasWhatsApp || clean10Digits.isEmpty()) {
                 fallbackToSendSms(appContext, clean10Digits, messageText)
-                val confirmSpoken = "Call rejected and AI reply sent to $searchQuery, $honorificLabel."
-                trySpeakFromService(appContext, confirmSpoken)
+                val confirmSpoken = if (isTamilTanglishMode(appContext)) {
+                    "Call reject பண்ணிட்டேன் $honorificLabel, $searchQuery-க்கு English-ல SMS reply அனுப்பியாச்சு."
+                } else {
+                    "Call rejected and AI reply sent to $searchQuery, $honorificLabel."
+                }
+                speakOrSynthesizeWithSachuVoice(appContext, confirmSpoken, isCallRejection = false)
                 return
             }
 
             val audioDir = File(appContext.cacheDir, "sachu_audio").apply { mkdirs() }
-            val audioFile = File(audioDir, "sachu_voice_${System.currentTimeMillis()}.wav").apply {
+            val tempAudioFile = File(audioDir, "sachu_reject_${System.currentTimeMillis()}.tmp").apply {
                 if (!exists()) createNewFile()
             }
 
-            var ttsInstance: TextToSpeech? = null
-            ttsInstance = TextToSpeech(appContext) { status ->
-                if (status != TextToSpeech.SUCCESS) {
-                    Log.e("AIRejectReply", "TextToSpeech init failed with status=$status; fallback to SMS")
+            // Strictly English (isCallRejection = true) using ElevenLabs Villain/Female voice or English offline TTS
+            speakOrSynthesizeWithSachuVoice(
+                context = appContext,
+                text = messageText,
+                isCallRejection = true,
+                outputFileOrNull = tempAudioFile,
+                audioUsage = AudioAttributes.USAGE_MEDIA
+            ) { synthOk ->
+                if (!synthOk || !tempAudioFile.exists() || tempAudioFile.length() <= 100L) {
+                    Log.e("AIRejectReply", "Call reject voice generation failed; fallback to SMS")
+                    tempAudioFile.delete()
                     fallbackToSendSms(appContext, clean10Digits, messageText)
-                    return@TextToSpeech
+                    return@speakOrSynthesizeWithSachuVoice
                 }
-                val tts = ttsInstance ?: return@TextToSpeech
 
-                // Read persisted honorific from "sachu_prefs" ("honorific"), pick offline English voice,
-                // and set pitch/rate strictly AFTER assigning tts.voice (do NOT overwrite with tts.language).
-                CallRejectActionReceiver.applySachuVoiceProfile(appContext, tts)
-
-                // Append trailing pause padding so TTS writes ~500ms of clean silence at the end of the WAV.
-                val paddedMessage = messageText + CallRejectActionReceiver.TRAILING_SILENCE_PADDING
-
-                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {}
-
-                    override fun onDone(utteranceId: String?) {
-                        if (utteranceId == "ai_reject_voice") {
-                            // Delay 700ms so Android finishes flushing final WAV audio frames to disk
-                            // before sharing to WhatsApp or shutting down TextToSpeech.
-                            Handler(Looper.getMainLooper()).postDelayed({
-                                if (!audioFile.exists() || audioFile.length() <= 100L) {
-                                    Log.e("AIRejectReply", "WAV generation failed (empty or <= 100 bytes); fallback to SMS")
-                                    fallbackToSendSms(appContext, clean10Digits, messageText)
-                                    try { tts.shutdown() } catch (_: Exception) {}
-                                    return@postDelayed
-                                }
-
-                                try {
-                                    val uri = FileProvider.getUriForFile(
-                                        appContext,
-                                        "${appContext.packageName}.fileprovider",
-                                        audioFile
-                                    )
-
-                                    SachuAccessibilityService.pendingVoiceContact = searchQuery
-                                    SachuAccessibilityService.pendingVoiceStage = 1
-                                    SachuAccessibilityService.fallbackSmsNumber = clean10Digits
-                                    SachuAccessibilityService.fallbackSmsMessage = messageText
-
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "audio/*"
-                                        setPackage("com.whatsapp")
-                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                        clipData = ClipData.newUri(appContext.contentResolver, "Sachu Voice", uri)
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    }
-                                    appContext.startActivity(shareIntent)
-                                    SachuAccessibilityService.instance?.scheduleCleanVoiceAutoSend()
-                                } catch (e: Exception) {
-                                    Log.e("AIRejectReply", "Failed to launch WhatsApp share intent: ${e.message}")
-                                    fallbackToSendSms(appContext, clean10Digits, messageText)
-                                } finally {
-                                    try { tts.shutdown() } catch (_: Exception) {}
-                                }
-                            }, 700L)
-                        }
-                    }
-
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        if (utteranceId == "ai_reject_voice") {
-                            Log.e("AIRejectReply", "TTS synthesis onError; fallback to SMS")
-                            fallbackToSendSms(appContext, clean10Digits, messageText)
-                            try { tts.shutdown() } catch (_: Exception) {}
-                        }
-                    }
-
-                    override fun onError(utteranceId: String?, errorCode: Int) {
-                        if (utteranceId == "ai_reject_voice") {
-                            Log.e("AIRejectReply", "TTS synthesis errorCode=$errorCode; fallback to SMS")
-                            fallbackToSendSms(appContext, clean10Digits, messageText)
-                            try { tts.shutdown() } catch (_: Exception) {}
-                        }
-                    }
-                })
-
-                val params = Bundle().apply {
-                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "ai_reject_voice")
+                val finalExt = try {
+                    val header = ByteArray(4)
+                    java.io.FileInputStream(tempAudioFile).use { it.read(header) }
+                    if (header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte()) "wav" else "mp3"
+                } catch (_: Exception) {
+                    "mp3"
                 }
-                val result = tts.synthesizeToFile(paddedMessage, params, audioFile, "ai_reject_voice")
-                if (result == TextToSpeech.ERROR) {
-                    Log.e("AIRejectReply", "synthesizeToFile returned ERROR; fallback to SMS")
+                val shareFile = File(audioDir, "sachu_voice_${System.currentTimeMillis()}.$finalExt")
+                val readyFile = if (tempAudioFile.renameTo(shareFile)) shareFile else tempAudioFile
+
+                try {
+                    val uri = FileProvider.getUriForFile(
+                        appContext,
+                        "${appContext.packageName}.fileprovider",
+                        readyFile
+                    )
+
+                    SachuAccessibilityService.pendingVoiceContact = searchQuery
+                    SachuAccessibilityService.pendingVoiceStage = 1
+                    SachuAccessibilityService.fallbackSmsNumber = clean10Digits
+                    SachuAccessibilityService.fallbackSmsMessage = messageText
+
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = if (finalExt == "wav") "audio/wav" else "audio/mpeg"
+                        setPackage("com.whatsapp")
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        clipData = ClipData.newUri(appContext.contentResolver, "Sachu Voice", uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    appContext.startActivity(shareIntent)
+                    SachuAccessibilityService.instance?.scheduleCleanVoiceAutoSend()
+                } catch (e: Exception) {
+                    Log.e("AIRejectReply", "Failed to launch WhatsApp share intent: ${e.message}")
                     fallbackToSendSms(appContext, clean10Digits, messageText)
-                    try { tts.shutdown() } catch (_: Exception) {}
                 }
             }
 
-            val confirmSpoken = "Call rejected and AI reply sent to $searchQuery, $honorificLabel."
-            trySpeakFromService(appContext, confirmSpoken)
+            val confirmSpoken = if (isTamilTanglishMode(appContext)) {
+                "Call reject பண்ணிட்டேன் $honorificLabel, $searchQuery-க்கு English-ல AI reply அனுப்பியாச்சு."
+            } else {
+                "Call rejected and AI reply sent to $searchQuery, $honorificLabel."
+            }
+            speakOrSynthesizeWithSachuVoice(appContext, confirmSpoken, isCallRejection = false)
         }
 
         fun resolveCallerNameFromContacts(context: Context, number: String): String? {
@@ -1043,6 +1392,10 @@ class AndroidBridge(
     }
 
     private fun applyHonorificVoiceSettings(engine: TextToSpeech) {
+        if (isTamilTanglishMode(context)) {
+            applyOfflineTamilMaleVoice(engine)
+            return
+        }
         val isFemale = currentHonorific == "Ma'am" || isFemaleHonorific()
         if (isFemale) {
             cachedFemaleVoice?.let { engine.voice = it }
@@ -1063,10 +1416,12 @@ class AndroidBridge(
             normalizedHonorific == "madam"
         val canonicalHonorific = if (isFemale) "Ma'am" else "Sir"
         currentHonorific = canonicalHonorific
-        val resolvedVoiceId = if (isFemale) VOICE_ID_FEMALE else VOICE_ID_MALE
         prefs.edit()
             .putString(CallRejectActionReceiver.KEY_HONORIFIC, canonicalHonorific)
             .putString(KEY_USER_HONORIFIC, canonicalHonorific)
+            .apply()
+        val resolvedVoiceId = resolveVoiceIdForSpeech(context, isCallRejection = false)
+        prefs.edit()
             .putString(KEY_ELEVENLABS_VOICE_ID, resolvedVoiceId)
             .apply()
         mainHandler.post {
@@ -1079,6 +1434,37 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    fun setVoiceLanguage(lang: String) {
+        val normalized = lang.trim().lowercase(Locale.ROOT)
+        val canonicalLang = if (normalized == "ta" || normalized == "tamil" || normalized == "tanglish") {
+            "ta"
+        } else {
+            "en"
+        }
+        prefs.edit()
+            .putString(KEY_VOICE_LANGUAGE, canonicalLang)
+            .apply()
+        val resolvedVoiceId = resolveVoiceIdForSpeech(context, isCallRejection = false)
+        prefs.edit()
+            .putString(KEY_ELEVENLABS_VOICE_ID, resolvedVoiceId)
+            .apply()
+        mainHandler.post {
+            tts?.let { engine ->
+                if (isTtsReady) {
+                    applyHonorificVoiceSettings(engine)
+                }
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun syncElevenLabsApiKey(apiKey: String) {
+        prefs.edit()
+            .putString(KEY_ELEVENLABS_API_KEY, apiKey.trim())
+            .apply()
+    }
+
+    @JavascriptInterface
     fun syncVoiceConfig(apiKey: String, voiceId: String, honorific: String) {
         val cleanKey = apiKey.trim()
         val normalizedHonorific = honorific.trim().lowercase(Locale.ROOT)
@@ -1088,7 +1474,7 @@ class AndroidBridge(
         val canonicalHonorific = if (isFemale) "Ma'am" else "Sir"
         currentHonorific = canonicalHonorific
         val resolvedVoiceId = voiceId.trim().ifEmpty {
-            if (isFemale) VOICE_ID_FEMALE else VOICE_ID_MALE
+            resolveVoiceIdForSpeech(context, isCallRejection = false)
         }
         prefs.edit()
             .putString(KEY_ELEVENLABS_API_KEY, cleanKey)
@@ -1127,57 +1513,240 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    @SuppressLint("MissingPermission")
     fun getLiveLocationJson(): String {
         return try {
+            val hasFine = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+            val hasCoarse = hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+            if (!hasFine && !hasCoarse) {
+                return JSONObject().apply {
+                    put("lat", 0.0)
+                    put("lng", 0.0)
+                    put("area", "")
+                    put("locality", "")
+                    put("error", "Location permission not granted")
+                }.toString()
+            }
+
             val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-            var bestLoc: Location? = null
+                ?: return JSONObject().apply {
+                    put("lat", 0.0)
+                    put("lng", 0.0)
+                    put("area", "")
+                    put("locality", "")
+                    put("error", "LocationManager unavailable")
+                }.toString()
 
-            if (lm != null && (hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) || hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION))) {
-                val gpsLoc = try { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) } catch (_: Exception) { null }
-                val netLoc = try { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) } catch (_: Exception) { null }
-                val passLoc = try { lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER) } catch (_: Exception) { null }
+            val maxStaleMs = 120_000L
+            fun isFresh(loc: Location?): Boolean {
+                if (loc == null) return false
+                val age = System.currentTimeMillis() - loc.time
+                return age in -60_000L until maxStaleMs
+            }
 
-                val candidates = listOfNotNull(gpsLoc, netLoc, passLoc)
-                if (candidates.isNotEmpty()) {
-                    bestLoc = candidates.maxByOrNull { it.time }
+            val gpsLocRef = AtomicReference<Location?>(null)
+            val netLocRef = AtomicReference<Location?>(null)
+            val gpsLatch = CountDownLatch(1)
+            val anyLatch = CountDownLatch(1)
+
+            val isMainThread = Looper.myLooper() == Looper.getMainLooper()
+            if (!isMainThread) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val gpsCancel = CancellationSignal()
+                    val netCancel = CancellationSignal()
+                    val mainExec = ContextCompat.getMainExecutor(context)
+
+                    val gpsEnabled = try {
+                        hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    val netEnabled = try {
+                        lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+                    } catch (_: Exception) {
+                        false
+                    }
+
+                    if (gpsEnabled) {
+                        try {
+                            lm.getCurrentLocation(
+                                LocationManager.GPS_PROVIDER,
+                                gpsCancel,
+                                mainExec,
+                                Consumer { loc ->
+                                    if (isFresh(loc)) {
+                                        gpsLocRef.set(loc)
+                                        anyLatch.countDown()
+                                    }
+                                    gpsLatch.countDown()
+                                }
+                            )
+                        } catch (_: Exception) {
+                            gpsLatch.countDown()
+                        }
+                    } else {
+                        gpsLatch.countDown()
+                    }
+
+                    if (netEnabled) {
+                        try {
+                            lm.getCurrentLocation(
+                                LocationManager.NETWORK_PROVIDER,
+                                netCancel,
+                                mainExec,
+                                Consumer { loc ->
+                                    if (isFresh(loc)) {
+                                        netLocRef.set(loc)
+                                        anyLatch.countDown()
+                                    }
+                                }
+                            )
+                        } catch (_: Exception) {
+                            // ignore
+                        }
+                    }
+
+                    // Prefer GPS up to 2.2s, then wait up to 3.5s total for either GPS or Network
+                    gpsLatch.await(2200L, TimeUnit.MILLISECONDS)
+                    if (gpsLocRef.get() == null && netLocRef.get() == null) {
+                        anyLatch.await(1300L, TimeUnit.MILLISECONDS)
+                    }
+                    try { gpsCancel.cancel() } catch (_: Exception) {}
+                    try { netCancel.cancel() } catch (_: Exception) {}
+                } else {
+                    @Suppress("DEPRECATION")
+                    val gpsListener = object : LocationListener {
+                        override fun onLocationChanged(location: Location) {
+                            if (isFresh(location)) {
+                                gpsLocRef.set(location)
+                                anyLatch.countDown()
+                            }
+                            gpsLatch.countDown()
+                        }
+                        @Deprecated("Deprecated in Java")
+                        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                        override fun onProviderEnabled(provider: String) {}
+                        override fun onProviderDisabled(provider: String) {
+                            gpsLatch.countDown()
+                        }
+                    }
+                    @Suppress("DEPRECATION")
+                    val netListener = object : LocationListener {
+                        override fun onLocationChanged(location: Location) {
+                            if (isFresh(location)) {
+                                netLocRef.set(location)
+                                anyLatch.countDown()
+                            }
+                        }
+                        @Deprecated("Deprecated in Java")
+                        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                        override fun onProviderEnabled(provider: String) {}
+                        override fun onProviderDisabled(provider: String) {}
+                    }
+
+                    val gpsEnabled = try {
+                        hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    val netEnabled = try {
+                        lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+                    } catch (_: Exception) {
+                        false
+                    }
+
+                    if (gpsEnabled) {
+                        try {
+                            @Suppress("DEPRECATION")
+                            lm.requestSingleUpdate(LocationManager.GPS_PROVIDER, gpsListener, Looper.getMainLooper())
+                        } catch (_: Exception) {
+                            gpsLatch.countDown()
+                        }
+                    } else {
+                        gpsLatch.countDown()
+                    }
+                    if (netEnabled) {
+                        try {
+                            @Suppress("DEPRECATION")
+                            lm.requestSingleUpdate(LocationManager.NETWORK_PROVIDER, netListener, Looper.getMainLooper())
+                        } catch (_: Exception) {
+                            // ignore
+                        }
+                    }
+
+                    gpsLatch.await(2200L, TimeUnit.MILLISECONDS)
+                    if (gpsLocRef.get() == null && netLocRef.get() == null) {
+                        anyLatch.await(1300L, TimeUnit.MILLISECONDS)
+                    }
+                    try { lm.removeUpdates(gpsListener) } catch (_: Exception) {}
+                    try { lm.removeUpdates(netListener) } catch (_: Exception) {}
                 }
             }
 
-            val lat = bestLoc?.latitude ?: 12.2612
-            val lng = bestLoc?.longitude ?: 79.6517
-            val area = if (bestLoc != null) {
-                try {
-                    val gcd = Geocoder(context, java.util.Locale.getDefault())
-                    val adds = gcd.getFromLocation(lat, lng, 1)
-                    if (!adds.isNullOrEmpty()) {
-                        val add = adds[0]
-                        val parts = listOfNotNull(
-                            add.subLocality,
-                            add.locality,
-                            add.subAdminArea,
-                            add.adminArea
-                        ).filter { it.isNotBlank() }.distinct()
-                        if (parts.isNotEmpty()) parts.joinToString(", ") else "Ongur, Tindivanam Taluk, Tamil Nadu"
+            var bestLoc = gpsLocRef.get() ?: netLocRef.get()
+            if (bestLoc == null) {
+                val gpsLast = try { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) } catch (_: Exception) { null }
+                val netLast = try { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) } catch (_: Exception) { null }
+                bestLoc = listOfNotNull(gpsLast, netLast)
+                    .filter { isFresh(it) }
+                    .maxByOrNull { it.time }
+            }
+
+            if (bestLoc == null) {
+                return JSONObject().apply {
+                    put("lat", 0.0)
+                    put("lng", 0.0)
+                    put("area", "")
+                    put("locality", "")
+                    put("error", "Live GPS fix unavailable. Please turn on Location/GPS and try again.")
+                }.toString()
+            }
+
+            val lat = bestLoc.latitude
+            val lng = bestLoc.longitude
+            val fullLocalityString = try {
+                val gcd = Geocoder(context, Locale.getDefault())
+                @Suppress("DEPRECATION")
+                val adds = gcd.getFromLocation(lat, lng, 1)
+                if (!adds.isNullOrEmpty()) {
+                    val add = adds[0]
+                    val parts = listOfNotNull(
+                        add.subLocality?.takeIf { it.isNotBlank() },
+                        add.locality?.takeIf { it.isNotBlank() },
+                        add.subAdminArea?.takeIf { it.isNotBlank() },
+                        add.adminArea?.takeIf { it.isNotBlank() },
+                        add.postalCode?.takeIf { it.isNotBlank() }
+                    ).distinct()
+                    if (parts.isNotEmpty()) {
+                        parts.joinToString(", ")
                     } else {
-                        "Ongur, Tindivanam Taluk, Tamil Nadu"
+                        add.getAddressLine(0)?.takeIf { it.isNotBlank() }
+                            ?: String.format(Locale.US, "%.5f, %.5f", lat, lng)
                     }
-                } catch (_: Exception) {
-                    "Ongur, Tindivanam Taluk, Tamil Nadu"
+                } else {
+                    String.format(Locale.US, "%.5f, %.5f", lat, lng)
                 }
-            } else {
-                "Ongur, Tindivanam Taluk, Tamil Nadu"
+            } catch (_: Exception) {
+                String.format(Locale.US, "%.5f, %.5f", lat, lng)
             }
 
             JSONObject().apply {
                 put("lat", lat)
                 put("lng", lng)
-                put("area", area)
-                put("locality", area)
-                put("accuracy", bestLoc?.accuracy ?: 0f)
-                put("time", bestLoc?.time ?: System.currentTimeMillis())
+                put("area", fullLocalityString)
+                put("locality", fullLocalityString)
+                put("accuracy", bestLoc.accuracy)
+                put("time", bestLoc.time)
+                put("provider", bestLoc.provider ?: "")
             }.toString()
         } catch (e: Exception) {
-            """{"lat":12.2612,"lng":79.6517,"area":"Ongur, Tindivanam Taluk, Tamil Nadu","locality":"Ongur, Tindivanam Taluk, Tamil Nadu"}"""
+            JSONObject().apply {
+                put("lat", 0.0)
+                put("lng", 0.0)
+                put("area", "")
+                put("locality", "")
+                put("error", "GPS error: ${e.message ?: "unknown"}")
+            }.toString()
         }
     }
 
@@ -1301,9 +1870,7 @@ class AndroidBridge(
     }
 
     private fun getActiveVoiceId(): String {
-        val saved = prefs.getString(KEY_ELEVENLABS_VOICE_ID, "").orEmpty().trim()
-        if (saved.isNotEmpty()) return saved
-        return if (isFemaleHonorific()) VOICE_ID_FEMALE else VOICE_ID_MALE
+        return resolveVoiceIdForSpeech(context, isCallRejection = false)
     }
 
     private fun maxMusicVolume() {
@@ -1747,16 +2314,10 @@ class AndroidBridge(
                 cacheOfflineEnglishVoices(engine)
             }
 
-            val isTamil = Regex("[\\u0B80-\\u0BFF]").containsMatchIn(cleaned)
+            val isTamil = isTamilTanglishMode(context) || Regex("[\\u0B80-\\u0BFF]").containsMatchIn(cleaned)
             val isFemale = currentHonorific == "Ma'am" || isFemaleHonorific()
             if (isTamil) {
-                val langResult = engine.setLanguage(Locale("ta", "IN"))
-                if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    engine.setLanguage(Locale.getDefault())
-                }
-                // Apply pitch & rate AFTER setLanguage because setLanguage resets pitch
-                engine.setPitch(if (isFemale) 1.08f else 0.72f)
-                engine.setSpeechRate(if (isFemale) 1.00f else 0.92f)
+                applyOfflineTamilMaleVoice(engine)
             } else {
                 // Assign voice FIRST, then pitch & speechRate (setting voice resets pitch on Android)
                 if (isFemale) {
@@ -1782,61 +2343,7 @@ class AndroidBridge(
     }
 
     private fun fetchElevenLabsAudioBytes(text: String, apiKey: String, voiceId: String): ByteArray? {
-        val models = arrayOf("eleven_flash_v2_5", "eleven_turbo_v2_5")
-        val safeVoiceId = Uri.encode(voiceId)
-        for (modelId in models) {
-            var conn: HttpURLConnection? = null
-            try {
-                val endpoint = URL("https://api.elevenlabs.io/v1/text-to-speech/$safeVoiceId")
-                if (!endpoint.protocol.equals("https", ignoreCase = true) ||
-                    !endpoint.host.equals("api.elevenlabs.io", ignoreCase = true)
-                ) {
-                    return null
-                }
-                conn = (endpoint.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 10_000
-                    readTimeout = 20_000
-                    doOutput = true
-                    doInput = true
-                    useCaches = false
-                    instanceFollowRedirects = false
-                    setRequestProperty("xi-api-key", apiKey)
-                    setRequestProperty("Accept", "audio/mpeg")
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                }
-                val payload = JSONObject().apply {
-                    put("text", text)
-                    put("model_id", modelId)
-                    put(
-                        "voice_settings",
-                        JSONObject().apply {
-                            put("stability", 0.45)
-                            put("similarity_boost", 0.80)
-                        }
-                    )
-                }.toString()
-                conn.outputStream.use { out ->
-                    out.write(payload.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                }
-                val code = conn.responseCode
-                if (code in 200..299) {
-                    val bytes = conn.inputStream.use { it.readBytes() }
-                    if (bytes.isNotEmpty()) return bytes
-                } else if (code == 401 || code == 402 || code == 429) {
-                    Log.w("SachuTTS", "ElevenLabs relay stopped (HTTP $code) — falling back to TTS")
-                    return null
-                } else {
-                    Log.w("SachuTTS", "ElevenLabs model $modelId returned HTTP $code")
-                }
-            } catch (e: Exception) {
-                Log.w("SachuTTS", "ElevenLabs relay fetch failed ($modelId): ${e.message}")
-            } finally {
-                conn?.disconnect()
-            }
-        }
-        return null
+        return fetchElevenLabsAudioBytesStatic(text, apiKey, voiceId)
     }
 
     private fun boostSpeakerphoneVolume() {
@@ -2506,7 +3013,10 @@ class AndroidBridge(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE,
+                    if (isTamilTanglishMode(context)) "ta-IN" else "en-IN"
+                )
                 if (preferOffline) {
                     putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                 }
@@ -3563,6 +4073,171 @@ class AndroidBridge(
             put("missedCalls", missedArray)
             put("groupedMessages", JSONArray())
         }.toString()
+    }
+
+    @JavascriptInterface
+    fun getTodayAllMessagesJson(): String {
+        if (!isMasterPowerOn(context)) {
+            return """{"totalReceivedToday":0,"unreadNow":0,"byApp":[]}"""
+        }
+        return try {
+            SachuNotificationListenerService.getTodayAllMessagesJson(context)
+        } catch (_: Exception) {
+            """{"totalReceivedToday":0,"unreadNow":0,"byApp":[]}"""
+        }
+    }
+
+    @JavascriptInterface
+    fun getTodayEmailsSummaryJson(): String {
+        if (!isMasterPowerOn(context)) {
+            return """{"totalToday":0,"emails":[]}"""
+        }
+        return try {
+            SachuNotificationListenerService.getTodayEmailsSummaryJson(context)
+        } catch (_: Exception) {
+            """{"totalToday":0,"emails":[]}"""
+        }
+    }
+
+    @JavascriptInterface
+    fun openUsageAccessSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            Log.w("SachuBridge", "openUsageAccessSettings failed: ${e.message}")
+        }
+    }
+
+    @JavascriptInterface
+    fun requestCameraPermission(): Boolean {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) return true
+        val act = context as? Activity
+        if (act != null) {
+            act.runOnUiThread {
+                ActivityCompat.requestPermissions(
+                    act,
+                    arrayOf(Manifest.permission.CAMERA),
+                    1004
+                )
+            }
+        }
+        return false
+    }
+
+    private fun formatUsageDuration(totalMs: Long): String {
+        val totalMinutes = (totalMs / 60_000L).toInt().coerceAtLeast(1)
+        val hours = totalMinutes / 60
+        val mins = totalMinutes % 60
+        return when {
+            hours > 0 && mins > 0 -> "${hours}h ${mins}m"
+            hours > 0 -> "${hours}h"
+            else -> "${mins}m"
+        }
+    }
+
+    @JavascriptInterface
+    fun getTodayAppUsageJson(): String {
+        if (!isMasterPowerOn(context)) {
+            return """{"permissionRequired":false,"totalMinutes":0,"totalFormatted":"0m","apps":[]}"""
+        }
+        return try {
+            val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps?.unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    android.os.Process.myUid(),
+                    context.packageName
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appOps?.checkOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    android.os.Process.myUid(),
+                    context.packageName
+                )
+            }
+            val granted = if (mode == AppOpsManager.MODE_DEFAULT) {
+                context.checkCallingOrSelfPermission(Manifest.permission.PACKAGE_USAGE_STATS) ==
+                    PackageManager.PERMISSION_GRANTED
+            } else {
+                mode == AppOpsManager.MODE_ALLOWED
+            }
+            if (!granted) {
+                return """{"permissionRequired":true,"totalMinutes":0,"totalFormatted":"0m","apps":[]}"""
+            }
+
+            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+                ?: return """{"permissionRequired":false,"totalMinutes":0,"totalFormatted":"0m","apps":[]}"""
+
+            val cal = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            val midnightMs = cal.timeInMillis
+            val nowMs = System.currentTimeMillis()
+            val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, midnightMs, nowMs).orEmpty()
+
+            val aggregated = HashMap<String, Long>()
+            for (entry in stats) {
+                val pkg = entry.packageName ?: continue
+                if (pkg == "android" || pkg == "com.android.systemui" || pkg.contains("launcher", ignoreCase = true)) {
+                    continue
+                }
+                val fgMs = entry.totalTimeInForeground
+                if (fgMs <= 0L) continue
+                aggregated[pkg] = (aggregated[pkg] ?: 0L) + fgMs
+            }
+
+            val pm = context.packageManager
+            data class AppUsageRow(val label: String, val pkg: String, val ms: Long)
+            val rows = aggregated.entries
+                .filter { it.value >= 60_000L }
+                .mapNotNull { (pkg, ms) ->
+                    val label = try {
+                        val info = pm.getApplicationInfo(pkg, 0)
+                        pm.getApplicationLabel(info).toString().trim().ifBlank { pkg }
+                    } catch (_: Exception) {
+                        pkg.substringAfterLast('.')
+                    }
+                    AppUsageRow(label, pkg, ms)
+                }
+                .sortedByDescending { it.ms }
+                .take(12)
+
+            val totalMs = rows.sumOf { it.ms }
+            val totalMinutes = (totalMs / 60_000L).toInt()
+            val appsArray = JSONArray()
+            for (row in rows) {
+                val mins = (row.ms / 60_000L).toInt().coerceAtLeast(1)
+                appsArray.put(
+                    JSONObject().apply {
+                        put("appLabel", row.label)
+                        put("packageName", row.pkg)
+                        put("minutes", mins)
+                        put("formatted", formatUsageDuration(row.ms))
+                    }
+                )
+            }
+
+            JSONObject().apply {
+                put("permissionRequired", false)
+                put("totalMinutes", totalMinutes)
+                put("totalFormatted", if (totalMs > 0L) formatUsageDuration(totalMs) else "0m")
+                put("apps", appsArray)
+            }.toString()
+        } catch (e: Exception) {
+            Log.w("SachuBridge", "getTodayAppUsageJson failed: ${e.message}")
+            """{"permissionRequired":false,"totalMinutes":0,"totalFormatted":"0m","apps":[]}"""
+        }
     }
 
     @JavascriptInterface

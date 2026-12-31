@@ -12,9 +12,15 @@ import {
   SunMedium,
   Trash2,
 } from 'lucide-react';
-import { BRANDING, GEMINI_MODELS, getVoiceIdForHonorific } from '../config/branding';
+import { BRANDING, GEMINI_MODELS, getActiveVoiceId } from '../config/branding';
 import { validateApiKey } from '../services/aiClient';
-import type { AIProvider, GeminiModelId, StoredSettings, UserHonorific } from '../types/assistant';
+import type {
+  AIProvider,
+  GeminiModelId,
+  StoredSettings,
+  UserHonorific,
+  VoiceLanguage,
+} from '../types/assistant';
 import { PermissionHub } from './PermissionHub';
 
 interface EvoHomeSettingsProps {
@@ -358,17 +364,55 @@ export function EvoHomeSettings({
 
             {/* c4) USER PROFILE HONORIFIC & LINKED VOICE */}
             <section className="rounded-2xl border border-white/10 bg-[#0E1218] p-5">
-              <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
-                USER PROFILE HONORIFIC
-              </h2>
-              <p className="mt-1 text-xs text-slate-400">
-                Choose how {BRANDING.ASSISTANT_FULL_NAME} addresses you. Switching honorific automatically updates the active ElevenLabs voice for replies and phone call relays.
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
+                  USER PROFILE HONORIFIC &amp; VOICE LANGUAGE
+                </h2>
+                {/* Sleek EN | Tanglish (Rajan) toggle pill */}
+                <div
+                  role="group"
+                  aria-label="Voice language mode"
+                  className="inline-flex items-center rounded-full border border-white/15 bg-black/70 p-0.5"
+                >
+                  {(['en', 'ta'] as VoiceLanguage[]).map((lang) => {
+                    const active = settings.voiceLanguage === lang;
+                    return (
+                      <button
+                        key={lang}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          onUpdateSettings({ voiceLanguage: lang });
+                          onNotice(
+                            lang === 'ta'
+                              ? 'Tanglish (Rajan) voice active — natural Chennai Tanglish mode enabled.'
+                              : 'English (EN) voice active.'
+                          );
+                        }}
+                        className={`cursor-pointer rounded-full px-3 py-1 text-[11px] font-semibold tracking-[0.06em] transition-colors ${
+                          active
+                            ? 'bg-cyan-400 text-black shadow-[0_0_12px_rgba(34,211,238,0.45)]'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {lang === 'en' ? 'EN' : 'Tanglish (Rajan)'}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <p className="mt-1.5 text-xs text-slate-400">
+                Choose how {BRANDING.ASSISTANT_FULL_NAME} addresses you and switch between crisp English or natural Chennai Tanglish (Rajan). Incoming call rejection always stays strictly in English.
               </p>
               <div className="mt-3.5 grid grid-cols-2 gap-3">
                 {(['sir', "ma'am"] as UserHonorific[]).map((option) => {
                   const selected = settings.honorific === option;
                   const voiceLabel =
-                    option === 'sir' ? 'Male · Ancient Beast' : 'Female · ElevenLabs';
+                    settings.voiceLanguage === 'ta'
+                      ? 'Rajan · Chennai Tanglish'
+                      : option === 'sir'
+                        ? 'Male · Deep English'
+                        : 'Female · English';
                   return (
                     <button
                       key={option}
@@ -378,8 +422,8 @@ export function EvoHomeSettings({
                         onUpdateSettings({ honorific: option });
                         onNotice(
                           option === 'sir'
-                            ? 'Switched to "Sir" — Male ElevenLabs voice active.'
-                            : 'Switched to "Ma\'am" — Female ElevenLabs voice active.'
+                            ? 'Switched to "Sir" — Deep Male voice active.'
+                            : 'Switched to "Ma\'am" — Female voice active.'
                         );
                       }}
                       className={`flex h-14 cursor-pointer flex-col items-center justify-center rounded-xl border px-3 transition-colors ${
@@ -399,7 +443,11 @@ export function EvoHomeSettings({
               <p className="mt-3 text-[11px] text-slate-400">
                 Active Voice ID:{' '}
                 <span className="font-mono text-cyan-200/90">
-                  {getVoiceIdForHonorific(settings.honorific)}
+                  {getActiveVoiceId(settings.honorific, settings.voiceLanguage)}
+                </span>
+                {' · '}
+                <span className="text-slate-300">
+                  {settings.voiceLanguage === 'ta' ? 'Chennai Tanglish (Rajan)' : 'English'}
                 </span>
               </p>
             </section>

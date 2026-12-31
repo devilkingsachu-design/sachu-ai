@@ -1,4 +1,4 @@
-import { getStoredHonorific } from '../config/branding';
+import { getStoredHonorific, getStoredVoiceLanguage } from '../config/branding';
 import {
   buildCallRelayActionPlan,
   buildWhatsAppVoiceNotePlan,
@@ -43,8 +43,10 @@ import {
   type CatchUpSummaryPayload,
 } from './reminders';
 import { formatHonorificLabel } from '../config/branding';
+import { loadStoredSettings, triageTodayEmails } from './aiClient';
 import type {
   ActionPlan,
+  BriefingData,
   CalendarEventItem,
   DeviceStatus,
   InstalledAppItem,
@@ -54,6 +56,9 @@ import type {
   SmsMessage,
   PendingMessageApproval,
   SelectedUnreadTarget,
+  TodayAllMessagesPayload,
+  TodayAppUsagePayload,
+  TodayEmailsPayload,
   UnreadAppGroup,
   UnwantedFileItem,
 } from '../types/assistant';
@@ -95,6 +100,8 @@ export interface AgentRouteResult {
   catchUpRequest?: CatchUpSummaryPayload;
   /** Interactive app-grouped unread message cards rendered inside the assistant reply bubble. */
   unreadAppGroups?: UnreadAppGroup[];
+  /** Structured Daily Briefing payload (today's messages, priority mails, today's app usage). */
+  briefing?: BriefingData;
   /** Optional extra context to feed into the LLM if the user asked an open-ended question referencing device data. */
   deviceContext?: string;
 }
@@ -1235,12 +1242,6 @@ async function getBrowserBatterySummary(): Promise<string> {
   }
 }
 
-const ONGUR_COORDS = {
-  lat: 12.226,
-  lon: 79.882,
-  label: 'Ongur, Tamil Nadu',
-};
-
 function weatherCodeToText(code: number): string {
   if (code === 0) return 'clear skies';
   if (code <= 2) return 'partly cloudy';
@@ -1254,15 +1255,74 @@ function weatherCodeToText(code: number): string {
   return 'variable skies';
 }
 
-async function fetchOngurWeatherSummary(): Promise<string> {
-  if (!isDeviceOnline()) return '';
+interface LiveWeatherSummary {
+  locationLabel: string;
+  tempC?: number;
+  condition?: string;
+  humidityPct?: number;
+  spokenSummary: string;
+}
+
+async function resolveCurrentGpsCoords(): Promise<{ lat: number; lng: number; area: string } | null> {
+  const bridge = typeof window !== 'undefined' ? window.AndroidBridge : undefined;
+  if (bridge?.getLiveLocationJson) {
+    try {
+      const parsed = safeParseJson<{ ok?: boolean; lat?: number; lng?: number; area?: string }>(
+        bridge.getLiveLocationJson(),
+        {}
+      );
+      if (
+        parsed.ok &&
+        typeof parsed.lat === 'number' &&
+        typeof parsed.lng === 'number' &&
+        Number.isFinite(parsed.lat) &&
+        Number.isFinite(parsed.lng) &&
+        (parsed.lat !== 0 || parsed.lng !== 0)
+      ) {
+        return {
+          lat: parsed.lat,
+          lng: parsed.lng,
+          area: parsed.area?.trim() || `${parsed.lat.toFixed(3)}, ${parsed.lng.toFixed(3)}`,
+        };
+      }
+    } catch {
+      // fallback to browser geolocation
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.geolocation) {
+    try {
+      const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, {
+          enableHighAccuracy: true,
+          timeout: 3200,
+          maximumAge: 60000,
+        });
+      });
+      return {
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        area: 'your current location',
+      };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function fetchLiveWeatherSummary(): Promise<LiveWeatherSummary | null> {
+  if (!isDeviceOnline()) return null;
   try {
+    const coords = await resolveCurrentGpsCoords();
+    if (!coords) return null;
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 3500);
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${ONGUR_COORDS.lat}&longitude=${ONGUR_COORDS.lon}&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m`;
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${coords.lat}&longitude=${coords.lng}&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m`;
     const response = await fetch(url, { signal: controller.signal });
     clearTimeout(timeoutId);
-    if (!response.ok) return '';
+    if (!response.ok) return null;
     const data = (await response.json()) as {
       current?: {
         temperature_2m?: number;
@@ -1273,54 +1333,71 @@ async function fetchOngurWeatherSummary(): Promise<string> {
     const temp = data.current?.temperature_2m;
     const humidity = data.current?.relative_humidity_2m;
     const code = data.current?.weather_code;
-    if (typeof temp !== 'number') return '';
+    if (typeof temp !== 'number') return null;
     const cond = typeof code === 'number' ? weatherCodeToText(code) : 'steady conditions';
     const humText = typeof humidity === 'number' ? `, humidity ${Math.round(humidity)} percent` : '';
-    return `In ${ONGUR_COORDS.label}: ${Math.round(temp)} degrees Celsius, ${cond}${humText}.`;
+    return {
+      locationLabel: coords.area,
+      tempC: Math.round(temp),
+      condition: cond,
+      humidityPct: typeof humidity === 'number' ? Math.round(humidity) : undefined,
+      spokenSummary: `In ${coords.area}: ${Math.round(temp)} degrees Celsius, ${cond}${humText}.`,
+    };
   } catch {
-    return '';
+    return null;
   }
 }
 
 /**
- * Generates a sharp ~15-second Ultron-style spoken status & morning briefing combining
- * current time/date, battery, charging, Wi-Fi/5G network telemetry, unread priority
- * notifications, and live weather for Ongur, Tamil Nadu.
+ * Builds both the crisp J.A.R.V.I.S. spoken briefing AND structured cards for:
+ * 1) All Today's Messages (Read + Unread) grouped by app
+ * 2) AI-triaged Priority Mails (non-spam / non-OTP)
+ * 3) Today's App Usage screen time
  */
-export async function buildDailyBriefing(): Promise<string> {
+export async function buildRichDailyBriefing(): Promise<{ summary: string; briefing: BriefingData }> {
   const bridge = typeof window !== 'undefined' ? window.AndroidBridge : undefined;
   const now = new Date();
   const hour = now.getHours();
   const label = formatHonorificLabel(getStoredHonorific());
+  const isTanglish = getStoredVoiceLanguage() === 'ta';
   const timeStr = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   const dateStr = now.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' });
-  const opening =
-    hour < 12
+  const opening = isTanglish
+    ? `${label}, உங்க Daily Briefing ready-ஆ இருக்கு.`
+    : hour < 12
       ? `Morning status, ${label}.`
       : hour < 18
         ? `Status report, ${label}.`
         : `Evening briefing, ${label}.`;
 
-  const parts: string[] = [`${opening} It is ${timeStr}, ${dateStr}.`];
+  const parts: string[] = [
+    isTanglish ? `${opening} Time இப்போ ${timeStr}, ${dateStr}.` : `${opening} It is ${timeStr}, ${dateStr}.`,
+  ];
 
-  const weatherPromise = fetchOngurWeatherSummary();
+  const weatherPromise = fetchLiveWeatherSummary();
 
-  // Battery, charging & network telemetry
-  let priorityCountFromStatus = -1;
+  // 1. Battery, charging & network telemetry
+  let batteryPct = -1;
+  let charging = false;
   if (bridge?.getDeviceStatusJson) {
     const status = safeParseJson<DeviceStatus>(bridge.getDeviceStatusJson(), {
       batteryPct: -1,
       charging: false,
     });
-    if (typeof status.unreadPriorityCount === 'number') {
-      priorityCountFromStatus = status.unreadPriorityCount;
-    }
+    batteryPct = status.batteryPct;
+    charging = Boolean(status.charging);
     const telemetryBits: string[] = [];
     if (status.batteryPct >= 0) {
-      telemetryBits.push(`Power at ${status.batteryPct} percent${status.charging ? ', charging' : ''}`);
+      telemetryBits.push(
+        isTanglish
+          ? `Battery ${status.batteryPct} percent இருக்கு${status.charging ? ', இப்போ charge ஆகுது' : ''}`
+          : `Battery at ${status.batteryPct} percent${status.charging ? ', charging' : ''}`
+      );
     }
     if (status.networkType) {
-      telemetryBits.push(`network on ${status.networkType}`);
+      telemetryBits.push(
+        isTanglish ? `Network ${status.networkType}-ல இருக்கு` : `network on ${status.networkType}`
+      );
     }
     if (telemetryBits.length > 0) {
       parts.push(`${telemetryBits.join(', ')}.`);
@@ -1330,60 +1407,153 @@ export async function buildDailyBriefing(): Promise<string> {
     if (webBattery) {
       parts.push(webBattery);
     } else {
-      parts.push(`Network ${isDeviceOnline() ? 'online' : 'offline'}.`);
-    }
-  }
-
-  // Live weather in Ongur, Tamil Nadu
-  const weather = await weatherPromise;
-  if (weather) {
-    parts.push(weather);
-  }
-
-  // Unread priority notifications
-  if (bridge?.getRecentNotifications) {
-    const items = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
-    const priorityItems = items.filter((n) => {
-      const cat = (n.category || '').toLowerCase();
-      const pkg = (n.packageName || '').toLowerCase();
-      return (
-        cat === 'msg' ||
-        cat === 'email' ||
-        cat === 'call' ||
-        pkg.includes('whatsapp') ||
-        pkg.includes('telegram') ||
-        pkg.includes('gm') ||
-        pkg.includes('messaging')
-      );
-    });
-    const count =
-      priorityCountFromStatus >= 0
-        ? priorityCountFromStatus
-        : priorityItems.length;
-    if (count > 0 && priorityItems.length > 0) {
-      const top = priorityItems[0];
       parts.push(
-        `${count} priority alert${count === 1 ? '' : 's'} waiting; latest from ${top.title || top.app} on ${top.app}.`
+        isTanglish
+          ? `Network ${isDeviceOnline() ? 'online-ஆ' : 'offline-ஆ'} இருக்கு.`
+          : `Network ${isDeviceOnline() ? 'online' : 'offline'}.`
       );
-    } else if (items.length > 0) {
-      parts.push(`${items.length} notification${items.length === 1 ? '' : 's'} queued, none critical.`);
-    } else {
-      parts.push('Zero priority alerts.');
     }
   }
 
-  // Next calendar event (kept ultra-brief for 15-second pacing)
+  // 2. Live GPS weather
+  const weather = await weatherPromise;
+  if (weather?.spokenSummary) {
+    parts.push(weather.spokenSummary);
+  }
+
+  // 3. All Today's Messages (Read & Unread)
+  const messagesPayload: TodayAllMessagesPayload = bridge?.getTodayAllMessagesJson
+    ? safeParseJson<TodayAllMessagesPayload>(bridge.getTodayAllMessagesJson(), {
+        totalReceivedToday: 0,
+        unreadNow: 0,
+        byApp: [],
+      })
+    : { totalReceivedToday: 0, unreadNow: 0, byApp: [] };
+
+  if (messagesPayload.totalReceivedToday > 0 && messagesPayload.byApp.length > 0) {
+    const topApp = messagesPayload.byApp[0];
+    const latestSenders = messagesPayload.byApp
+      .slice(0, 2)
+      .flatMap((g) => g.messages.slice(0, 2).map((m) => `${m.sender} on ${g.appLabel}`));
+    const uniqueSenders = Array.from(new Set(latestSenders)).slice(0, 3);
+    const appWord = messagesPayload.byApp.length === 1 ? 'app' : 'apps';
+    const msgWord = messagesPayload.totalReceivedToday === 1 ? 'message' : 'messages';
+    const senderClause = uniqueSenders.length > 0 ? `, including ${uniqueSenders.join(', ')}` : '';
+    parts.push(
+      isTanglish
+        ? `Today messages: மொத்தம் ${messagesPayload.totalReceivedToday} ${msgWord} ${messagesPayload.byApp.length} ${appWord}-ல வந்துருக்கு${senderClause}. Top app: ${topApp.appLabel}.`
+        : `Today's messages: ${messagesPayload.totalReceivedToday} total ${msgWord} across ${messagesPayload.byApp.length} ${appWord}${senderClause}${topApp ? ` (top app: ${topApp.appLabel})` : ''}.`
+    );
+  } else if (bridge?.getRecentNotifications) {
+    const items = safeParseJson<NotificationItem[]>(bridge.getRecentNotifications(), []);
+    const chatCount = items.filter((n) => (n.category || '').toLowerCase() === 'msg').length;
+    parts.push(
+      isTanglish
+        ? chatCount > 0
+          ? `Today messages: ${chatCount} chat notification active-ஆ இருக்கு.`
+          : 'Today messages: இன்னும் புது message எதுவும் வரல.'
+        : chatCount > 0
+          ? `Today's messages: ${chatCount} recent chat notification${chatCount === 1 ? '' : 's'} active.`
+          : 'Today’s messages: no new chat messages logged yet today.'
+    );
+  }
+
+  // 4. Today's Emails + AI Priority Triage (non-spam / non-OTP)
+  const emailsPayload: TodayEmailsPayload = bridge?.getTodayEmailsSummaryJson
+    ? safeParseJson<TodayEmailsPayload>(bridge.getTodayEmailsSummaryJson(), {
+        totalToday: 0,
+        emails: [],
+      })
+    : { totalToday: 0, emails: [] };
+
+  const currentSettings = loadStoredSettings();
+  const priorityEmails =
+    emailsPayload.emails.length > 0
+      ? await triageTodayEmails(currentSettings, emailsPayload.emails)
+      : [];
+
+  if (emailsPayload.totalToday > 0) {
+    if (priorityEmails.length > 0) {
+      const topMail = priorityEmails[0];
+      parts.push(
+        isTanglish
+          ? `Priority mails: இன்னைக்கு வந்த ${emailsPayload.totalToday} mail-ல ${priorityEmails.length} important mail இருக்கு — main-ஆ ${topMail.sender} கிட்ட இருந்து "${topMail.subject}".`
+          : `Priority mails: ${priorityEmails.length} important out of ${emailsPayload.totalToday} email${emailsPayload.totalToday === 1 ? '' : 's'} today — highlight from ${topMail.sender}: "${topMail.subject}".`
+      );
+    } else {
+      parts.push(
+        isTanglish
+          ? `Priority mails: இன்னைக்கு ${emailsPayload.totalToday} mail வந்துச்சு, ஆனா important mail எதுவும் இல்ல (ellame promo/alert தான்).`
+          : `Priority mails: 0 important out of ${emailsPayload.totalToday} email${emailsPayload.totalToday === 1 ? '' : 's'} today (only promotional or automated alerts filtered out).`
+      );
+    }
+  } else {
+    parts.push(isTanglish ? 'Priority mails: இன்னைக்கு இன்னும் mail எதுவும் வரல.' : 'Priority mails: no emails logged today.');
+  }
+
+  // 5. Today's App Usage screen time
+  const appUsagePayload: TodayAppUsagePayload = bridge?.getTodayAppUsageJson
+    ? safeParseJson<TodayAppUsagePayload>(bridge.getTodayAppUsageJson(), {
+        permissionRequired: false,
+        totalMinutes: 0,
+        apps: [],
+      })
+    : { permissionRequired: false, totalMinutes: 0, apps: [] };
+
+  if (appUsagePayload.permissionRequired) {
+    parts.push(
+      isTanglish
+        ? 'App usage பாக்க Usage Access permission தேவைப்படுது.'
+        : 'App usage: Usage Access permission is needed to read today’s screen time.'
+    );
+  } else if (appUsagePayload.apps.length > 0) {
+    const topApp = appUsagePayload.apps[0];
+    parts.push(
+      isTanglish
+        ? `Top app usage: இன்னைக்கு மொத்த screen time ${appUsagePayload.totalFormatted || `${appUsagePayload.totalMinutes}m`}, அதிகமா ${topApp.appLabel} (${topApp.formatted}) use பண்ணிருக்கீங்க.`
+        : `Today's screen time totals ${appUsagePayload.totalFormatted || `${appUsagePayload.totalMinutes}m`}, led by ${topApp.appLabel} at ${topApp.formatted}.`
+    );
+  }
+
+  // 6. Next calendar event
   if (bridge?.getUpcomingEventsJson) {
     const events = safeParseJson<CalendarEventItem[]>(bridge.getUpcomingEventsJson(1), []);
     if (events.length > 0) {
       const ev = events[0];
       const evTime = new Date(ev.start).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-      parts.push(`Next up: ${ev.title} at ${evTime}.`);
+      parts.push(
+        isTanglish
+          ? `அடுத்து calendar-ல: ${ev.title} (${evTime}).`
+          : `Next up on calendar: ${ev.title} at ${evTime}.`
+      );
     }
   }
 
-  parts.push('All systems nominal.');
-  return parts.join(' ');
+  parts.push(isTanglish ? 'எல்லா systems-உம் ready-ஆ இருக்கு.' : 'All systems nominal.');
+
+  const briefing: BriefingData = {
+    batteryPct: batteryPct >= 0 ? batteryPct : undefined,
+    charging: batteryPct >= 0 ? charging : undefined,
+    locationArea: weather?.locationLabel,
+    weatherSummary: weather?.spokenSummary,
+    messages: messagesPayload,
+    priorityEmails,
+    totalEmailsToday: emailsPayload.totalToday,
+    usage: appUsagePayload,
+  };
+
+  return {
+    summary: parts.join(' '),
+    briefing,
+  };
+}
+
+/**
+ * Generates a sharp Ultron/J.A.R.V.I.S. spoken status & morning briefing.
+ */
+export async function buildDailyBriefing(): Promise<string> {
+  const { summary } = await buildRichDailyBriefing();
+  return summary;
 }
 
 /**
@@ -2197,11 +2367,12 @@ export async function routeAutonomousCommand(
     lower.includes('status report') ||
     lower === 'brief me' ||
     lower === 'briefing' ||
+    lower.includes('give me my daily briefing') ||
     lower.includes('briefing sollunga') ||
     lower.includes('briefing sollu')
   ) {
-    const reply = await buildDailyBriefing();
-    return { handled: true, reply };
+    const { summary, briefing } = await buildRichDailyBriefing();
+    return { handled: true, reply: summary, briefing };
   }
 
   // 1b. Battery level & device status query (English + Tamil/Tanglish)
@@ -3041,6 +3212,25 @@ export function parseBusDiscoveryIntent(rawInput: string): { origin: string; des
     if (origin && destination) {
       return { origin, destination };
     }
+  }
+
+  // Pattern 5: Destination-only "find bus to Y" / "bus to Y"
+  const matchToOnly = cleaned.match(
+    /^(?:find|search|show|get|book|check|view|need|want)?\s*(?:me\s+)?(?:a\s+)?bus(?:es)?\s+(?:to|for)\s+(.+)$/i
+  );
+  if (matchToOnly?.[1]) {
+    const destination = cleanStopName(matchToOnly[1]);
+    if (destination) {
+      return { origin: '', destination };
+    }
+  }
+
+  // Pattern 6: Generic "find bus" / "book bus" / "bus"
+  if (
+    /^(?:find|search|show|get|book|check|view|need|want)\s+(?:me\s+)?(?:a\s+)?bus(?:es)?$/i.test(cleaned) ||
+    /^bus(?:es)?$/i.test(cleaned)
+  ) {
+    return { origin: '', destination: '' };
   }
 
   return null;

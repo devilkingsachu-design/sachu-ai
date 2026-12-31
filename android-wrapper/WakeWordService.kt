@@ -242,7 +242,13 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
                     } else if (pct <= 20 && !isCharging && !alreadyAlerted) {
                         prefs.edit().putBoolean(KEY_LOW_BATTERY_ALERTED, true).apply()
                         Log.i(TAG, "Battery low ($pct%) — triggering polite voice alert once per cycle.")
-                        speakPoliteAlert(LOW_BATTERY_MESSAGE)
+                        val honorific = AndroidBridge.getActiveHonorificLabel(this@WakeWordService)
+                        val alertMsg = if (AndroidBridge.isTamilTanglishMode(this@WakeWordService)) {
+                            "$honorific, உங்க mobile battery $pct percent-ஆ கம்மியா இருக்கு. Please charger plug பண்ணுங்க $honorific."
+                        } else {
+                            LOW_BATTERY_MESSAGE
+                        }
+                        speakPoliteAlert(alertMsg)
                     }
                 }
             }
@@ -271,6 +277,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         startAsForeground()
         acquireCpuWakeLock()
         initTtsIfNeeded()
+        BatteryStatusReceiver.warmUpTts(this)
         registerBatteryReceiver()
         registerCallStateListener()
     }
@@ -566,6 +573,17 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
 
     private fun speakPoliteAlert(text: String) {
         if (!canSpeakPoliteAlert()) return
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val elevenKey = prefs.getString(AndroidBridge.KEY_ELEVENLABS_API_KEY, "").orEmpty().trim()
+        if (elevenKey.isNotEmpty() && AndroidBridge.checkNetworkAvailable(this)) {
+            AndroidBridge.speakOrSynthesizeWithSachuVoice(
+                context = this,
+                text = text,
+                isCallRejection = false,
+                audioUsage = AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
+            )
+            return
+        }
         mainHandler.post {
             if (!canSpeakPoliteAlert()) return@post
             if (!ttsReady || tts == null) {
@@ -581,6 +599,18 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         val engine = tts ?: return
         if (!canSpeakPoliteAlert()) return
         try {
+            if (AndroidBridge.isTamilTanglishMode(this)) {
+                val tamilVoice = engine.voices.orEmpty().firstOrNull {
+                    it.locale?.language.equals("ta", ignoreCase = true) && !it.isNetworkConnectionRequired
+                }
+                if (tamilVoice != null) {
+                    engine.voice = tamilVoice
+                } else {
+                    engine.language = Locale("ta", "IN")
+                }
+                engine.setPitch(0.85f)
+                engine.setSpeechRate(0.95f)
+            }
             val id = "sachu_alert_${System.currentTimeMillis()}"
             engine.speak(text, TextToSpeech.QUEUE_ADD, null, id)
         } catch (e: Exception) {
@@ -828,7 +858,10 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE,
+                    if (AndroidBridge.isTamilTanglishMode(this@WakeWordService)) "ta-IN" else "en-IN"
+                )
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
                 if (preferOffline) {
                     putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)

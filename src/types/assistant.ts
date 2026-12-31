@@ -4,6 +4,8 @@ export type GeminiModelId = 'gemini-3-flash' | 'gemini-3.5-flash-lite' | 'gemini
 
 export type UserHonorific = 'sir' | "ma'am";
 
+export type VoiceLanguage = 'en' | 'ta';
+
 export type RoutineMode = 'normal' | 'gaming' | 'sleep' | 'focus';
 
 export type AssistantStatus =
@@ -71,7 +73,8 @@ export interface FoodCardItem {
   dish: string;
   priceInr: number;
   distanceKm: number;
-  rating: string;
+  area?: string;
+  rating?: string;
 }
 
 export interface BusCardItem {
@@ -107,6 +110,74 @@ export interface DiscoveryPayload {
   busMode?: 'private' | 'government';
 }
 
+export interface TodayMessageEntry {
+  sender: string;
+  text: string;
+  time: string;
+  timestamp?: number;
+}
+
+export interface TodayMessageAppGroup {
+  appLabel: string;
+  packageName?: string;
+  totalToday: number;
+  messages: TodayMessageEntry[];
+}
+
+export interface TodayAllMessagesPayload {
+  totalReceivedToday: number;
+  unreadNow: number;
+  byApp: TodayMessageAppGroup[];
+}
+
+export interface TodayEmailItem {
+  appLabel: string;
+  packageName?: string;
+  sender: string;
+  subject: string;
+  snippet?: string;
+  time: string;
+  timestamp?: number;
+}
+
+export interface PriorityEmailItem {
+  sender: string;
+  subject: string;
+  time: string;
+  appLabel?: string;
+  reason?: string;
+}
+
+export interface TodayEmailsPayload {
+  totalToday: number;
+  emails: TodayEmailItem[];
+}
+
+export interface AppUsageItem {
+  appLabel: string;
+  packageName?: string;
+  minutes: number;
+  formatted: string;
+}
+
+export interface TodayAppUsagePayload {
+  permissionRequired: boolean;
+  totalMinutes: number;
+  totalFormatted?: string;
+  apps: AppUsageItem[];
+}
+
+export interface BriefingData {
+  batteryPct?: number;
+  charging?: boolean;
+  locationArea?: string;
+  weatherSummary?: string;
+  messages: TodayAllMessagesPayload;
+  totalEmailsToday: number;
+  priorityEmails: PriorityEmailItem[];
+  usage: TodayAppUsagePayload;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'assistant' | 'user';
@@ -118,6 +189,7 @@ export interface ChatMessage {
   referenceImages?: ReferenceImage[];
   quiz?: QuizSessionData;
   discovery?: DiscoveryPayload;
+  briefing?: BriefingData;
 }
 
 export interface StoredSettings {
@@ -130,6 +202,7 @@ export interface StoredSettings {
   whisperNotificationsEnabled: boolean;
   wallpaperFitnessHudEnabled: boolean;
   honorific: UserHonorific;
+  voiceLanguage: VoiceLanguage;
   secretDialCode: string;
 }
 
@@ -414,6 +487,11 @@ export interface AndroidBridgeAPI {
   // Communication, contacts & calendar
   getRecentNotifications?: () => string;
   getUnreadMessagesByAppJson?: () => string;
+  getTodayAllMessagesJson?: () => string;
+  getTodayEmailsSummaryJson?: () => string;
+  getTodayAppUsageJson?: () => string;
+  openUsageAccessSettings?: () => void;
+  requestCameraPermission?: () => boolean;
   replyToNotification?: (key: string, text: string) => string;
   replyToSpecificNotification?: (notifId: string, sender: string, replyText: string) => string;
   getLastIncomingNotificationJson?: () => string;
@@ -470,6 +548,8 @@ export interface AndroidBridgeAPI {
 
   // Native Android TextToSpeech & ElevenLabs voice config sync
   setHonorific?: (honorific: string) => void;
+  setVoiceLanguage?: (lang: string) => void;
+  syncElevenLabsApiKey?: (apiKey: string) => void;
   syncVoiceConfig?: (apiKey: string, voiceId: string, honorific: string) => void;
   syncGeminiApiKey?: (apiKey: string) => void;
   openExternalUrl?: (url: string) => void;

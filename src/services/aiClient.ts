@@ -3,10 +3,12 @@ import {
   DEFAULT_GEMINI_MODEL,
   OPENROUTER_DEFAULT_MODEL,
   STORAGE_KEYS,
+  TANGLISH_SYSTEM_INSTRUCTION,
   buildSystemPrompt,
   formatHonorificLabel,
+  getActiveVoiceId,
   getStoredHonorific,
-  getVoiceIdForHonorific,
+  getStoredVoiceLanguage,
 } from '../config/branding';
 import { formatMemoryVaultForSystemPrompt } from './memoryVault';
 import type {
@@ -14,12 +16,15 @@ import type {
   ChatAttachment,
   ChatMessage,
   GeminiModelId,
+  PriorityEmailItem,
   QuizQuestion,
   QuizSessionData,
   ReferenceImage,
   StoredSettings,
+  TodayEmailItem,
   UserHonorific,
   VisionScanMode,
+  VoiceLanguage,
 } from '../types/assistant';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
@@ -97,13 +102,25 @@ function getEnvGeminiApiKey(): string {
   return '';
 }
 
-export function syncCurrentVoiceConfig(settings: Pick<StoredSettings, 'elevenLabsApiKey' | 'honorific'>): void {
+export function syncCurrentVoiceConfig(
+  settings: Pick<StoredSettings, 'elevenLabsApiKey' | 'honorific'> & {
+    voiceLanguage?: VoiceLanguage;
+  }
+): void {
   try {
     const apiKey = (settings.elevenLabsApiKey ?? '').trim();
     const honorific = settings.honorific === "ma'am" ? "ma'am" : 'sir';
-    const voiceId = getVoiceIdForHonorific(honorific);
+    const voiceLanguage: VoiceLanguage =
+      settings.voiceLanguage === 'ta'
+        ? 'ta'
+        : settings.voiceLanguage === 'en'
+          ? 'en'
+          : getStoredVoiceLanguage();
+    const voiceId = getActiveVoiceId(honorific, voiceLanguage);
     const label = formatHonorificLabel(honorific);
     window.AndroidBridge?.setHonorific?.(label);
+    window.AndroidBridge?.setVoiceLanguage?.(voiceLanguage);
+    window.AndroidBridge?.syncElevenLabsApiKey?.(apiKey);
     window.AndroidBridge?.syncVoiceConfig?.(apiKey, voiceId, label);
     const geminiKey =
       getEnvGeminiApiKey() ||
@@ -160,6 +177,7 @@ export function loadStoredSettings(): StoredSettings {
       : storedFitnessHud !== 'false';
 
   const honorific: UserHonorific = getStoredHonorific();
+  const voiceLanguage: VoiceLanguage = getStoredVoiceLanguage();
 
   const nativeSecretCode = window.AndroidBridge?.getSecretDialCode?.()?.trim() ?? '';
   const storedSecretCode = (localStorage.getItem(STORAGE_KEYS.SECRET_DIAL_CODE) ?? '').trim();
@@ -175,6 +193,7 @@ export function loadStoredSettings(): StoredSettings {
     whisperNotificationsEnabled,
     wallpaperFitnessHudEnabled,
     honorific,
+    voiceLanguage,
     secretDialCode,
   };
 }
@@ -230,6 +249,9 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
   if (next.honorific !== undefined) {
     localStorage.setItem(STORAGE_KEYS.USER_HONORIFIC, next.honorific);
   }
+  if (next.voiceLanguage !== undefined) {
+    localStorage.setItem(STORAGE_KEYS.VOICE_LANGUAGE, next.voiceLanguage);
+  }
   if (next.secretDialCode !== undefined) {
     const cleaned = next.secretDialCode.replace(/[^0-9*#]/g, '').trim();
     const finalCode = cleaned || '77777';
@@ -240,13 +262,19 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
       // ignore outside APK
     }
   }
-  if (next.elevenLabsApiKey !== undefined || next.honorific !== undefined) {
+  if (
+    next.elevenLabsApiKey !== undefined ||
+    next.honorific !== undefined ||
+    next.voiceLanguage !== undefined
+  ) {
     const apiKey =
       next.elevenLabsApiKey !== undefined
         ? next.elevenLabsApiKey.trim()
         : (localStorage.getItem(STORAGE_KEYS.ELEVENLABS_API_KEY) ?? '').trim();
     const honorific = next.honorific !== undefined ? next.honorific : getStoredHonorific();
-    syncCurrentVoiceConfig({ elevenLabsApiKey: apiKey, honorific });
+    const voiceLanguage =
+      next.voiceLanguage !== undefined ? next.voiceLanguage : getStoredVoiceLanguage();
+    syncCurrentVoiceConfig({ elevenLabsApiKey: apiKey, honorific, voiceLanguage });
   }
 }
 
@@ -254,7 +282,11 @@ export function clearStoredKeys(): void {
   localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
   localStorage.removeItem(STORAGE_KEYS.OPENROUTER_API_KEY);
   localStorage.removeItem(STORAGE_KEYS.ELEVENLABS_API_KEY);
-  syncCurrentVoiceConfig({ elevenLabsApiKey: '', honorific: getStoredHonorific() });
+  syncCurrentVoiceConfig({
+    elevenLabsApiKey: '',
+    honorific: getStoredHonorific(),
+    voiceLanguage: getStoredVoiceLanguage(),
+  });
 }
 
 function parseDataUrl(dataUrl: string): { mimeType: string; base64: string } | null {
@@ -400,7 +432,8 @@ async function postGeminiJson(
 async function postGeminiWithFallback(
   apiKey: string,
   preferredModel: string,
-  payload: unknown
+  payload: unknown,
+  customChain?: readonly string[]
 ): Promise<{
   ok: boolean;
   status: number;
@@ -410,7 +443,7 @@ async function postGeminiWithFallback(
   allBusy?: boolean;
 }> {
   const models: string[] = [];
-  for (const m of [preferredModel, ...GEMINI_FALLBACK_MODELS]) {
+  for (const m of customChain ?? [preferredModel, ...GEMINI_FALLBACK_MODELS]) {
     if (m && !models.includes(m)) models.push(m);
   }
 
@@ -626,12 +659,18 @@ export async function sendAssistantMessage({
     });
     contents.push({ role: 'user', parts: userParts });
 
-    const systemPrompt = `${buildSystemPrompt(settings.honorific)}${STUDY_EXPLANATION_INSTRUCTION}${formatMemoryVaultForSystemPrompt()}`;
+    const userOnlyPrompt = prompt.split('\n\n[Live device context]')[0] ?? prompt;
+    const examSpec = detectExamAnswerSpec(userOnlyPrompt);
+    const examInstruction = examSpec ? buildExamAnswerInstruction(examSpec) : '';
+    const systemPrompt = `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}${examInstruction}${formatMemoryVaultForSystemPrompt()}`;
     const res = await postGeminiWithFallback(apiKey, settings.geminiModel, {
       system_instruction: {
         parts: [{ text: systemPrompt }],
       },
       contents,
+      generationConfig: {
+        maxOutputTokens: 8192,
+      },
     });
 
     if (!res.ok) {
@@ -660,13 +699,17 @@ export async function sendAssistantMessage({
     throw new Error('No OpenRouter API key saved. Open Settings to configure your key.');
   }
 
+  const userOnlyPrompt = prompt.split('\n\n[Live device context]')[0] ?? prompt;
+  const examSpec = detectExamAnswerSpec(userOnlyPrompt);
+  const examInstruction = examSpec ? buildExamAnswerInstruction(examSpec) : '';
+
   const messages: Array<{
     role: 'system' | 'user' | 'assistant';
     content: string | Array<{ type: string; text?: string; image_url?: { url: string } }>;
   }> = [
     {
       role: 'system',
-      content: `${buildSystemPrompt(settings.honorific)}${STUDY_EXPLANATION_INSTRUCTION}${formatMemoryVaultForSystemPrompt()}`,
+      content: `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}${examInstruction}${formatMemoryVaultForSystemPrompt()}`,
     },
   ];
 
@@ -714,6 +757,7 @@ export async function sendAssistantMessage({
     body: JSON.stringify({
       model: OPENROUTER_DEFAULT_MODEL,
       messages,
+      ...(examSpec ? { max_tokens: 8192 } : {}),
     }),
   });
 
@@ -831,6 +875,86 @@ export async function callJsonPlanner({
   return text;
 }
 
+export interface ExamAnswerSpec {
+  mode: 'essay' | 'long' | 'short';
+  pageCount: 5 | 3 | 2;
+  cleanTopic: string;
+}
+
+export function cleanAcademicTopic(rawInput: string): string {
+  const stripped = rawInput
+    .trim()
+    .replace(/^(?:hey\s+)?sachu[,:\s]+/i, '')
+    .replace(/^(?:please|can\s+you|could\s+you|would\s+you)\s+/i, '')
+    .replace(
+      /^(?:write|give(?:\s+me)?|prepare|generate|explain|describe|discuss|make)\s+(?:an?\s+|the\s+)?/i,
+      ''
+    )
+    .replace(
+      /\b(?:full\s+essay|essay|long\s+answer|long\s+note|long\s+question|short\s+answer|short\s+note|short\s+question|question|notes?|summary|answer)\b/gi,
+      ' '
+    )
+    .replace(/\b(?:for\s+mbbs|for\s+university(?:\s+exam)?|for\s+exam|mbbs|university\s+exam|with\s+diagrams?|and\s+diagrams?|in\s+detail|please|thank\s*you)\b/gi, ' ')
+    .replace(/^(?:on|about|of|regarding|for|the)\s+/i, '')
+    .replace(/[?.!,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return stripped || rawInput.trim().slice(0, 80);
+}
+
+export function detectExamAnswerSpec(rawInput: string): ExamAnswerSpec | null {
+  const cleaned = rawInput.trim();
+  if (!cleaned) return null;
+
+  let mode: ExamAnswerSpec['mode'] | null = null;
+  let pageCount: ExamAnswerSpec['pageCount'] = 2;
+
+  if (/\b(?:full\s+)?essay\b/i.test(cleaned)) {
+    mode = 'essay';
+    pageCount = 5;
+  } else if (/\b(?:long\s+answer|long\s+note|long\s+question)\b/i.test(cleaned)) {
+    mode = 'long';
+    pageCount = 3;
+  } else if (/\b(?:short\s+answer|short\s+note|short\s+question)\b/i.test(cleaned)) {
+    mode = 'short';
+    pageCount = 2;
+  }
+
+  if (!mode) return null;
+  return {
+    mode,
+    pageCount,
+    cleanTopic: cleanAcademicTopic(cleaned),
+  };
+}
+
+export function buildExamAnswerInstruction(spec: ExamAnswerSpec): string {
+  const structureHint =
+    spec.pageCount === 5
+      ? `- Page 1 (title: "Definition, Introduction & Formation/Roots"): Clear university-standard definition, overview, embryological/anatomical origin, roots/formation, and introductory context.
+- Page 2 (title: "Gross Anatomy, Course & Relations"): Detailed anatomical course, anatomical boundaries, relations, key landmarks, and structural organization.
+- Page 3 (title: "Branches, Distribution & Pathway"): Complete branches/distribution/mechanism with bulleted breakdown AND at least ONE valid \`\`\`mermaid\`\`\` flowchart (\`flowchart TD\`) tracing the full pathway (e.g., roots -> trunks -> divisions -> cords -> branches, or physiological cycle).
+- Page 4 (title: "Clinical Correlations & Applied Anatomy"): High-yield clinical correlations, nerve/organ injuries (such as Erb's palsy and Klumpke's palsy or hallmark lesions/conditions relevant to ${spec.cleanTopic}), signs/symptoms, and diagnostic/management highlights.
+- Page 5 (title: "Summary Table & High-Yield Revision"): A comprehensive Markdown comparison/summary table plus high-yield exam viva bullet points.`
+      : spec.pageCount === 3
+        ? `- Page 1 (title: "Definition, Introduction & Gross Anatomy"): Clear university-exam definition, origin/formation, gross anatomy, and important relations.
+- Page 2 (title: "Branches, Mechanism & Pathway Flowchart"): Distribution, mechanism, and at least ONE valid \`\`\`mermaid\`\`\` flowchart (\`flowchart TD\`) illustrating the key pathway or physiological cycle.
+- Page 3 (title: "Clinical Correlations & Summary Table"): Applied anatomy/clinical correlations (relevant lesions or syndromes) plus a clean Markdown summary table.`
+        : `- Page 1 (title: "Definition, Key Anatomy & Pathway Flowchart"): Concise definition, core structural/physiological points, and ONE valid \`\`\`mermaid\`\`\` flowchart (\`flowchart TD\`) showing the key pathway or cycle.
+- Page 2 (title: "Clinical Correlations & Summary Table"): Key applied anatomy/clinical correlations plus a concise Markdown summary table.`;
+
+  return `
+
+### Multi-Page University / MBBS Exam Format (CRITICAL)
+You MUST write a complete, exam-ready ${spec.pageCount}-page ${spec.mode === 'essay' ? 'Full Essay' : spec.mode === 'long' ? 'Long Answer' : 'Short Answer'} about "${spec.cleanTopic}".
+Wrap EACH page strictly inside \`<EXAM_PAGE page="N" title="Page Title"> ... </EXAM_PAGE>\` tags from \`page="1"\` through \`page="${spec.pageCount}"\`.
+Do NOT skip any page and do NOT truncate mid-page. Output ALL ${spec.pageCount} \`<EXAM_PAGE>\` blocks cleanly:
+${structureHint}
+- Inside every page, use clear Markdown headings (\`##\`, \`###\`), bulleted key points, and **bold key anatomical/clinical terms**.
+- Include at least ONE valid \`\`\`mermaid\`\`\` flowchart block using simple alphanumeric node IDs and short quoted labels (no HTML tags inside Mermaid blocks).`;
+}
+
 export const STUDY_EXPLANATION_INSTRUCTION = `
 
 ### Structured Explanations, Diagrams & Visual Aids
@@ -891,13 +1015,10 @@ interface WikimediaQueryResponse {
   };
 }
 
-export async function searchWikimediaReferenceImages(query: string): Promise<ReferenceImage[]> {
-  const cleanQuery = query.trim();
-  if (!cleanQuery) return [];
+const ALLOWED_DIAGRAM_MIMES = new Set(['image/jpeg', 'image/png', 'image/svg+xml']);
 
-  const endpoint = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
-    cleanQuery
-  )}&gsrlimit=6&prop=imageinfo&iiprop=url|mime&iiurlwidth=800&format=json&origin=*`;
+async function queryWikimediaCommons(gsrsearchExpr: string, cleanLabel: string): Promise<ReferenceImage[]> {
+  const endpoint = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${gsrsearchExpr}&gsrlimit=6&prop=imageinfo&iiprop=url|mime&iiurlwidth=800&format=json&origin=*`;
 
   try {
     const controller = new AbortController();
@@ -914,28 +1035,66 @@ export async function searchWikimediaReferenceImages(query: string): Promise<Ref
       const info = page.imageinfo?.[0];
       if (!info) continue;
       const mime = (info.mime ?? '').toLowerCase();
-      if (mime && !mime.startsWith('image/')) continue;
+      if (!ALLOWED_DIAGRAM_MIMES.has(mime)) continue;
       const thumbnailUrl = info.thumburl || info.url;
       const fullUrl = info.url || info.thumburl;
       if (!thumbnailUrl || !fullUrl) continue;
-      const title = (page.title ?? cleanQuery)
+      const title = (page.title ?? cleanLabel)
         .replace(/^File:/i, '')
         .replace(/\.[a-zA-Z0-9]{2,5}$/, '')
         .replace(/_/g, ' ')
         .trim();
       results.push({
-        title: title || cleanQuery,
+        title: title || cleanLabel,
         thumbnailUrl,
         fullUrl,
         pageUrl: info.descriptionurl,
       });
-      if (results.length >= 3) break;
     }
 
     return results;
   } catch {
     return [];
   }
+}
+
+export async function fetchMedicalDiagrams(topic: string): Promise<ReferenceImage[]> {
+  const cleanMedicalTopic = cleanAcademicTopic(topic)
+    .replace(/\b(?:diagram|diagrams|labeled|labelled|labelled\s+diagram|medical|anatomy\s+of|physiology\s+of)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanMedicalTopic) return [];
+
+  const primaryResults = await queryWikimediaCommons(
+    `filetype:bitmap+${encodeURIComponent(`${cleanMedicalTopic} diagram`)}`,
+    cleanMedicalTopic
+  );
+
+  if (primaryResults.length >= 2) {
+    return primaryResults.slice(0, 3);
+  }
+
+  const fallbackResults = await queryWikimediaCommons(
+    encodeURIComponent(cleanMedicalTopic),
+    cleanMedicalTopic
+  );
+
+  const seen = new Set<string>();
+  const combined: ReferenceImage[] = [];
+  for (const item of [...primaryResults, ...fallbackResults]) {
+    const key = item.fullUrl || item.thumbnailUrl;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    combined.push(item);
+    if (combined.length >= 3) break;
+  }
+  return combined;
+}
+
+export async function searchWikimediaReferenceImages(query: string): Promise<ReferenceImage[]> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return [];
+  return fetchMedicalDiagrams(cleanQuery);
 }
 
 export interface VisionScanParams {
@@ -988,7 +1147,7 @@ export async function analyzeVisionScan({
     if (!apiKey) {
       throw new Error('No Google Gemini API key saved. Open Settings to configure your key.');
     }
-    const systemPrompt = `${buildSystemPrompt(settings.honorific)}${STUDY_EXPLANATION_INSTRUCTION}`;
+    const systemPrompt = `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}`;
     const res = await postGeminiWithFallback(apiKey, 'gemini-3-flash', {
       system_instruction: { parts: [{ text: systemPrompt }] },
       contents: [
@@ -1038,7 +1197,7 @@ export async function analyzeVisionScan({
     body: JSON.stringify({
       model: OPENROUTER_DEFAULT_MODEL,
       messages: [
-        { role: 'system', content: `${buildSystemPrompt(settings.honorific)}${STUDY_EXPLANATION_INSTRUCTION}` },
+        { role: 'system', content: `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}` },
         {
           role: 'user',
           content: [
@@ -1066,32 +1225,27 @@ export interface GenerateQuizParams {
   sourceContext?: string;
 }
 
-const QUIZ_JSON_SCHEMA: Record<string, unknown> = {
-  type: 'OBJECT',
-  properties: {
-    topic: { type: 'STRING' },
-    questions: {
-      type: 'ARRAY',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          question: { type: 'STRING' },
-          options: {
-            type: 'ARRAY',
-            items: { type: 'STRING' },
-          },
-          correctIndex: { type: 'INTEGER' },
-          explanation: { type: 'STRING' },
-        },
-        required: ['question', 'options', 'correctIndex', 'explanation'],
+const QUIZ_ARRAY_SCHEMA: Record<string, unknown> = {
+  type: 'ARRAY',
+  items: {
+    type: 'OBJECT',
+    properties: {
+      question: { type: 'STRING' },
+      options: {
+        type: 'ARRAY',
+        items: { type: 'STRING' },
       },
+      correctIndex: { type: 'INTEGER' },
+      explanation: { type: 'STRING' },
     },
+    required: ['question', 'options', 'correctIndex', 'explanation'],
   },
-  required: ['topic', 'questions'],
 };
 
 /**
- * Generates 5 crisp multiple-choice questions for Interactive Voice & Tap Quiz Mode.
+ * Generates 5 high-yield MCQs strictly locked to the provided answer/topic via
+ * gemini-2.5-flash (fallback gemini-2.5-flash-lite) with responseMimeType: "application/json"
+ * and zero googleSearch tools so JSON never breaks. Never falls back to unrelated trivia.
  */
 export async function generateQuizQuestions({
   settings,
@@ -1099,26 +1253,98 @@ export async function generateQuizQuestions({
   sourceContext,
 }: GenerateQuizParams): Promise<QuizSessionData> {
   const cleanTopic = topic.trim() || 'Key Concepts Review';
-  const contextBlock = sourceContext
-    ? `\n\nUse this exact study material as the primary source for the quiz:\n${sourceContext.slice(0, 6000)}`
-    : '';
+  const trimmedSource = sourceContext?.trim() ?? '';
+
+  const tanglishQuizRule =
+    settings.voiceLanguage === 'ta'
+      ? ` ${TANGLISH_SYSTEM_INSTRUCTION} Write the questions, options, and explanations in natural everyday Chennai Tanglish (keep medical/technical English terms in English and Tamil connectors/verbs in natural Tamil script).`
+      : '';
 
   const systemPrompt =
-    'You are an expert quiz master. Return valid JSON ONLY matching the requested schema. ' +
-    'Generate EXACTLY 5 crisp, fair, conceptually varied multiple-choice questions. ' +
-    'Each question MUST have EXACTLY 4 concise answer options (no "A)" or "B." prefixes inside the option text). ' +
-    'correctIndex MUST be an integer 0, 1, 2, or 3 pointing to the single correct option. ' +
-    'explanation MUST be a single crisp spoken-friendly sentence (max 28 words). ' +
-    'Vary correctIndex across the 5 questions so the answer is not always the same letter.';
+    `Generate 5 high-yield MBBS/university exam MCQs based STRICTLY and EXCLUSIVELY on the provided text about ${cleanTopic}. ` +
+    `Every single question, option, and explanation must come from ${cleanTopic}. ` +
+    `Return ONLY a valid JSON array of 5 objects with this exact shape: [{ "question": "...", "options": ["A", "B", "C", "D"], "correctIndex": 0, "explanation": "..." }]. ` +
+    'Each question MUST have EXACTLY 4 concise answer options (do NOT prefix options with "A)" or "B."). ' +
+    'correctIndex MUST be an integer 0, 1, 2, or 3 pointing to the single correct option, varied across the 5 questions. ' +
+    'explanation MUST be 1 crisp spoken-friendly sentence (max 30 words).' +
+    tanglishQuizRule;
 
-  const userPrompt = `Create a 5-question multiple-choice quiz on: "${cleanTopic}".${contextBlock}`;
+  const userPrompt = trimmedSource
+    ? `Topic Title: ${cleanTopic}\n\nProvided Answer Text (generate ALL 5 MCQs strictly from this text ONLY):\n${trimmedSource.slice(0, 18000)}`
+    : `Topic Title: ${cleanTopic}\n\nGenerate 5 high-yield MBBS/university exam MCQs strictly focused on: ${cleanTopic}.`;
 
-  const rawJson = await callJsonPlanner({
-    settings,
-    systemPrompt,
-    userPrompt,
-    responseSchema: QUIZ_JSON_SCHEMA,
-  });
+  const activeProvider: AIProvider =
+    settings.provider === 'openrouter' && settings.openRouterKey
+      ? 'openrouter'
+      : settings.geminiKey
+        ? 'gemini'
+        : settings.openRouterKey
+          ? 'openrouter'
+          : settings.provider;
+
+  let rawJson = '';
+  if (activeProvider === 'gemini') {
+    const apiKey = settings.geminiKey.trim();
+    if (!apiKey) {
+      throw new Error('No Google Gemini API key saved. Open Settings to configure your key.');
+    }
+    const res = await postGeminiWithFallback(
+      apiKey,
+      'gemini-2.5-flash',
+      {
+        system_instruction: {
+          parts: [{ text: systemPrompt }],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: userPrompt }],
+          },
+        ],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          responseSchema: QUIZ_ARRAY_SCHEMA,
+          temperature: 0.15,
+        },
+      },
+      ['gemini-2.5-flash', 'gemini-2.5-flash-lite']
+    );
+
+    if (!res.ok) {
+      const msg = res.errorMessage ?? `Gemini quiz returned HTTP ${res.status}.`;
+      if (res.allBusy) {
+        throw new AllGeminiModelsBusyError(msg);
+      }
+      throw new Error(msg);
+    }
+    rawJson = extractGeminiText(res.data);
+  } else {
+    const openRouterKey = settings.openRouterKey.trim();
+    if (!openRouterKey) {
+      throw new Error('No API key configured for Quiz Mode.');
+    }
+    const response = await fetch(OPENROUTER_API_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${openRouterKey}`,
+        'Content-Type': 'application/json',
+        'X-Title': BRANDING.APP_NAME,
+      },
+      body: JSON.stringify({
+        model: OPENROUTER_DEFAULT_MODEL,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: 0.15,
+      }),
+    });
+    const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
+    if (!response.ok) {
+      throw new Error(data?.error?.message || `OpenRouter quiz returned HTTP ${response.status}.`);
+    }
+    rawJson = (data.choices?.[0]?.message?.content ?? '').trim();
+  }
 
   const stripped = rawJson
     .trim()
@@ -1126,14 +1352,29 @@ export async function generateQuizQuestions({
     .replace(/\s*```$/, '')
     .trim();
 
-  let parsed: { topic?: unknown; questions?: unknown[] };
+  let parsedRaw: unknown;
   try {
-    parsed = JSON.parse(stripped) as { topic?: unknown; questions?: unknown[] };
+    parsedRaw = JSON.parse(stripped);
   } catch {
-    throw new Error('Could not parse quiz questions from the AI response.');
+    const firstBracket = stripped.indexOf('[');
+    const lastBracket = stripped.lastIndexOf(']');
+    if (firstBracket !== -1 && lastBracket > firstBracket) {
+      try {
+        parsedRaw = JSON.parse(stripped.slice(firstBracket, lastBracket + 1));
+      } catch {
+        throw new Error('Could not parse quiz questions from the AI response.');
+      }
+    } else {
+      throw new Error('Could not parse quiz questions from the AI response.');
+    }
   }
 
-  const rawList = Array.isArray(parsed.questions) ? parsed.questions : [];
+  const rawList: unknown[] = Array.isArray(parsedRaw)
+    ? parsedRaw
+    : parsedRaw && typeof parsedRaw === 'object' && Array.isArray((parsedRaw as { questions?: unknown[] }).questions)
+      ? ((parsedRaw as { questions?: unknown[] }).questions as unknown[])
+      : [];
+
   const questions: QuizQuestion[] = [];
 
   for (const item of rawList) {
@@ -1169,14 +1410,20 @@ export async function generateQuizQuestions({
   }
 
   if (questions.length === 0) {
-    throw new Error('No valid quiz questions were generated. Please try again.');
+    throw new Error('No valid quiz questions were generated for this answer. Please try again.');
   }
 
+  const resolvedTopic =
+    !Array.isArray(parsedRaw) &&
+    parsedRaw &&
+    typeof parsedRaw === 'object' &&
+    typeof (parsedRaw as { topic?: unknown }).topic === 'string' &&
+    String((parsedRaw as { topic?: unknown }).topic).trim()
+      ? String((parsedRaw as { topic?: unknown }).topic).trim()
+      : cleanTopic;
+
   return {
-    topic:
-      typeof parsed.topic === 'string' && parsed.topic.trim()
-        ? parsed.topic.trim()
-        : cleanTopic,
+    topic: resolvedTopic,
     questions,
   };
 }
@@ -1198,7 +1445,7 @@ export async function searchGroundedDiscovery({
   }
 
   const systemInstruction =
-    `${buildSystemPrompt(settings.honorific)}\n` +
+    `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}\n` +
     `You are a grounded real-time search discovery engine for food, buses, and trains. Use Google Search grounding for real-time accurate info.\n` +
     `You MUST return your structured results as a valid JSON array wrapped strictly inside <SACHU_JSON> and </SACHU_JSON> tags.\n` +
     `Required Schema: ${expectedSchemaDescription}`;
@@ -1216,7 +1463,11 @@ export async function searchGroundedDiscovery({
     tools: [{ googleSearch: {} }],
   };
 
-  const res = await postGeminiWithFallback(apiKey, 'gemini-3-flash', payload);
+  const res = await postGeminiWithFallback(apiKey, 'gemini-2.5-flash', payload, [
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    ...GEMINI_FALLBACK_MODELS,
+  ]);
   if (!res.ok) {
     const apiError = res.errorMessage ?? `Gemini grounded search returned HTTP ${res.status}.`;
     if (res.allBusy || isGeminiOverloadError(res.status, apiError)) {
@@ -1247,6 +1498,101 @@ export async function searchGroundedDiscovery({
       }
     }
     throw new Error('Could not parse structured discovery data from search results.');
+  }
+}
+
+const SPAM_EMAIL_LOCAL_REGEX =
+  /\b(otp|one[\s-]*time\s+password|verification\s+code|upi|debited|credited|a\/c|account\s+statement|transaction\s+alert|order\s+confirmed|shipped|out\s+for\s+delivery|delivered|invoice|receipt|newsletter|unsubscribe|%[\s]*off|flash\s+sale|promo|discount|coupon|cashback|webinar|noreply|no-reply|digest)\b/i;
+
+export function filterPriorityEmailsLocally(emails: TodayEmailItem[]): PriorityEmailItem[] {
+  return emails
+    .filter((em) => {
+      const combined = `${em.sender} ${em.subject} ${em.snippet ?? ''}`;
+      return !SPAM_EMAIL_LOCAL_REGEX.test(combined);
+    })
+    .map((em) => ({
+      sender: em.sender,
+      subject: em.subject || em.snippet || '(No subject)',
+      time: em.time,
+      appLabel: em.appLabel,
+      reason: 'Personal / direct correspondence',
+    }));
+}
+
+export async function triageTodayEmails(
+  settings: StoredSettings,
+  emails: TodayEmailItem[]
+): Promise<PriorityEmailItem[]> {
+  if (!emails || emails.length === 0) return [];
+  const apiKey = settings.geminiKey.trim();
+  if (!apiKey) {
+    return filterPriorityEmailsLocally(emails);
+  }
+
+  const compactInput = emails.slice(0, 50).map((em, idx) => ({
+    index: idx,
+    sender: em.sender,
+    subject: em.subject,
+    snippet: (em.snippet ?? '').slice(0, 140),
+    time: em.time,
+    appLabel: em.appLabel,
+  }));
+
+  const promptText =
+    `Filter these today emails strictly. DROP all OTPs, bank/UPI alerts, transaction receipts, order/delivery updates, promotional deals, newsletters, automated app alerts, and marketing spam.\n` +
+    `KEEP ONLY genuine personal emails from real people, professors/college/university, job/internship/interview, or urgent direct matters.\n` +
+    `Return ONLY a JSON array inside <SACHU_JSON>...</SACHU_JSON>: [{"sender": "...", "subject": "...", "time": "...", "reason": "short reason why important"}]. If none are important, return [].\n\n` +
+    `Emails:\n${JSON.stringify(compactInput)}`;
+
+  const payload = {
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: promptText }],
+      },
+    ],
+    generationConfig: {
+      temperature: 0.1,
+      maxOutputTokens: 700,
+    },
+  };
+
+  try {
+    const res = await postGeminiWithFallback(apiKey, 'gemini-2.5-flash', payload, [
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      ...GEMINI_FALLBACK_MODELS,
+    ]);
+    if (!res.ok) {
+      return filterPriorityEmailsLocally(emails);
+    }
+    const rawText = extractGeminiText(res.data) || '';
+    const match = rawText.match(/<SACHU_JSON>([\s\S]*?)<\/SACHU_JSON>/i);
+    const jsonString = (match ? match[1] : rawText)
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim();
+    const firstBracket = jsonString.indexOf('[');
+    const lastBracket = jsonString.lastIndexOf(']');
+    const slice =
+      firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket
+        ? jsonString.slice(firstBracket, lastBracket + 1)
+        : jsonString;
+    const parsed = JSON.parse(slice);
+    if (!Array.isArray(parsed)) {
+      return filterPriorityEmailsLocally(emails);
+    }
+    return parsed
+      .filter((it) => it && typeof it.sender === 'string' && typeof it.subject === 'string')
+      .map((it) => ({
+        sender: String(it.sender).trim(),
+        subject: String(it.subject).trim(),
+        time: typeof it.time === 'string' ? it.time.trim() : '',
+        reason: typeof it.reason === 'string' ? it.reason.trim() : undefined,
+      }));
+  } catch {
+    return filterPriorityEmailsLocally(emails);
   }
 }
 

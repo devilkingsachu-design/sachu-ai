@@ -62,6 +62,8 @@ class MainActivity : Activity() {
     private var pendingWakeIsLocked = false
     private var pendingStartEarpieceCall = false
     private var unlockReceiverRegistered = false
+    private val batteryStatusReceiver = BatteryStatusReceiver()
+    private var batteryStatusReceiverRegistered = false
 
     private val userPresentReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -116,6 +118,8 @@ class MainActivity : Activity() {
 
         requestCorePermissions()
         registerUnlockReceiver()
+        BatteryStatusReceiver.warmUpTts(this)
+        registerBatteryStatusReceiver()
         captureWakeIntent(intent)
 
         val rootLayout = FrameLayout(this).apply {
@@ -319,6 +323,20 @@ class MainActivity : Activity() {
                         if (requested.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
                             toGrant.add(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
                         }
+                        if (requested.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) {
+                            toGrant.add(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                            if (ContextCompat.checkSelfPermission(
+                                    this@MainActivity,
+                                    Manifest.permission.CAMERA
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                ActivityCompat.requestPermissions(
+                                    this@MainActivity,
+                                    arrayOf(Manifest.permission.CAMERA),
+                                    REQ_PERMISSIONS
+                                )
+                            }
+                        }
                         try {
                             request.grant(toGrant.toTypedArray())
                         } catch (e: Exception) {
@@ -494,6 +512,22 @@ class MainActivity : Activity() {
             unlockReceiverRegistered = true
         } catch (e: Exception) {
             Log.w(TAG, "Failed to register ACTION_USER_PRESENT receiver: ${e.message}")
+        }
+    }
+
+    private fun registerBatteryStatusReceiver() {
+        if (batteryStatusReceiverRegistered) return
+        try {
+            val filter = BatteryStatusReceiver.buildIntentFilter()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(batteryStatusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(batteryStatusReceiver, filter)
+            }
+            batteryStatusReceiverRegistered = true
+            Log.i(TAG, "Registered dynamic BatteryStatusReceiver in MainActivity.")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register BatteryStatusReceiver in MainActivity: ${e.message}")
         }
     }
 
@@ -850,6 +884,17 @@ class MainActivity : Activity() {
                 // ignore
             }
             unlockReceiverRegistered = false
+        }
+        if (batteryStatusReceiverRegistered) {
+            try {
+                unregisterReceiver(batteryStatusReceiver)
+            } catch (_: Exception) {
+                // ignore
+            }
+            batteryStatusReceiverRegistered = false
+        }
+        if (!WakeWordService.isRunning) {
+            BatteryStatusReceiver.releaseTts()
         }
         if (this::androidBridge.isInitialized) {
             androidBridge.release()

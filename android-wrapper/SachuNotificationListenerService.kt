@@ -32,6 +32,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -256,6 +257,304 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                 put("createdAt", pending.createdAt)
                 put("state", voiceReplyState.name)
             }.toString()
+        }
+
+        private const val KEY_TODAY_LOG_DATE = "today_log_date"
+        private const val KEY_TODAY_ALL_MESSAGES = "today_all_messages_list"
+        private const val KEY_TODAY_EMAILS = "today_emails_list"
+        private const val MAX_TODAY_MESSAGES = 250
+        private const val MAX_TODAY_EMAILS = 120
+        private val dailyLogLock = Any()
+
+        private val EMAIL_PACKAGES = setOf(
+            "com.google.android.gm",
+            "com.microsoft.office.outlook",
+            "com.yahoo.mobile.client.android.mail"
+        )
+
+        private val CHAT_PACKAGES = setOf(
+            "com.whatsapp",
+            "com.whatsapp.w4b",
+            "com.discord",
+            "com.instagram.android",
+            "org.telegram.messenger",
+            "org.telegram.plus",
+            "com.snapchat.android",
+            "com.google.android.apps.messaging",
+            "com.facebook.orca",
+            "com.viber.voip",
+            "org.thoughtcrime.securesms",
+            "com.slack",
+            "com.microsoft.teams",
+            "com.android.mms"
+        )
+
+        private val STATUS_LINE_NOISE_REGEX = Regex(
+            "(?:^\\d+\\s+(?:new\\s+)?messages?(?:\\s+from\\s+\\d+\\s+chats?)?$|messages\\s+from\\s+\\d+\\s+chats?|checking\\s+for\\s+new\\s+messages?|backup\\s+in\\s+progress|backing\\s+up|restoring\\s+media|whatsapp\\s+web\\s+is\\s+currently\\s+active)",
+            RegexOption.IGNORE_CASE
+        )
+
+        private fun getTodayDateKey(): String {
+            return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        }
+
+        private fun getTodayMidnightMs(): Long {
+            val cal = Calendar.getInstance()
+            cal.set(Calendar.HOUR_OF_DAY, 0)
+            cal.set(Calendar.MINUTE, 0)
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            return cal.timeInMillis
+        }
+
+        private fun isEmailPackage(pkg: String, category: String): Boolean {
+            val lp = pkg.lowercase(Locale.ROOT)
+            return EMAIL_PACKAGES.contains(lp) ||
+                category == Notification.CATEGORY_EMAIL ||
+                lp.contains("gmail") ||
+                lp.contains("outlook") ||
+                lp.endsWith(".mail") ||
+                lp.contains("email")
+        }
+
+        private fun isChatPackage(pkg: String, category: String, hasRemoteInput: Boolean): Boolean {
+            if (isEmailPackage(pkg, category)) return false
+            val lp = pkg.lowercase(Locale.ROOT)
+            if (CHAT_PACKAGES.contains(lp)) return true
+            if (category == Notification.CATEGORY_MESSAGE || category == Notification.CATEGORY_SOCIAL) return true
+            return hasRemoteInput
+        }
+
+        private fun ensureTodayPrefsFresh(context: Context): android.content.SharedPreferences {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val todayKey = getTodayDateKey()
+            val savedKey = prefs.getString(KEY_TODAY_LOG_DATE, "")
+            if (savedKey != todayKey) {
+                prefs.edit()
+                    .putString(KEY_TODAY_LOG_DATE, todayKey)
+                    .putString(KEY_TODAY_ALL_MESSAGES, "[]")
+                    .putString(KEY_TODAY_EMAILS, "[]")
+                    .apply()
+            }
+            return prefs
+        }
+
+        fun recordTodayNotification(
+            context: Context,
+            pkg: String,
+            appLabel: String,
+            senderName: String,
+            messageText: String,
+            subjectText: String,
+            postTime: Long,
+            category: String,
+            hasRemoteInput: Boolean
+        ) {
+            val midnightMs = getTodayMidnightMs()
+            if (postTime < midnightMs) return
+
+            val cleanSender = senderName.trim()
+            val cleanText = messageText.trim()
+            val cleanSubject = subjectText.trim().ifBlank { cleanText.lineSequence().firstOrNull().orEmpty() }
+            if (cleanSender.isEmpty() && cleanText.isEmpty()) return
+            if (NOISE_TEXT_REGEX.containsMatchIn(cleanText) || STATUS_LINE_NOISE_REGEX.containsMatchIn(cleanText)) {
+                return
+            }
+
+            val timeStr = try {
+                SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(postTime))
+            } catch (_: Exception) {
+                ""
+            }
+
+            synchronized(dailyLogLock) {
+                val prefs = ensureTodayPrefsFresh(context)
+                if (isEmailPackage(pkg, category)) {
+                    val existingArr = try {
+                        JSONArray(prefs.getString(KEY_TODAY_EMAILS, "[]") ?: "[]")
+                    } catch (_: Exception) {
+                        JSONArray()
+                    }
+                    val dedupKey = "${cleanSender.lowercase(Locale.ROOT)}|${cleanSubject.lowercase(Locale.ROOT)}"
+                    val nextArr = JSONArray()
+                    var duplicate = false
+                    for (i in 0 until existingArr.length()) {
+                        val obj = existingArr.optJSONObject(i) ?: continue
+                        val objTs = obj.optLong("timestamp", 0L)
+                        if (objTs < midnightMs) continue
+                        val existingKey =
+                            "${obj.optString("sender").trim().lowercase(Locale.ROOT)}|${obj.optString("subject").trim().lowercase(Locale.ROOT)}"
+                        if (existingKey == dedupKey) {
+                            duplicate = true
+                        }
+                        nextArr.put(obj)
+                    }
+                    if (!duplicate) {
+                        val entryObj = JSONObject().apply {
+                            put("appLabel", appLabel.ifBlank { "Email" })
+                            put("packageName", pkg)
+                            put("sender", cleanSender.ifBlank { appLabel })
+                            put("subject", cleanSubject.take(160))
+                            put("snippet", cleanText.take(240))
+                            put("time", timeStr)
+                            put("timestamp", postTime)
+                        }
+                        val merged = JSONArray()
+                        merged.put(entryObj)
+                        for (i in 0 until minOf(nextArr.length(), MAX_TODAY_EMAILS - 1)) {
+                            merged.put(nextArr.getJSONObject(i))
+                        }
+                        prefs.edit().putString(KEY_TODAY_EMAILS, merged.toString()).apply()
+                    }
+                } else if (isChatPackage(pkg, category, hasRemoteInput)) {
+                    val existingArr = try {
+                        JSONArray(prefs.getString(KEY_TODAY_ALL_MESSAGES, "[]") ?: "[]")
+                    } catch (_: Exception) {
+                        JSONArray()
+                    }
+                    val dedupKey =
+                        "${pkg.lowercase(Locale.ROOT)}|${cleanSender.lowercase(Locale.ROOT)}|${cleanText.lowercase(Locale.ROOT)}"
+                    val nextArr = JSONArray()
+                    var duplicate = false
+                    for (i in 0 until existingArr.length()) {
+                        val obj = existingArr.optJSONObject(i) ?: continue
+                        val objTs = obj.optLong("timestamp", 0L)
+                        if (objTs < midnightMs) continue
+                        val existingKey =
+                            "${obj.optString("packageName").lowercase(Locale.ROOT)}|${obj.optString("sender").trim().lowercase(Locale.ROOT)}|${obj.optString("text").trim().lowercase(Locale.ROOT)}"
+                        if (existingKey == dedupKey) {
+                            duplicate = true
+                        }
+                        nextArr.put(obj)
+                    }
+                    if (!duplicate) {
+                        val entryObj = JSONObject().apply {
+                            put("packageName", pkg)
+                            put("appLabel", appLabel.ifBlank { pkg })
+                            put("sender", cleanSender.ifBlank { appLabel })
+                            put("text", cleanText.take(240))
+                            put("time", timeStr)
+                            put("timestamp", postTime)
+                        }
+                        val merged = JSONArray()
+                        merged.put(entryObj)
+                        for (i in 0 until minOf(nextArr.length(), MAX_TODAY_MESSAGES - 1)) {
+                            merged.put(nextArr.getJSONObject(i))
+                        }
+                        prefs.edit().putString(KEY_TODAY_ALL_MESSAGES, merged.toString()).apply()
+                    }
+                }
+            }
+        }
+
+        fun getTodayAllMessagesJson(context: Context): String {
+            // Also refresh from activeNotifications if listener is connected
+            try {
+                instance?.activeNotifications?.forEach { instance?.captureNotification(it, seedOnly = true) }
+            } catch (_: Exception) {
+                // ignore
+            }
+
+            val midnightMs = getTodayMidnightMs()
+            val unreadNowCount = try {
+                val active = instance?.activeNotifications ?: emptyArray()
+                active.count { sbn ->
+                    val notif = sbn.notification ?: return@count false
+                    if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return@count false
+                    if (sbn.isOngoing || (notif.flags and Notification.FLAG_ONGOING_EVENT) != 0) return@count false
+                    val pkg = sbn.packageName ?: return@count false
+                    if (pkg == context.packageName || IGNORED_PACKAGES.contains(pkg)) return@count false
+                    val cat = notif.category.orEmpty()
+                    val hasRemote = notif.actions?.any { it.remoteInputs?.isNotEmpty() == true } == true
+                    isChatPackage(pkg, cat, hasRemote)
+                }
+            } catch (_: Exception) {
+                0
+            }
+
+            synchronized(dailyLogLock) {
+                val prefs = ensureTodayPrefsFresh(context)
+                val rawArr = try {
+                    JSONArray(prefs.getString(KEY_TODAY_ALL_MESSAGES, "[]") ?: "[]")
+                } catch (_: Exception) {
+                    JSONArray()
+                }
+
+                val appGroups = LinkedHashMap<String, MutableList<JSONObject>>()
+                val appLabels = HashMap<String, String>()
+                var totalReceivedToday = 0
+
+                for (i in 0 until rawArr.length()) {
+                    val obj = rawArr.optJSONObject(i) ?: continue
+                    if (obj.optLong("timestamp", 0L) < midnightMs) continue
+                    val pkg = obj.optString("packageName")
+                    val appLabel = obj.optString("appLabel", pkg)
+                    totalReceivedToday++
+                    appLabels[pkg] = appLabel
+                    val list = appGroups.getOrPut(pkg) { mutableListOf() }
+                    list.add(
+                        JSONObject().apply {
+                            put("sender", obj.optString("sender"))
+                            put("text", obj.optString("text"))
+                            put("time", obj.optString("time"))
+                            put("timestamp", obj.optLong("timestamp"))
+                        }
+                    )
+                }
+
+                val byAppArr = JSONArray()
+                appGroups.entries
+                    .sortedByDescending { it.value.size }
+                    .forEach { (pkg, list) ->
+                        val sortedMsgs = list.sortedByDescending { it.optLong("timestamp", 0L) }
+                        val msgsArr = JSONArray()
+                        sortedMsgs.forEach { msgsArr.put(it) }
+                        byAppArr.put(
+                            JSONObject().apply {
+                                put("appLabel", appLabels[pkg] ?: pkg)
+                                put("packageName", pkg)
+                                put("totalToday", sortedMsgs.size)
+                                put("messages", msgsArr)
+                            }
+                        )
+                    }
+
+                return JSONObject().apply {
+                    put("totalReceivedToday", totalReceivedToday)
+                    put("unreadNow", unreadNowCount)
+                    put("byApp", byAppArr)
+                }.toString()
+            }
+        }
+
+        fun getTodayEmailsSummaryJson(context: Context): String {
+            try {
+                instance?.activeNotifications?.forEach { instance?.captureNotification(it, seedOnly = true) }
+            } catch (_: Exception) {
+                // ignore
+            }
+
+            val midnightMs = getTodayMidnightMs()
+            synchronized(dailyLogLock) {
+                val prefs = ensureTodayPrefsFresh(context)
+                val rawArr = try {
+                    JSONArray(prefs.getString(KEY_TODAY_EMAILS, "[]") ?: "[]")
+                } catch (_: Exception) {
+                    JSONArray()
+                }
+                val validList = mutableListOf<JSONObject>()
+                for (i in 0 until rawArr.length()) {
+                    val obj = rawArr.optJSONObject(i) ?: continue
+                    if (obj.optLong("timestamp", 0L) < midnightMs) continue
+                    validList.add(obj)
+                }
+                val outArr = JSONArray()
+                validList.sortedByDescending { it.optLong("timestamp", 0L) }.forEach { outArr.put(it) }
+                return JSONObject().apply {
+                    put("totalToday", outArr.length())
+                    put("emails", outArr)
+                }.toString()
+            }
         }
     }
 
@@ -568,7 +867,10 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE,
+                    if (AndroidBridge.isTamilTanglishMode(this@SachuNotificationListenerService)) "ta-IN" else "en-IN"
+                )
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
@@ -800,7 +1102,50 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         }.start()
     }
 
+    private fun handlePostWhisperUtterance(utterancePrefix: String) {
+        when (utterancePrefix) {
+            UTTERANCE_WHISPER_REPLY_PREFIX -> {
+                voiceReplyState = VoiceReplyState.AWAITING_REPLY_COMMAND
+                startVoiceListening(
+                    mode = VoiceReplyState.AWAITING_REPLY_COMMAND,
+                    timeoutMs = REPLY_COMMAND_TIMEOUT_MS
+                )
+            }
+            UTTERANCE_VOICE_APPROVAL_PREFIX -> {
+                if (pendingVoiceApproval != null) {
+                    voiceReplyState = VoiceReplyState.AWAITING_VOICE_GRANT
+                    startVoiceListening(
+                        mode = VoiceReplyState.AWAITING_VOICE_GRANT,
+                        timeoutMs = VOICE_GRANT_TIMEOUT_MS
+                    )
+                } else {
+                    voiceReplyState = VoiceReplyState.IDLE
+                }
+            }
+            else -> {
+                voiceReplyState = VoiceReplyState.IDLE
+            }
+        }
+    }
+
     private fun queueHeadphoneSpeak(text: String, utterancePrefix: String, flush: Boolean = false) {
+        val prefs = getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
+        val elevenKey = prefs.getString(AndroidBridge.KEY_ELEVENLABS_API_KEY, "").orEmpty().trim()
+        if (elevenKey.isNotEmpty() && AndroidBridge.checkNetworkAvailable(this)) {
+            if (!isMasterPowerOn()) return
+            AndroidBridge.speakOrSynthesizeWithSachuVoice(
+                context = this,
+                text = text,
+                isCallRejection = false,
+                audioUsage = AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY
+            ) {
+                mainHandler.post {
+                    handlePostWhisperUtterance(utterancePrefix)
+                }
+            }
+            return
+        }
+
         mainHandler.post {
             if (!isMasterPowerOn()) return@post
             if (!whisperTtsReady || whisperTts == null) {
@@ -826,11 +1171,20 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
         val honorific = getHonorificLabel()
         val isCall = entry.category == Notification.CATEGORY_CALL || entry.category == "call"
+        val isTanglish = AndroidBridge.isTamilTanglishMode(this)
         val snippet = entry.messageText.take(140)
-        val spoken = if (isCall) {
-            "$honorific, incoming call from ${entry.senderName}."
+        val spoken = if (isTanglish) {
+            if (isCall) {
+                "$honorific, ${entry.senderName} கிட்ட இருந்து call வருது."
+            } else {
+                "$honorific, ${entry.appLabel}-ல ${entry.senderName} ஒரு message அனுப்பிருக்காங்க: $snippet"
+            }
         } else {
-            "$honorific, new ${entry.appLabel} message from ${entry.senderName}: $snippet. What should I reply?"
+            if (isCall) {
+                "$honorific, incoming call from ${entry.senderName}."
+            } else {
+                "$honorific, new ${entry.appLabel} message from ${entry.senderName}: $snippet. What should I reply?"
+            }
         }
 
         mainHandler.post {
@@ -847,13 +1201,28 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     ) {
         val engine = whisperTts ?: return
         try {
-            val isFemale = getHonorificLabel() == "Ma'am"
-            val chosen = if (isFemale) cachedFemaleVoice else cachedMaleVoice
-            if (chosen != null) {
-                engine.voice = chosen
+            val isTamil = AndroidBridge.isTamilTanglishMode(this) ||
+                Regex("[\\u0B80-\\u0BFF]").containsMatchIn(text)
+            if (isTamil) {
+                val tamilVoice = engine.voices.orEmpty().firstOrNull {
+                    it.locale?.language.equals("ta", ignoreCase = true) && !it.isNetworkConnectionRequired
+                }
+                if (tamilVoice != null) {
+                    engine.voice = tamilVoice
+                } else {
+                    engine.language = Locale("ta", "IN")
+                }
+                engine.setPitch(0.85f)
+                engine.setSpeechRate(0.95f)
+            } else {
+                val isFemale = getHonorificLabel() == "Ma'am"
+                val chosen = if (isFemale) cachedFemaleVoice else cachedMaleVoice
+                if (chosen != null) {
+                    engine.voice = chosen
+                }
+                engine.setPitch(if (isFemale) 1.08f else 0.72f)
+                engine.setSpeechRate(if (isFemale) 1.00f else 0.92f)
             }
-            engine.setPitch(if (isFemale) 1.08f else 0.72f)
-            engine.setSpeechRate(if (isFemale) 1.00f else 0.92f)
 
             val params = Bundle().apply {
                 putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 0.85f)
@@ -977,11 +1346,12 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val senderName = cleanSenderTitle(rawTitle.ifBlank { rawConvTitle })
             .ifBlank { cleanSenderTitle(rawConvTitle) }
-        val messageText = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
-            ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
+        val plainText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+        val messageText = (if (bigText.isNotEmpty()) bigText else plainText)
 
         if (senderName.isEmpty() && messageText.isEmpty()) return null
-        if (NOISE_TEXT_REGEX.containsMatchIn(messageText)) return null
+        if (NOISE_TEXT_REGEX.containsMatchIn(messageText) || STATUS_LINE_NOISE_REGEX.containsMatchIn(messageText)) return null
 
         val extracted = extractReplyAction(notification)
         val hasRemoteInput = extracted != null
@@ -996,6 +1366,18 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         }
 
         val resolvedSender = senderName.ifBlank { appLabel }
+        recordTodayNotification(
+            context = applicationContext,
+            pkg = pkg,
+            appLabel = appLabel,
+            senderName = resolvedSender,
+            messageText = messageText,
+            subjectText = plainText,
+            postTime = sbn.postTime,
+            category = category,
+            hasRemoteInput = hasRemoteInput
+        )
+
         val entry = CachedReplyEntry(
             key = sbn.key,
             senderName = resolvedSender,

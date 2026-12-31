@@ -9,10 +9,11 @@
 
 import {
   ELEVENLABS_MODELS,
+  getActiveVoiceId,
   getStoredHonorific,
-  getVoiceIdForHonorific,
+  getStoredVoiceLanguage,
 } from '../config/branding';
-import type { UserHonorific } from '../types/assistant';
+import type { UserHonorific, VoiceLanguage } from '../types/assistant';
 
 export interface VoiceAudioTelemetry {
   /** Normalized AI speech energy [0..1] */
@@ -76,7 +77,8 @@ export class SachuVoiceEngine {
 
   private elevenLabsApiKey = '';
   private honorific: UserHonorific = getStoredHonorific();
-  private activeVoiceId = getVoiceIdForHonorific(this.honorific);
+  private voiceLanguage: VoiceLanguage = getStoredVoiceLanguage();
+  private activeVoiceId = getActiveVoiceId(this.honorific, this.voiceLanguage);
 
   private isListening = false;
   private usingNativeRecognition = false;
@@ -92,19 +94,36 @@ export class SachuVoiceEngine {
     this.forceNativeTts = enabled;
   }
 
-  setVoiceConfig(config: { apiKey?: string; honorific?: UserHonorific }): void {
+  setVoiceConfig(config: {
+    apiKey?: string;
+    honorific?: UserHonorific;
+    voiceLanguage?: VoiceLanguage;
+  }): void {
     if (config.apiKey !== undefined) {
       this.elevenLabsApiKey = config.apiKey.trim();
+      try {
+        window.AndroidBridge?.syncElevenLabsApiKey?.(this.elevenLabsApiKey);
+      } catch {
+        // ignore outside APK
+      }
     }
     if (config.honorific !== undefined) {
       this.honorific = config.honorific === "ma'am" ? "ma'am" : 'sir';
-      this.activeVoiceId = getVoiceIdForHonorific(this.honorific);
       try {
         window.AndroidBridge?.setHonorific?.(this.honorific === "ma'am" ? "Ma'am" : 'Sir');
       } catch {
         // ignore outside APK
       }
     }
+    if (config.voiceLanguage !== undefined) {
+      this.voiceLanguage = config.voiceLanguage === 'ta' ? 'ta' : 'en';
+      try {
+        window.AndroidBridge?.setVoiceLanguage?.(this.voiceLanguage);
+      } catch {
+        // ignore outside APK
+      }
+    }
+    this.activeVoiceId = getActiveVoiceId(this.honorific, this.voiceLanguage);
   }
 
   /**
@@ -287,7 +306,7 @@ export class SachuVoiceEngine {
     const recognition = new SpeechRec();
     recognition.continuous = false;
     recognition.interimResults = true;
-    recognition.lang = 'en-US';
+    recognition.lang = this.voiceLanguage === 'ta' ? 'ta-IN' : 'en-IN';
     this.isListening = true;
     this.recognition = recognition;
 
@@ -444,7 +463,7 @@ export class SachuVoiceEngine {
     const apiKey = this.elevenLabsApiKey.trim();
     if (!apiKey || !this.canUseNetwork()) return false;
 
-    const voiceId = this.activeVoiceId || getVoiceIdForHonorific(this.honorific);
+    const voiceId = this.activeVoiceId || getActiveVoiceId(this.honorific, this.voiceLanguage);
     const controller = new AbortController();
     this.speakAbortController = controller;
 
@@ -616,7 +635,7 @@ export class SachuVoiceEngine {
     utterance.pitch = isFemale ? 1.08 : 0.72;
     utterance.volume = 1.0;
 
-    const isTamilScript = /[\u0B80-\u0BFF]/.test(cleaned);
+    const isTamilScript = this.voiceLanguage === 'ta' || /[\u0B80-\u0BFF]/.test(cleaned);
     const voices = window.speechSynthesis.getVoices();
     const preferred = isTamilScript
       ? voices.find((v) => v.lang.toLowerCase().startsWith('ta-in')) ||

@@ -36,6 +36,8 @@ import { mountEnergyCoreScene, type CoreSceneController } from './core/scene';
 import {
   analyzeVisionScan,
   clearStoredKeys,
+  detectExamAnswerSpec,
+  fetchMedicalDiagrams,
   formatCloudCongestedReply,
   generateQuizQuestions,
   isAllGeminiModelsBusyError,
@@ -48,16 +50,23 @@ import {
   sendAssistantMessage,
   syncCurrentVoiceConfig,
 } from './services/aiClient';
-import { RichMessageContent, isDetailedAnswer } from './components/RichMessageContent';
+import {
+  RichMessageContent,
+  extractSubjectTitleFromMessage,
+  isDetailedAnswer,
+  stripExamAndMermaidForQuiz,
+} from './components/RichMessageContent';
 import { VisionScannerModal } from './components/VisionScannerModal';
 import { QuizCard, type ActiveQuizHandle } from './components/QuizCard';
 import { DiscoveryCards } from './components/DiscoveryCards';
+import { BriefingCard } from './components/BriefingCard';
 import { exportMessageToPdf } from './utils/pdfExport';
 import { SachuVoiceEngine } from './services/voiceEngine';
 import { SachuWakeWordListener } from './services/wakeWord';
 import {
   buildDailyBriefing,
   buildLocalScreenSummary,
+  buildRichDailyBriefing,
   executeConfirmedAction,
   executePendingMessageApproval,
   formatMessageApprovalPrompt,
@@ -110,6 +119,7 @@ import type {
   TrainCardItem,
   UserHonorific,
   VisionScanMode,
+  VoiceLanguage,
 } from './types/assistant';
 import { OrbAvatar } from './components/OrbAvatar';
 import { EvoHomeSettings } from './components/EvoHomeSettings';
@@ -141,11 +151,14 @@ function resolveDocumentMimeType(file: File): string {
 
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 
-function createGreetingMessage(honorific?: UserHonorific): ChatMessage {
+function createGreetingMessage(
+  honorific?: UserHonorific,
+  voiceLanguage?: VoiceLanguage
+): ChatMessage {
   return {
     id: `greet-${Date.now()}`,
     role: 'assistant',
-    text: getGreetingMessage(honorific),
+    text: getGreetingMessage(honorific, voiceLanguage),
     timestamp: formatTimestamp(),
   };
 }
@@ -305,6 +318,7 @@ export default function App() {
     voiceEngineRef.current?.setVoiceConfig({
       apiKey: settings.elevenLabsApiKey,
       honorific: settings.honorific,
+      voiceLanguage: settings.voiceLanguage,
     });
     syncCurrentVoiceConfig(settings);
   }, [settings]);
@@ -361,6 +375,7 @@ export default function App() {
     voiceEngine.setVoiceConfig({
       apiKey: settingsRef.current.elevenLabsApiKey,
       honorific: settingsRef.current.honorific,
+      voiceLanguage: settingsRef.current.voiceLanguage,
     });
     syncCurrentVoiceConfig(settingsRef.current);
     const wakeWord = new SachuWakeWordListener();
@@ -716,12 +731,13 @@ export default function App() {
   const handleUpdateSettings = useCallback((patch: Partial<StoredSettings>) => {
     saveStoredSettings(patch);
     setSettings((prev) => ({ ...prev, ...patch }));
-    if (patch.honorific !== undefined) {
-      const nextHonorific = patch.honorific;
+    if (patch.honorific !== undefined || patch.voiceLanguage !== undefined) {
+      const nextHonorific = patch.honorific ?? settingsRef.current.honorific;
+      const nextLanguage = patch.voiceLanguage ?? settingsRef.current.voiceLanguage;
       setMessages((prev) =>
         prev.map((msg) =>
           msg.id.startsWith('greet-')
-            ? { ...msg, text: getGreetingMessage(nextHonorific) }
+            ? { ...msg, text: getGreetingMessage(nextHonorific, nextLanguage) }
             : msg
         )
       );
@@ -1066,8 +1082,8 @@ export default function App() {
     showNotice('Quiz ended.');
   }, [clearQuizRelistenTimer, showNotice]);
 
-  const startQuizSession = useCallback(
-    async ({ topic, sourceContext }: { topic?: string; sourceContext?: string }) => {
+  const handleStartQuizFromMessage = useCallback(
+    async (topicTitle: string, cleanedAnswerText: string) => {
       if (!masterPowerRef.current) return;
       const currentSettings = settingsRef.current;
       if (!currentSettings.geminiKey && !currentSettings.openRouterKey) {
@@ -1076,16 +1092,13 @@ export default function App() {
       }
       if (quizGenerating || sending) return;
 
+      const sanitizedContext = cleanedAnswerText
+        ? stripExamAndMermaidForQuiz(cleanedAnswerText)
+        : '';
       const resolvedTopic =
-        topic?.trim() ||
-        (sourceContext
-          ? sourceContext
-              .replace(/[#*`>_-]+/g, ' ')
-              .split(/\n/)
-              .map((l) => l.trim())
-              .find((l) => l.length > 6)
-              ?.slice(0, 60) || 'Recent Study Topic'
-          : 'Recent Study Topic');
+        topicTitle.trim() ||
+        (sanitizedContext ? extractSubjectTitleFromMessage(sanitizedContext) : '') ||
+        'Selected Topic';
 
       setQuizGenerating(true);
       setSending(true);
@@ -1099,7 +1112,7 @@ export default function App() {
         const quizData = await generateQuizQuestions({
           settings: currentSettings,
           topic: resolvedTopic,
-          sourceContext,
+          sourceContext: sanitizedContext || undefined,
         });
         const newQuizId = `quiz-${Date.now()}`;
         setActiveQuizId(newQuizId);
@@ -1231,22 +1244,60 @@ export default function App() {
     [scheduleLiveCallRelisten, sending, showNotice]
   );
 
-  const getUserLocationData = (): { area: string; lat?: number; lng?: number } => {
+  const getUserLocationData = (): { area: string; lat?: number; lng?: number; error?: string } => {
     try {
-      const jsonStr = window.AndroidBridge?.getLiveLocationJson?.() || window.AndroidBridge?.getCurrentLocation?.();
+      const jsonStr =
+        window.AndroidBridge?.getLiveLocationJson?.() || window.AndroidBridge?.getCurrentLocation?.();
       if (jsonStr) {
         const parsed = JSON.parse(jsonStr);
-        const area = parsed?.area || parsed?.locality || 'Ongur, Tindivanam Taluk, Tamil Nadu';
-        return {
-          area,
-          lat: typeof parsed?.lat === 'number' ? parsed.lat : undefined,
-          lng: typeof parsed?.lng === 'number' ? parsed.lng : undefined,
-        };
+        const area = String(parsed?.area || parsed?.locality || '').trim();
+        const lat = typeof parsed?.lat === 'number' && parsed.lat !== 0 ? parsed.lat : undefined;
+        const lng = typeof parsed?.lng === 'number' && parsed.lng !== 0 ? parsed.lng : undefined;
+        const error = typeof parsed?.error === 'string' ? parsed.error : undefined;
+        return { area, lat, lng, error };
       }
     } catch {
       // ignore
     }
-    return { area: 'Ongur, Tindivanam Taluk, Tamil Nadu' };
+    return { area: '' };
+  };
+
+  const resolveLiveLocationData = async (): Promise<{
+    area: string;
+    lat?: number;
+    lng?: number;
+    error?: string;
+  }> => {
+    const bridgeLoc = getUserLocationData();
+    if (bridgeLoc.lat !== undefined && bridgeLoc.lng !== undefined) {
+      return bridgeLoc;
+    }
+    if (bridgeLoc.error) {
+      return bridgeLoc;
+    }
+    // Browser geolocation fallback when running outside native Android APK
+    if (typeof navigator !== 'undefined' && navigator.geolocation) {
+      try {
+        const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
+          navigator.geolocation.getCurrentPosition(resolve, reject, {
+            enableHighAccuracy: true,
+            timeout: 3500,
+            maximumAge: 120000,
+          });
+        });
+        return {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          area: `${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}`,
+        };
+      } catch {
+        // ignore geolocation failure
+      }
+    }
+    return {
+      area: '',
+      error: 'Live GPS fix unavailable. Please turn on Location/GPS and try again.',
+    };
   };
 
   const handleFoodDiscovery = useCallback(
@@ -1259,14 +1310,6 @@ export default function App() {
       }
       if (sending) return;
 
-      const locData = getUserLocationData();
-      const locationLabel =
-        locData.lat && locData.lng
-          ? `${locData.area} (${locData.lat.toFixed(4)}, ${locData.lng.toFixed(4)})`
-          : locData.area;
-      const userPrompt = `Find real nearby restaurants and food joints serving "${dishQuery}" near ${locationLabel} (within 5-10 km of live coordinates/area). Return JSON array in <SACHU_JSON>: [{"name": "Restaurant Name", "dish": "${dishQuery}", "priceInr": 180, "distanceKm": 1.2, "rating": "4.3"}]`;
-      const schemaDesc = 'Array of objects with name (string), dish (string), priceInr (number), distanceKm (number), rating (string).';
-
       setSending(true);
       statusRef.current = 'THINKING';
       setStatus('THINKING');
@@ -1275,6 +1318,41 @@ export default function App() {
       void wakeLockRef.current?.enable();
 
       try {
+        const locData = await resolveLiveLocationData();
+        if (locData.lat === undefined || locData.lng === undefined) {
+          const errText =
+            locData.error ||
+            `Could not obtain a fresh live GPS fix, ${formatHonorificLabel(currentSettings.honorific)}. Please enable GPS/Location and try again.`;
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `food-gps-err-${Date.now()}`,
+              role: 'assistant',
+              text: errText,
+              timestamp: formatTimestamp(),
+            },
+          ]);
+          if (!mutedRef.current && voiceEngineRef.current) {
+            setStatus('SPEAKING');
+            voiceEngineRef.current.speak(errText, {
+              onStart: () => setStatus('SPEAKING'),
+              onEnd: () => {
+                if (liveCallRef.current) scheduleLiveCallRelisten();
+                else setStatus('READY');
+              },
+            });
+          } else {
+            setStatus('READY');
+          }
+          return;
+        }
+
+        const coordLabel = `${locData.lat.toFixed(5)}, ${locData.lng.toFixed(5)}`;
+        const areaText = locData.area || coordLabel;
+        const userPrompt = `Using live GPS coordinates (${coordLabel}) in "${areaText}", find real nearby restaurants and food shops serving "${dishQuery}" STRICTLY within 15 km of (${coordLabel}). NEVER list places 100+ km away in another city. Return ONLY places within 15 km as a JSON array inside <SACHU_JSON>...</SACHU_JSON>: [{"name": "Shop Name", "dish": "${dishQuery}", "priceInr": 160, "distanceKm": 1.8, "area": "Local Area"}]`;
+        const schemaDesc =
+          'Array of objects with name (string), dish (string), priceInr (number), distanceKm (number <= 15), area (string).';
+
         const rawResult = await searchGroundedDiscovery({
           settings: currentSettings,
           userPrompt,
@@ -1282,12 +1360,17 @@ export default function App() {
         });
 
         const items = Array.isArray(rawResult) ? (rawResult as FoodCardItem[]) : [];
-        const validItems = items.filter((it) => it && typeof it.name === 'string');
+        const validItems = items.filter(
+          (it) =>
+            it &&
+            typeof it.name === 'string' &&
+            (typeof it.distanceKm !== 'number' || Number.isNaN(it.distanceKm) || it.distanceKm <= 15)
+        );
 
         const replyText =
           validItems.length > 0
-            ? `Found ${validItems.length} nearby spots for ${dishQuery} near ${locData.area}, ${formatHonorificLabel(currentSettings.honorific)}. Tap any card to open Swiggy or Zomato.`
-            : `Could not find live restaurant listings for ${dishQuery} near ${locData.area}, ${formatHonorificLabel(currentSettings.honorific)}.`;
+            ? `Found ${validItems.length} nearby spots for ${dishQuery} within 15 km of ${areaText}, ${formatHonorificLabel(currentSettings.honorific)}. Tap Swiggy or Zomato on any card to order.`
+            : `Could not find live restaurant listings for ${dishQuery} within 15 km of ${areaText}, ${formatHonorificLabel(currentSettings.honorific)}.`;
 
         setMessages((prev) => [
           ...prev,
@@ -1298,7 +1381,7 @@ export default function App() {
             timestamp: formatTimestamp(),
             discovery: {
               type: 'food',
-              title: `Spots for ${dishQuery} (${locData.area})`,
+              title: `${dishQuery} near ${areaText}`,
               foodItems: validItems,
             },
           },
@@ -1370,7 +1453,7 @@ export default function App() {
 
         const replyText =
           validItems.length > 0
-            ? `Found ${validItems.length} ${mode} bus options from ${origin} to ${destination}, ${formatHonorificLabel(currentSettings.honorific)}. Tap any bus to book on ${mode === 'government' ? 'TNSTC' : 'RedBus'}.`
+            ? `Found ${validItems.length} ${mode} bus options from ${origin} to ${destination}, ${formatHonorificLabel(currentSettings.honorific)}. Tap any bus card to book on ${mode === 'government' ? 'TNSTC' : 'RedBus or MakeMyTrip'}.`
             : `Could not find live bus routes from ${origin} to ${destination}, ${formatHonorificLabel(currentSettings.honorific)}.`;
 
         setMessages((prev) => [
@@ -1647,17 +1730,49 @@ export default function App() {
             ...prev,
             { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
           ]);
-          const lastDetailed = [...messagesRef.current]
-            .reverse()
-            .find(
-              (m) => m.role === 'assistant' && !m.quiz && isDetailedAnswer(m.text, m.referenceImages)
-            );
+          let lastDetailedIdx = -1;
+          for (let i = messagesRef.current.length - 1; i >= 0; i--) {
+            const candidate = messagesRef.current[i];
+            if (
+              candidate.role === 'assistant' &&
+              !candidate.quiz &&
+              isDetailedAnswer(candidate.text, candidate.referenceImages)
+            ) {
+              lastDetailedIdx = i;
+              break;
+            }
+          }
           if (quizCmd.topic) {
-            void startQuizSession({ topic: quizCmd.topic });
-          } else if (lastDetailed) {
-            void startQuizSession({ sourceContext: lastDetailed.text });
+            void handleStartQuizFromMessage(quizCmd.topic, '');
+          } else if (lastDetailedIdx !== -1) {
+            const lastDetailed = messagesRef.current[lastDetailedIdx];
+            const prevUserMsg =
+              lastDetailedIdx > 0 && messagesRef.current[lastDetailedIdx - 1]?.role === 'user'
+                ? messagesRef.current[lastDetailedIdx - 1].text
+                : undefined;
+            const topicTitle = extractSubjectTitleFromMessage(lastDetailed.text, prevUserMsg);
+            const cleanedAnswerText = stripExamAndMermaidForQuiz(lastDetailed.text);
+            void handleStartQuizFromMessage(topicTitle, cleanedAnswerText);
           } else {
-            void startQuizSession({ topic: 'General Knowledge & Science' });
+            const askTopicMsg =
+              currentSettings.voiceLanguage === 'ta'
+                ? `${formatHonorificLabel(currentSettings.honorific)}, எந்த topic-ல quiz வேணும்னு சொல்லுங்க — இல்ல முதல்ல ஒரு question கேட்டுட்டு Quiz Me tap பண்ணுங்க.`
+                : `Tell me which topic you want to be quizzed on, ${formatHonorificLabel(currentSettings.honorific)}, or ask me to explain a subject first and tap Quiz Me.`;
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `quiz-ask-${Date.now()}`,
+                role: 'assistant',
+                text: askTopicMsg,
+                timestamp: formatTimestamp(),
+              },
+            ]);
+            if (!mutedRef.current && voiceEngineRef.current) {
+              voiceEngineRef.current.speak(askTopicMsg, {
+                onStart: () => setStatus('SPEAKING'),
+                onEnd: () => setStatus('READY'),
+              });
+            }
           }
           return;
         }
@@ -1678,14 +1793,31 @@ export default function App() {
         }
       }
 
-      // 0e. Intercept Bus Discovery ("find bus from A to B")
+      // 0e. Intercept Bus Discovery ("find bus" / "find bus from A to B")
       if (!fileAttachment) {
         const busRoute = parseBusDiscoveryIntent(rawText);
         if (busRoute) {
           if (overridePrompt === undefined) setInputText('');
           setInterimTranscript('');
-          pendingBusRouteRef.current = busRoute;
-          const promptBusText = `Would you like private buses or government buses (TNSTC / SETC) from ${busRoute.origin} to ${busRoute.destination}?`;
+
+          const defaultOrigin = busRoute.origin
+            ? busRoute.origin
+            : (await resolveLiveLocationData()).area;
+
+          const resolvedRoute = {
+            origin: defaultOrigin,
+            destination: busRoute.destination,
+          };
+
+          pendingBusRouteRef.current =
+            resolvedRoute.origin && resolvedRoute.destination ? resolvedRoute : null;
+
+          const label = formatHonorificLabel(settingsRef.current.honorific);
+          const promptBusText =
+            resolvedRoute.origin && resolvedRoute.destination
+              ? `Confirm your Boarding and Dropping points below and choose Private Bus or Government Bus (TNSTC / SETC) from ${resolvedRoute.origin} to ${resolvedRoute.destination}, ${label}.`
+              : `Enter your Boarding and Dropping points below and choose Private Bus or Government Bus (TNSTC / SETC), ${label}.`;
+
           setMessages((prev) => [
             ...prev,
             { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
@@ -1696,9 +1828,9 @@ export default function App() {
               timestamp: formatTimestamp(),
               discovery: {
                 type: 'bus_choice',
-                title: 'Select Bus Preference',
-                origin: busRoute.origin,
-                destination: busRoute.destination,
+                title: 'Boarding & Dropping Bus Finder',
+                origin: resolvedRoute.origin,
+                destination: resolvedRoute.destination,
               },
             },
           ]);
@@ -2050,10 +2182,14 @@ export default function App() {
           if (routed.honorificChanged) {
             const nextHonorific = routed.honorificChanged;
             handleUpdateSettings({ honorific: nextHonorific });
-            voiceEngine?.setVoiceConfig({ honorific: nextHonorific });
+            voiceEngine?.setVoiceConfig({
+              honorific: nextHonorific,
+              voiceLanguage: settingsRef.current.voiceLanguage,
+            });
             syncCurrentVoiceConfig({
               elevenLabsApiKey: settingsRef.current.elevenLabsApiKey,
               honorific: nextHonorific,
+              voiceLanguage: settingsRef.current.voiceLanguage,
             });
           }
           if (routed.relayPlan) {
@@ -2096,6 +2232,30 @@ export default function App() {
               });
             } else {
               setStatus('READY');
+            }
+            return;
+          }
+          if (routed.briefing && routed.reply) {
+            localActionHandled = true;
+            const briefText = routed.reply;
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `brief-${Date.now()}`,
+                role: 'assistant',
+                text: briefText,
+                timestamp: formatTimestamp(),
+                briefing: routed.briefing,
+              },
+            ]);
+            if (!mutedRef.current && voiceEngine) {
+              setStatus('SPEAKING');
+              voiceEngine.speak(briefText, {
+                onStart: () => setStatus('SPEAKING'),
+                onEnd: () => scheduleLiveCallRelisten(),
+              });
+            } else {
+              scheduleLiveCallRelisten();
             }
             return;
           }
@@ -2302,6 +2462,7 @@ export default function App() {
           ? `${rawText}\n\n[Live device context]\n${combinedContext}`
           : rawText;
 
+        const examSpec = !fileAttachment ? detectExamAnswerSpec(rawText) : null;
         const imageTopic = !fileAttachment ? parseImageSearchQuery(rawText) : null;
         const [replyText, referenceImages] = await Promise.all([
           sendAssistantMessage({
@@ -2310,7 +2471,11 @@ export default function App() {
             prompt: enrichedPrompt,
             attachment: fileAttachment ?? undefined,
           }),
-          imageTopic ? searchWikimediaReferenceImages(imageTopic) : Promise.resolve<ReferenceImage[]>([]),
+          examSpec
+            ? fetchMedicalDiagrams(examSpec.cleanTopic)
+            : imageTopic
+              ? searchWikimediaReferenceImages(imageTopic)
+              : Promise.resolve<ReferenceImage[]>([]),
         ]);
 
         extractAndRememberEntities(replyText);
@@ -2389,7 +2554,7 @@ export default function App() {
         setSending(false);
       }
     },
-    [attachedFile, clearQuizRelistenTimer, endEarpieceCall, handleBusDiscovery, handleFoodDiscovery, handleTrainDiscovery, inputText, scheduleLiveCallRelisten, sending, startQuizSession]
+    [attachedFile, clearQuizRelistenTimer, endEarpieceCall, handleBusDiscovery, handleFoodDiscovery, handleStartQuizFromMessage, handleTrainDiscovery, inputText, scheduleLiveCallRelisten, sending]
   );
 
   const handleConfirmPending = useCallback(() => {
@@ -2516,7 +2681,7 @@ export default function App() {
       return;
     }
     setStatus('THINKING');
-    const summary = await buildDailyBriefing();
+    const { summary, briefing } = await buildRichDailyBriefing();
     setMessages((prev) => [
       ...prev,
       {
@@ -2524,6 +2689,7 @@ export default function App() {
         role: 'assistant',
         text: summary,
         timestamp: formatTimestamp(),
+        briefing,
       },
     ]);
     if (!mutedRef.current && voiceEngineRef.current) {
@@ -2759,22 +2925,23 @@ export default function App() {
   const handleQuickBriefing = useCallback(async () => {
     if (!masterPowerRef.current) return;
     setStatus('THINKING');
-    showNotice('Compiling status briefing...');
-    const reply = await buildDailyBriefing();
+    showNotice('Compiling daily briefing...');
+    const { summary, briefing } = await buildRichDailyBriefing();
     setMessages((prev) => [
       ...prev,
       {
         id: `brief-${Date.now()}`,
         role: 'assistant',
-        text: reply,
+        text: summary,
         timestamp: formatTimestamp(),
+        briefing,
       },
     ]);
     const voiceEngine = voiceEngineRef.current;
     if (!mutedRef.current && voiceEngine) {
       voiceEngine.stopSpeaking();
       setStatus('SPEAKING');
-      voiceEngine.speak(reply, {
+      voiceEngine.speak(summary, {
         onStart: () => setStatus('SPEAKING'),
         onEnd: () => setStatus('READY'),
       });
@@ -2961,7 +3128,47 @@ export default function App() {
           </div>
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-2 shrink-0">
+        <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Compact EN | Tanglish (Rajan) header toggle pill */}
+          <div
+            role="group"
+            aria-label="Voice language toggle"
+            className="flex h-9 items-center rounded-full border border-white/12 bg-[#0B0F16]/80 p-0.5 backdrop-blur-md"
+          >
+            {(['en', 'ta'] as VoiceLanguage[]).map((lang) => {
+              const active = settings.voiceLanguage === lang;
+              return (
+                <button
+                  key={lang}
+                  type="button"
+                  disabled={!masterPowerOn}
+                  aria-pressed={active}
+                  onClick={() => {
+                    if (active) return;
+                    handleUpdateSettings({ voiceLanguage: lang });
+                    showNotice(
+                      lang === 'ta'
+                        ? 'Tanglish (Rajan) voice active.'
+                        : 'English (EN) voice active.'
+                    );
+                  }}
+                  title={
+                    lang === 'ta'
+                      ? 'Natural Chennai Tanglish (Rajan voice)'
+                      : 'English voice (Sir / Ma\'am)'
+                  }
+                  className={`cursor-pointer whitespace-nowrap rounded-full px-2 py-1 text-[10px] font-semibold tracking-[0.04em] transition-colors disabled:cursor-not-allowed disabled:opacity-40 sm:px-2.5 sm:text-[11px] ${
+                    active
+                      ? 'bg-cyan-400 text-black shadow-[0_0_12px_rgba(34,211,238,0.45)]'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {lang === 'en' ? 'EN' : 'Tanglish (Rajan)'}
+                </button>
+              );
+            })}
+          </div>
+
           <button
             type="button"
             disabled={!masterPowerOn}
@@ -3080,7 +3287,7 @@ export default function App() {
                 ref={chatScrollRef}
                 className="pointer-events-auto flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto bg-transparent pt-6 pb-2 pr-0.5 [mask-image:linear-gradient(to_bottom,transparent_0%,black_18%,black_100%)] [-webkit-mask-image:linear-gradient(to_bottom,transparent_0%,black_18%,black_100%)]"
               >
-                {messages.map((msg) => {
+                {messages.map((msg, msgIdx) => {
                   const isAssistant = msg.role === 'assistant';
                   return (
                     <article
@@ -3167,12 +3374,17 @@ export default function App() {
                     {isAssistant && msg.discovery && (
                       <DiscoveryCards
                         discovery={msg.discovery}
-                        onSelectBusMode={(mode) => {
-                          const origin = msg.discovery?.origin || pendingBusRouteRef.current?.origin || 'Chennai';
-                          const destination = msg.discovery?.destination || pendingBusRouteRef.current?.destination || 'Bangalore';
+                        onSelectBusMode={(mode, origin, destination) => {
                           pendingBusRouteRef.current = null;
                           void handleBusDiscovery(origin, destination, mode);
                         }}
+                      />
+                    )}
+
+                    {isAssistant && msg.briefing && (
+                      <BriefingCard
+                        briefing={msg.briefing}
+                        onRefreshUsage={() => void handleQuickBriefing()}
                       />
                     )}
 
@@ -3181,7 +3393,16 @@ export default function App() {
                         <button
                           type="button"
                           disabled={quizGenerating || sending}
-                          onClick={() => void startQuizSession({ sourceContext: msg.text })}
+                          onClick={() => {
+                            const prevMsg = msgIdx > 0 ? messages[msgIdx - 1] : undefined;
+                            const prevUserPrompt = prevMsg?.role === 'user' ? prevMsg.text : undefined;
+                            const topicTitle = extractSubjectTitleFromMessage(
+                              msg.text,
+                              prevUserPrompt
+                            );
+                            const cleanedAnswerText = stripExamAndMermaidForQuiz(msg.text);
+                            void handleStartQuizFromMessage(topicTitle, cleanedAnswerText);
+                          }}
                           className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-300/35 bg-sky-400/10 px-3 py-1.5 text-[11px] font-semibold tracking-[0.06em] text-sky-100 transition-colors hover:border-sky-300/70 hover:bg-sky-400/20 disabled:cursor-wait disabled:opacity-60"
                         >
                           <Target className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
