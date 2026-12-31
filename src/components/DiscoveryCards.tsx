@@ -26,10 +26,10 @@ export function DiscoveryCards({ discovery, onSelectBusMode }: DiscoveryCardsPro
     setRouteError(null);
   }, [discovery.origin, discovery.destination]);
 
-  // 1. Food Cards (strictly <= 15 km filter safety check)
+  // 1. Food Cards (strictly <= 10 km filter safety check)
   const sortedFoodItems = useMemo(() => {
     const items = [...(discovery.foodItems ?? [])].filter(
-      (it) => typeof it.distanceKm !== 'number' || Number.isNaN(it.distanceKm) || it.distanceKm <= 15
+      (it) => typeof it.distanceKm !== 'number' || Number.isNaN(it.distanceKm) || it.distanceKm <= 10
     );
     if (foodSortBy === 'nearest') {
       return items.sort((a, b) => (a.distanceKm ?? 99) - (b.distanceKm ?? 99));
@@ -172,41 +172,49 @@ export function DiscoveryCards({ discovery, onSelectBusMode }: DiscoveryCardsPro
 
   return (
     <div className="mt-3 space-y-3">
-      {/* Food Discovery Cards (<= 15 km from live GPS) */}
+      {/* Food Discovery Cards (<= 10 km from live GPS) */}
       {discovery.type === 'food' && (
         <div className="space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-cyan-300/35 bg-[#07111C]/95 px-4 py-3 shadow-[0_0_24px_rgba(34,211,238,0.12)]">
-            <div className="flex items-center gap-2">
-              <Utensils className="h-4 w-4 text-cyan-300" aria-hidden="true" />
-              <span className="text-xs font-semibold tracking-[0.08em] text-cyan-100 uppercase">
-                {discovery.title || 'Nearby Food (Within 15 km)'}
-              </span>
-            </div>
-            <div className="inline-flex rounded-lg border border-white/15 bg-black/55 p-0.5">
-              <button
-                type="button"
-                onClick={() => setFoodSortBy('nearest')}
-                aria-pressed={foodSortBy === 'nearest'}
-                className={`cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-semibold transition-all ${
-                  foodSortBy === 'nearest'
-                    ? 'bg-cyan-400/25 text-cyan-100 shadow'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                📍 Nearest
-              </button>
-              <button
-                type="button"
-                onClick={() => setFoodSortBy('price')}
-                aria-pressed={foodSortBy === 'price'}
-                className={`cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-semibold transition-all ${
-                  foodSortBy === 'price'
-                    ? 'bg-cyan-400/25 text-cyan-100 shadow'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                💰 Price
-              </button>
+          <div className="space-y-2 rounded-2xl border border-cyan-300/35 bg-[#07111C]/95 px-4 py-3 shadow-[0_0_24px_rgba(34,211,238,0.12)]">
+            {discovery.locationLabel && (
+              <div className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-emerald-300/40 bg-emerald-400/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-200">
+                <MapPin className="h-3.5 w-3.5 shrink-0 text-emerald-300" aria-hidden="true" />
+                <span className="truncate">Location: {discovery.locationLabel}</span>
+              </div>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Utensils className="h-4 w-4 text-cyan-300" aria-hidden="true" />
+                <span className="text-xs font-semibold tracking-[0.08em] text-cyan-100 uppercase">
+                  {discovery.title || 'Nearby Food (Within 10 km)'}
+                </span>
+              </div>
+              <div className="inline-flex rounded-lg border border-white/15 bg-black/55 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setFoodSortBy('nearest')}
+                  aria-pressed={foodSortBy === 'nearest'}
+                  className={`cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-semibold transition-all ${
+                    foodSortBy === 'nearest'
+                      ? 'bg-cyan-400/25 text-cyan-100 shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  📍 Nearest
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFoodSortBy('price')}
+                  aria-pressed={foodSortBy === 'price'}
+                  className={`cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-semibold transition-all ${
+                    foodSortBy === 'price'
+                      ? 'bg-cyan-400/25 text-cyan-100 shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  💰 Price
+                </button>
+              </div>
             </div>
           </div>
 
@@ -214,7 +222,16 @@ export function DiscoveryCards({ discovery, onSelectBusMode }: DiscoveryCardsPro
             {sortedFoodItems.map((item, idx) => (
               <div
                 key={`${item.name}-${idx}`}
-                className="flex flex-col gap-2.5 rounded-2xl border border-cyan-300/25 bg-[#07111C]/90 p-3.5 shadow-[0_0_20px_rgba(34,211,238,0.08)] transition-colors hover:border-cyan-300/50 sm:flex-row sm:items-center sm:justify-between"
+                onClick={() => handleOpenSwiggy(item)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleOpenSwiggy(item);
+                  }
+                }}
+                className="flex cursor-pointer flex-col gap-2.5 rounded-2xl border border-cyan-300/25 bg-[#07111C]/90 p-3.5 shadow-[0_0_20px_rgba(34,211,238,0.08)] transition-colors hover:border-cyan-300/55 sm:flex-row sm:items-center sm:justify-between"
               >
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -244,14 +261,20 @@ export function DiscoveryCards({ discovery, onSelectBusMode }: DiscoveryCardsPro
                 <div className="flex shrink-0 items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => handleOpenSwiggy(item)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleOpenSwiggy(item);
+                    }}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-orange-400/45 bg-orange-500/15 px-3 py-1.5 text-[11px] font-semibold text-orange-200 transition-colors hover:bg-orange-500/25"
                   >
                     Swiggy ↗
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleOpenZomato(item)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleOpenZomato(item);
+                    }}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-rose-400/45 bg-rose-500/15 px-3 py-1.5 text-[11px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25"
                   >
                     Zomato ↗

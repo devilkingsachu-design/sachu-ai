@@ -39,7 +39,7 @@ import {
   detectExamAnswerSpec,
   fetchMedicalDiagrams,
   formatCloudCongestedReply,
-  generateQuizQuestions,
+  generateQuizFromContent,
   isAllGeminiModelsBusyError,
   isCloudBusyOrUnavailableError,
   loadStoredSettings,
@@ -84,6 +84,7 @@ import {
   parseSpokenQuizAnswer,
   parseTrainDiscoveryIntent,
   parseVisionScanVoiceCommand,
+  resolveFreshLiveGpsLocation,
   routeAutonomousCommand,
 } from './services/agentRouter';
 import {
@@ -1109,11 +1110,11 @@ export default function App() {
       void wakeLockRef.current?.enable();
 
       try {
-        const quizData = await generateQuizQuestions({
-          settings: currentSettings,
-          topic: resolvedTopic,
-          sourceContext: sanitizedContext || undefined,
-        });
+        const quizData = await generateQuizFromContent(
+          sanitizedContext || resolvedTopic,
+          currentSettings,
+          resolvedTopic
+        );
         const newQuizId = `quiz-${Date.now()}`;
         setActiveQuizId(newQuizId);
         setMessages((prev) => [
@@ -1128,14 +1129,17 @@ export default function App() {
         ]);
         setStatus('READY');
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Could not generate quiz questions.';
-        showNotice(msg);
+        const msg =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : 'Could not generate quiz questions. Please check your connection or API key.';
+        showNotice(`Quiz error: ${msg}`);
         setMessages((prev) => [
           ...prev,
           {
             id: `quiz-err-${Date.now()}`,
             role: 'assistant',
-            text: msg,
+            text: `Could not generate quiz: ${msg}`,
             timestamp: formatTimestamp(),
           },
         ]);
@@ -1244,59 +1248,18 @@ export default function App() {
     [scheduleLiveCallRelisten, sending, showNotice]
   );
 
-  const getUserLocationData = (): { area: string; lat?: number; lng?: number; error?: string } => {
-    try {
-      const jsonStr =
-        window.AndroidBridge?.getLiveLocationJson?.() || window.AndroidBridge?.getCurrentLocation?.();
-      if (jsonStr) {
-        const parsed = JSON.parse(jsonStr);
-        const area = String(parsed?.area || parsed?.locality || '').trim();
-        const lat = typeof parsed?.lat === 'number' && parsed.lat !== 0 ? parsed.lat : undefined;
-        const lng = typeof parsed?.lng === 'number' && parsed.lng !== 0 ? parsed.lng : undefined;
-        const error = typeof parsed?.error === 'string' ? parsed.error : undefined;
-        return { area, lat, lng, error };
-      }
-    } catch {
-      // ignore
-    }
-    return { area: '' };
-  };
-
   const resolveLiveLocationData = async (): Promise<{
     area: string;
     lat?: number;
     lng?: number;
     error?: string;
   }> => {
-    const bridgeLoc = getUserLocationData();
-    if (bridgeLoc.lat !== undefined && bridgeLoc.lng !== undefined) {
-      return bridgeLoc;
-    }
-    if (bridgeLoc.error) {
-      return bridgeLoc;
-    }
-    // Browser geolocation fallback when running outside native Android APK
-    if (typeof navigator !== 'undefined' && navigator.geolocation) {
-      try {
-        const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
-          navigator.geolocation.getCurrentPosition(resolve, reject, {
-            enableHighAccuracy: true,
-            timeout: 3500,
-            maximumAge: 120000,
-          });
-        });
-        return {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          area: `${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}`,
-        };
-      } catch {
-        // ignore geolocation failure
-      }
-    }
+    const live = await resolveFreshLiveGpsLocation();
     return {
-      area: '',
-      error: 'Live GPS fix unavailable. Please turn on Location/GPS and try again.',
+      area: live.area,
+      lat: live.lat,
+      lng: live.lng,
+      error: live.error,
     };
   };
 
@@ -1318,11 +1281,13 @@ export default function App() {
       void wakeLockRef.current?.enable();
 
       try {
-        const locData = await resolveLiveLocationData();
-        if (locData.lat === undefined || locData.lng === undefined) {
+        // Always query window.AndroidBridge?.getLiveLocationJson() fresh at this exact moment
+        const locData = await resolveFreshLiveGpsLocation();
+        if (!locData.ok || locData.lat === undefined || locData.lng === undefined) {
           const errText =
             locData.error ||
             `Could not obtain a fresh live GPS fix, ${formatHonorificLabel(currentSettings.honorific)}. Please enable GPS/Location and try again.`;
+          showNotice(errText);
           setMessages((prev) => [
             ...prev,
             {
@@ -1347,11 +1312,17 @@ export default function App() {
           return;
         }
 
-        const coordLabel = `${locData.lat.toFixed(5)}, ${locData.lng.toFixed(5)}`;
-        const areaText = locData.area || coordLabel;
-        const userPrompt = `Using live GPS coordinates (${coordLabel}) in "${areaText}", find real nearby restaurants and food shops serving "${dishQuery}" STRICTLY within 15 km of (${coordLabel}). NEVER list places 100+ km away in another city. Return ONLY places within 15 km as a JSON array inside <SACHU_JSON>...</SACHU_JSON>: [{"name": "Shop Name", "dish": "${dishQuery}", "priceInr": 160, "distanceKm": 1.8, "area": "Local Area"}]`;
+        const latStr = locData.lat.toFixed(5);
+        const lngStr = locData.lng.toFixed(5);
+        const areaText = locData.area || `${latStr}, ${lngStr}`;
+        const userPrompt =
+          `Find real restaurants and biryani shops currently open within 10 km of ${areaText} (coordinates ${latStr}, ${lngStr}). ` +
+          `Strictly return shops near these live coordinates only—never from a different city. ` +
+          `Dish/food query: "${dishQuery}". ` +
+          `Return ONLY places within 10 km wrapped inside <SACHU_JSON>...</SACHU_JSON>: ` +
+          `[{"name": "Shop Name", "dish": "${dishQuery}", "priceInr": 180, "distanceKm": 1.5, "rating": "4.3", "area": "${areaText}"}]`;
         const schemaDesc =
-          'Array of objects with name (string), dish (string), priceInr (number), distanceKm (number <= 15), area (string).';
+          'Array of objects with name (string), dish (string), priceInr (number), distanceKm (number <= 10), rating (string), area (string).';
 
         const rawResult = await searchGroundedDiscovery({
           settings: currentSettings,
@@ -1359,18 +1330,47 @@ export default function App() {
           expectedSchemaDescription: schemaDesc,
         });
 
-        const items = Array.isArray(rawResult) ? (rawResult as FoodCardItem[]) : [];
-        const validItems = items.filter(
-          (it) =>
-            it &&
-            typeof it.name === 'string' &&
-            (typeof it.distanceKm !== 'number' || Number.isNaN(it.distanceKm) || it.distanceKm <= 15)
-        );
+        const rawItems = Array.isArray(rawResult) ? rawResult : [];
+        const validItems: FoodCardItem[] = [];
+        for (const rawIt of rawItems) {
+          if (!rawIt || typeof rawIt !== 'object') continue;
+          const rec = rawIt as Record<string, unknown>;
+          const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+          if (!name) continue;
+          const dish =
+            typeof rec.dish === 'string' && rec.dish.trim() ? rec.dish.trim() : dishQuery;
+          const rawPrice =
+            typeof rec.priceInr === 'number'
+              ? rec.priceInr
+              : parseFloat(String(rec.priceInr ?? '').replace(/[^\d.]/g, ''));
+          const priceInr = Number.isFinite(rawPrice) && rawPrice > 0 ? Math.round(rawPrice) : 180;
+          const rawDist =
+            typeof rec.distanceKm === 'number'
+              ? rec.distanceKm
+              : parseFloat(String(rec.distanceKm ?? '').replace(/[^\d.]/g, ''));
+          const distanceKm =
+            Number.isFinite(rawDist) && rawDist >= 0 ? Math.round(rawDist * 10) / 10 : 2.5;
+          if (distanceKm > 10) continue;
+          const rating =
+            rec.rating !== undefined && rec.rating !== null && String(rec.rating).trim()
+              ? String(rec.rating).trim()
+              : undefined;
+          const itemArea =
+            typeof rec.area === 'string' && rec.area.trim() ? rec.area.trim() : areaText;
+          validItems.push({
+            name,
+            dish,
+            priceInr,
+            distanceKm,
+            rating,
+            area: itemArea,
+          });
+        }
 
         const replyText =
           validItems.length > 0
-            ? `Found ${validItems.length} nearby spots for ${dishQuery} within 15 km of ${areaText}, ${formatHonorificLabel(currentSettings.honorific)}. Tap Swiggy or Zomato on any card to order.`
-            : `Could not find live restaurant listings for ${dishQuery} within 15 km of ${areaText}, ${formatHonorificLabel(currentSettings.honorific)}.`;
+            ? `Found ${validItems.length} nearby spots for ${dishQuery} within 10 km of ${areaText}, ${formatHonorificLabel(currentSettings.honorific)}. Tap any card to open in Swiggy or Zomato.`
+            : `Could not find open restaurant listings for ${dishQuery} within 10 km of ${areaText}, ${formatHonorificLabel(currentSettings.honorific)}.`;
 
         setMessages((prev) => [
           ...prev,
@@ -1381,7 +1381,8 @@ export default function App() {
             timestamp: formatTimestamp(),
             discovery: {
               type: 'food',
-              title: `${dishQuery} near ${areaText}`,
+              title: `${dishQuery} (Within 10 km)`,
+              locationLabel: areaText,
               foodItems: validItems,
             },
           },
@@ -3405,8 +3406,11 @@ export default function App() {
                           }}
                           className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-300/35 bg-sky-400/10 px-3 py-1.5 text-[11px] font-semibold tracking-[0.06em] text-sky-100 transition-colors hover:border-sky-300/70 hover:bg-sky-400/20 disabled:cursor-wait disabled:opacity-60"
                         >
-                          <Target className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
-                          Quiz Me
+                          <Target
+                            className={`h-3.5 w-3.5 text-sky-300 ${quizGenerating ? 'animate-spin' : ''}`}
+                            aria-hidden="true"
+                          />
+                          {quizGenerating ? 'Generating 5 questions…' : 'Quiz Me'}
                         </button>
                         <button
                           type="button"
@@ -3547,6 +3551,17 @@ export default function App() {
                   </article>
                 );
               })}
+
+              {quizGenerating && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex items-center gap-2.5 self-start rounded-2xl border border-sky-300/40 bg-[#08131E]/95 px-4 py-2.5 text-xs font-medium text-sky-100 shadow-[0_8px_24px_rgba(0,0,0,0.65)]"
+                >
+                  <Target className="h-4 w-4 shrink-0 animate-spin text-sky-300" aria-hidden="true" />
+                  <span>Generating 5 questions from this answer...</span>
+                </div>
+              )}
 
               {interimTranscript && (
                 <article className="ml-auto max-w-[88%] rounded-2xl border border-cyan-300/30 bg-[#0E1621]/90 px-4 py-2.5 text-xs italic text-cyan-100/90">

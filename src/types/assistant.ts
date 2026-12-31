@@ -102,6 +102,7 @@ export type DiscoveryCardType = 'food' | 'bus' | 'train' | 'bus_choice';
 export interface DiscoveryPayload {
   type: DiscoveryCardType;
   title?: string;
+  locationLabel?: string;
   origin?: string;
   destination?: string;
   foodItems?: FoodCardItem[];

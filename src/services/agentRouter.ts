@@ -1263,30 +1263,59 @@ interface LiveWeatherSummary {
   spokenSummary: string;
 }
 
-async function resolveCurrentGpsCoords(): Promise<{ lat: number; lng: number; area: string } | null> {
+export interface FreshGpsLocationResult {
+  ok: boolean;
+  lat?: number;
+  lng?: number;
+  area: string;
+  error?: string;
+}
+
+/**
+ * Queries window.AndroidBridge?.getLiveLocationJson() fresh at this exact moment
+ * (no cached/hardcoded home city fallback). Falls back to fresh browser geolocation (maximumAge: 0)
+ * when running outside the native Android APK.
+ */
+export async function resolveFreshLiveGpsLocation(): Promise<FreshGpsLocationResult> {
   const bridge = typeof window !== 'undefined' ? window.AndroidBridge : undefined;
   if (bridge?.getLiveLocationJson) {
     try {
-      const parsed = safeParseJson<{ ok?: boolean; lat?: number; lng?: number; area?: string }>(
-        bridge.getLiveLocationJson(),
-        {}
-      );
-      if (
-        parsed.ok &&
-        typeof parsed.lat === 'number' &&
-        typeof parsed.lng === 'number' &&
-        Number.isFinite(parsed.lat) &&
-        Number.isFinite(parsed.lng) &&
-        (parsed.lat !== 0 || parsed.lng !== 0)
-      ) {
+      const rawJson = bridge.getLiveLocationJson();
+      const parsed = safeParseJson<{
+        ok?: boolean;
+        lat?: number;
+        lng?: number;
+        area?: string;
+        locality?: string;
+        error?: string;
+      }>(rawJson, {});
+      const area = String(parsed.area || parsed.locality || '').trim();
+      const lat =
+        typeof parsed.lat === 'number' && Number.isFinite(parsed.lat) && parsed.lat !== 0
+          ? parsed.lat
+          : undefined;
+      const lng =
+        typeof parsed.lng === 'number' && Number.isFinite(parsed.lng) && parsed.lng !== 0
+          ? parsed.lng
+          : undefined;
+
+      if (lat !== undefined && lng !== undefined) {
         return {
-          lat: parsed.lat,
-          lng: parsed.lng,
-          area: parsed.area?.trim() || `${parsed.lat.toFixed(3)}, ${parsed.lng.toFixed(3)}`,
+          ok: true,
+          lat,
+          lng,
+          area: area || `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
+        };
+      }
+      if (parsed.error) {
+        return {
+          ok: false,
+          area: '',
+          error: parsed.error,
         };
       }
     } catch {
-      // fallback to browser geolocation
+      // fall through to browser geolocation
     }
   }
 
@@ -1295,18 +1324,38 @@ async function resolveCurrentGpsCoords(): Promise<{ lat: number; lng: number; ar
       const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
         navigator.geolocation.getCurrentPosition(resolve, reject, {
           enableHighAccuracy: true,
-          timeout: 3200,
-          maximumAge: 60000,
+          timeout: 4000,
+          maximumAge: 0,
         });
       });
+      const lat = pos.coords.latitude;
+      const lng = pos.coords.longitude;
       return {
-        lat: pos.coords.latitude,
-        lng: pos.coords.longitude,
-        area: 'your current location',
+        ok: true,
+        lat,
+        lng,
+        area: `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
       };
     } catch {
-      return null;
+      // ignore geolocation error
     }
+  }
+
+  return {
+    ok: false,
+    area: '',
+    error: 'Live GPS fix unavailable. Please turn on Location/GPS and try again.',
+  };
+}
+
+async function resolveCurrentGpsCoords(): Promise<{ lat: number; lng: number; area: string } | null> {
+  const fresh = await resolveFreshLiveGpsLocation();
+  if (fresh.ok && fresh.lat !== undefined && fresh.lng !== undefined) {
+    return {
+      lat: fresh.lat,
+      lng: fresh.lng,
+      area: fresh.area || 'your current location',
+    };
   }
   return null;
 }
@@ -3112,6 +3161,9 @@ export function parseFoodDiscoveryIntent(rawInput: string): string | null {
     .trim();
 
   if (!cleaned) return null;
+  if (/\b(?:recipe|how\s+to\s+cook|how\s+to\s+make|ingredients|calories|nutrition)\b/i.test(cleaned)) {
+    return null;
+  }
 
   if (
     /^(?:i'?m\s+hungry|im\s+hungry|hungry|food\s+near\s+me|find\s+food(?:\s+nearby)?|restaurants?\s+near\s+me|where\s+to\s+eat)$/.test(

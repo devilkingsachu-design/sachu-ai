@@ -1243,17 +1243,21 @@ const QUIZ_ARRAY_SCHEMA: Record<string, unknown> = {
 };
 
 /**
- * Generates 5 high-yield MCQs strictly locked to the provided answer/topic via
- * gemini-2.5-flash (fallback gemini-2.5-flash-lite) with responseMimeType: "application/json"
+ * Generates 5 high-yield MCQs strictly locked to the provided cleaned answer text via
+ * gemini-3.5-flash-lite (fallback gemini-2.5-flash) with responseMimeType: "application/json"
  * and zero googleSearch tools so JSON never breaks. Never falls back to unrelated trivia.
  */
-export async function generateQuizQuestions({
-  settings,
-  topic,
-  sourceContext,
-}: GenerateQuizParams): Promise<QuizSessionData> {
-  const cleanTopic = topic.trim() || 'Key Concepts Review';
-  const trimmedSource = sourceContext?.trim() ?? '';
+export async function generateQuizFromContent(
+  cleanedText: string,
+  settings: StoredSettings,
+  topicTitle?: string
+): Promise<QuizSessionData> {
+  const trimmedSource = cleanedText.trim();
+  const cleanTopic = (topicTitle ?? '').trim() || 'Key Concepts Review';
+
+  if (!trimmedSource) {
+    throw new Error('No explanation text found to generate quiz questions from.');
+  }
 
   const tanglishQuizRule =
     settings.voiceLanguage === 'ta'
@@ -1261,17 +1265,17 @@ export async function generateQuizQuestions({
       : '';
 
   const systemPrompt =
-    `Generate 5 high-yield MBBS/university exam MCQs based STRICTLY and EXCLUSIVELY on the provided text about ${cleanTopic}. ` +
-    `Every single question, option, and explanation must come from ${cleanTopic}. ` +
+    `Generate 5 high-yield MBBS/academic MCQs derived STRICTLY and EXCLUSIVELY from the provided explanation text below. Never ask random general-knowledge questions outside this exact topic. ` +
     `Return ONLY a valid JSON array of 5 objects with this exact shape: [{ "question": "...", "options": ["A", "B", "C", "D"], "correctIndex": 0, "explanation": "..." }]. ` +
     'Each question MUST have EXACTLY 4 concise answer options (do NOT prefix options with "A)" or "B."). ' +
     'correctIndex MUST be an integer 0, 1, 2, or 3 pointing to the single correct option, varied across the 5 questions. ' +
     'explanation MUST be 1 crisp spoken-friendly sentence (max 30 words).' +
     tanglishQuizRule;
 
-  const userPrompt = trimmedSource
-    ? `Topic Title: ${cleanTopic}\n\nProvided Answer Text (generate ALL 5 MCQs strictly from this text ONLY):\n${trimmedSource.slice(0, 18000)}`
-    : `Topic Title: ${cleanTopic}\n\nGenerate 5 high-yield MBBS/university exam MCQs strictly focused on: ${cleanTopic}.`;
+  const userPrompt =
+    `Topic Title: ${cleanTopic}\n\n` +
+    `Provided Explanation Text (ALL 5 MCQs MUST come strictly and exclusively from this text):\n` +
+    `${trimmedSource.slice(0, 24000)}`;
 
   const activeProvider: AIProvider =
     settings.provider === 'openrouter' && settings.openRouterKey
@@ -1290,7 +1294,7 @@ export async function generateQuizQuestions({
     }
     const res = await postGeminiWithFallback(
       apiKey,
-      'gemini-2.5-flash',
+      'gemini-3.5-flash-lite',
       {
         system_instruction: {
           parts: [{ text: systemPrompt }],
@@ -1307,7 +1311,7 @@ export async function generateQuizQuestions({
           temperature: 0.15,
         },
       },
-      ['gemini-2.5-flash', 'gemini-2.5-flash-lite']
+      ['gemini-3.5-flash-lite', 'gemini-2.5-flash']
     );
 
     if (!res.ok) {
@@ -1348,8 +1352,8 @@ export async function generateQuizQuestions({
 
   const stripped = rawJson
     .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/, '')
+    .replace(/```(?:json)?/gi, '')
+    .replace(/```/g, '')
     .trim();
 
   let parsedRaw: unknown;
@@ -1428,6 +1432,15 @@ export async function generateQuizQuestions({
   };
 }
 
+export async function generateQuizQuestions({
+  settings,
+  topic,
+  sourceContext,
+}: GenerateQuizParams): Promise<QuizSessionData> {
+  const cleanedContent = (sourceContext ?? '').trim() || topic.trim();
+  return generateQuizFromContent(cleanedContent, settings, topic);
+}
+
 export interface GroundedDiscoveryParams {
   settings: StoredSettings;
   userPrompt: string;
@@ -1463,10 +1476,9 @@ export async function searchGroundedDiscovery({
     tools: [{ googleSearch: {} }],
   };
 
-  const res = await postGeminiWithFallback(apiKey, 'gemini-2.5-flash', payload, [
+  const res = await postGeminiWithFallback(apiKey, 'gemini-3.5-flash-lite', payload, [
+    'gemini-3.5-flash-lite',
     'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    ...GEMINI_FALLBACK_MODELS,
   ]);
   if (!res.ok) {
     const apiError = res.errorMessage ?? `Gemini grounded search returned HTTP ${res.status}.`;
@@ -1477,14 +1489,14 @@ export async function searchGroundedDiscovery({
   }
 
   const rawText = extractGeminiText(res.data) || '';
-  
+
   const match = rawText.match(/<SACHU_JSON>([\s\S]*?)<\/SACHU_JSON>/i);
   const jsonString = match ? match[1].trim() : rawText.trim();
 
   try {
     const cleaned = jsonString
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/\s*```$/, '')
+      .replace(/```(?:json)?/gi, '')
+      .replace(/```/g, '')
       .trim();
     return JSON.parse(cleaned);
   } catch {
@@ -1558,10 +1570,9 @@ export async function triageTodayEmails(
   };
 
   try {
-    const res = await postGeminiWithFallback(apiKey, 'gemini-2.5-flash', payload, [
+    const res = await postGeminiWithFallback(apiKey, 'gemini-3.5-flash-lite', payload, [
+      'gemini-3.5-flash-lite',
       'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
-      ...GEMINI_FALLBACK_MODELS,
     ]);
     if (!res.ok) {
       return filterPriorityEmailsLocally(emails);
