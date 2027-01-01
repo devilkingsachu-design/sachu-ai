@@ -1,8 +1,8 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import mermaid from 'mermaid';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Maximize2 } from 'lucide-react';
+import { Maximize2, Pause, Play, RotateCcw } from 'lucide-react';
 import type { ReferenceImage } from '../types/assistant';
 
 let mermaidInitialized = false;
@@ -193,12 +193,221 @@ export function parseExamPages(text: string): {
   return { pages, preamble, epilogue };
 }
 
+export interface InteractiveAnimationBlock {
+  id: string;
+  title: string;
+  html: string;
+}
+
+const ANIMATION_CONTROL_SHIM = `<script>
+(function(){
+  var _paused = false;
+  var _queued = [];
+  var _origRAF = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = function(cb){
+    if (_paused) {
+      _queued.push(cb);
+      return _queued.length;
+    }
+    return _origRAF(cb);
+  };
+  window.addEventListener('message', function(ev){
+    var d = ev && ev.data;
+    if (!d || d.type !== 'sachu_anim_toggle') return;
+    var nextPaused = Boolean(d.paused);
+    if (_paused && !nextPaused) {
+      _paused = false;
+      var batch = _queued.splice(0, _queued.length);
+      for (var i = 0; i < batch.length; i++) {
+        try { _origRAF(batch[i]); } catch (e) {}
+      }
+    } else {
+      _paused = nextPaused;
+    }
+  });
+})();
+</script>`;
+
+function injectAnimationControlShim(rawHtml: string): string {
+  const cleaned = rawHtml
+    .trim()
+    .replace(/^```(?:html)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const hasDoc = /<!doctype\s+html|<html[\s>]/i.test(cleaned);
+  const fullDoc = hasDoc
+    ? cleaned
+    : `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#020617;}</style></head><body>${cleaned}</body></html>`;
+
+  if (/<head[^>]*>/i.test(fullDoc)) {
+    return fullDoc.replace(/<head[^>]*>/i, (m) => `${m}${ANIMATION_CONTROL_SHIM}`);
+  }
+  if (/<script[^>]*>/i.test(fullDoc)) {
+    return fullDoc.replace(/<script[^>]*>/i, (m) => `${ANIMATION_CONTROL_SHIM}${m}`);
+  }
+  return `${ANIMATION_CONTROL_SHIM}${fullDoc}`;
+}
+
+export function extractInteractiveAnimations(text: string): {
+  cleanText: string;
+  animations: InteractiveAnimationBlock[];
+} {
+  const animations: InteractiveAnimationBlock[] = [];
+  const closedRegex = /<SACHU_ANIMATION\b([^>]*)>([\s\S]*?)<\/SACHU_ANIMATION>/gi;
+
+  let cleanText = text.replace(closedRegex, (_match, attrs: string, body: string) => {
+    const title =
+      attrs.match(/title\s*=\s*["']([^"']*)["']/i)?.[1]?.trim() ||
+      `Interactive Simulation ${animations.length + 1}`;
+    const html = (body ?? '').trim();
+    if (html) {
+      animations.push({
+        id: `anim-${animations.length + 1}`,
+        title,
+        html,
+      });
+    }
+    return '';
+  });
+
+  // Guard against unclosed <SACHU_ANIMATION> tags so raw HTML/JS never pollutes markdown
+  const unclosedMatch = cleanText.match(/<SACHU_ANIMATION\b([^>]*)>([\s\S]+)$/i);
+  if (unclosedMatch && unclosedMatch.index !== undefined) {
+    const attrs = unclosedMatch[1] ?? '';
+    const title =
+      attrs.match(/title\s*=\s*["']([^"']*)["']/i)?.[1]?.trim() ||
+      `Interactive Simulation ${animations.length + 1}`;
+    const body = (unclosedMatch[2] ?? '').trim();
+    if (body && /<canvas\b/i.test(body)) {
+      const closedBody = /<\/script>/i.test(body)
+        ? `${body}\n</body></html>`
+        : `${body}\n</script></body></html>`;
+      animations.push({
+        id: `anim-${animations.length + 1}`,
+        title,
+        html: closedBody,
+      });
+    }
+    cleanText = cleanText.slice(0, unclosedMatch.index);
+  }
+
+  return {
+    cleanText: cleanText.trim(),
+    animations,
+  };
+}
+
+function InteractiveAnimationCard({ animation }: { animation: InteractiveAnimationBlock }) {
+  const [paused, setPaused] = useState(false);
+  const [replayKey, setReplayKey] = useState(0);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  const animationHtml = useMemo(
+    () => injectAnimationControlShim(animation.html),
+    [animation.html]
+  );
+
+  const handleTogglePlayPause = () => {
+    const nextPaused = !paused;
+    setPaused(nextPaused);
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: 'sachu_anim_toggle', paused: nextPaused },
+        '*'
+      );
+    } catch {
+      // ignore sandbox postMessage errors
+    }
+  };
+
+  const handleReplay = () => {
+    setPaused(false);
+    setReplayKey((k) => k + 1);
+  };
+
+  return (
+    <div className="my-3 overflow-hidden rounded-2xl border border-cyan-400/35 bg-[#060D18]/95 p-3 shadow-[0_10px_28px_rgba(0,0,0,0.48)]">
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            className="inline-flex shrink-0 items-center rounded-md border border-cyan-300/40 bg-cyan-400/15 px-2 py-0.5 text-[9.5px] font-bold tracking-[0.14em] text-cyan-200 uppercase"
+            style={{ fontFamily: "'JetBrains Mono', monospace" }}
+          >
+            60 FPS
+          </span>
+          <span className="truncate text-xs font-semibold text-cyan-100">
+            {animation.title}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleTogglePlayPause}
+            aria-label={paused ? 'Play animation' : 'Pause animation'}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-300/35 bg-cyan-400/12 px-2.5 py-1 text-[10.5px] font-semibold text-cyan-100 transition-colors hover:bg-cyan-400/22"
+          >
+            {paused ? (
+              <>
+                <Play className="h-3 w-3" aria-hidden="true" />
+                <span>Play</span>
+              </>
+            ) : (
+              <>
+                <Pause className="h-3 w-3" aria-hidden="true" />
+                <span>Pause</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={handleReplay}
+            aria-label="Replay animation"
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/15 bg-white/8 px-2.5 py-1 text-[10.5px] font-semibold text-slate-100 transition-colors hover:border-cyan-300/40 hover:bg-white/15"
+          >
+            <RotateCcw className="h-3 w-3" aria-hidden="true" />
+            <span>Replay</span>
+          </button>
+        </div>
+      </div>
+
+      <iframe
+        key={replayKey}
+        ref={iframeRef}
+        title={animation.title}
+        sandbox="allow-scripts"
+        srcDoc={animationHtml}
+        className="w-full h-64 rounded-xl border border-cyan-500/30 bg-slate-950"
+      />
+    </div>
+  );
+}
+
 /**
- * Cleans an AI message by stripping <EXAM_PAGE> wrapper tags, Mermaid diagram blocks,
- * and formatting syntax so strict-context quiz generation receives pure subject text.
+ * Splits markdown so a Wikimedia Commons diagram card can be inserted directly below the
+ * first heading (`#`, `##`, `###`).
+ */
+function splitAfterFirstHeading(markdown: string): { before: string; after: string; hasHeading: boolean } {
+  const match = markdown.match(/^(?:[^\n]*\n)*?#{1,3}[ \t]+[^\n]*(?:\n|$)/);
+  if (!match || match.index === undefined) {
+    return { before: '', after: markdown, hasHeading: false };
+  }
+  const splitIdx = match.index + match[0].length;
+  return {
+    before: markdown.slice(0, splitIdx),
+    after: markdown.slice(splitIdx),
+    hasHeading: true,
+  };
+}
+
+/**
+ * Cleans an AI message by stripping <EXAM_PAGE> wrapper tags, <SACHU_ANIMATION> HTML5 canvas blocks,
+ * Mermaid diagram blocks, and formatting syntax so strict-context quiz generation receives pure subject text.
  */
 export function stripExamAndMermaidForQuiz(text: string): string {
   return text
+    .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*?<\/SACHU_ANIMATION>/gi, '\n')
+    .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*$/gi, '\n')
     .replace(/```mermaid[\s\S]*?```/gi, '\n')
     .replace(/<EXAM_PAGE\b([^>]*)>/gi, (_m, attrs: string) => {
       const title = attrs.match(/title\s*=\s*["']([^"']*)["']/i)?.[1]?.trim();
@@ -240,7 +449,7 @@ export function extractSubjectTitleFromMessage(
         /\b(?:full\s+essay|essay|long\s+answer|long\s+note|long\s+question|short\s+answer|short\s+note|short\s+question|question|notes?|summary|answer)\b/gi,
         ' '
       )
-      .replace(/\b(?:for\s+mbbs|for\s+university(?:\s+exam)?|for\s+exam|mbbs|university\s+exam|with\s+diagrams?|and\s+diagrams?|in\s+detail|please|thank\s*you)\b/gi, ' ')
+      .replace(/\b(?:for\s+mbbs|for\s+university(?:\s+exam)?|for\s+exam|mbbs|university\s+exam|with\s+(?:image\s+and\s+)?animation|with\s+diagrams?|and\s+diagrams?|in\s+detail|please|thank\s*you)\b/gi, ' ')
       .replace(/^(?:on|about|of|regarding|for|the)\s+/i, '')
       .replace(/[?.!,]+$/g, '')
       .replace(/\s+/g, ' ')
@@ -252,6 +461,8 @@ export function extractSubjectTitleFromMessage(
   }
 
   const withoutMermaidAndTags = assistantText
+    .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*?<\/SACHU_ANIMATION>/gi, '')
+    .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*$/gi, '')
     .replace(/```mermaid[\s\S]*?```/gi, '')
     .replace(/<\/?EXAM_PAGE\b[^>]*>/gi, '\n')
     .trim();
@@ -287,6 +498,7 @@ interface RichMessageContentProps {
 export function isDetailedAnswer(text: string, referenceImages?: ReferenceImage[]): boolean {
   if (referenceImages && referenceImages.length > 0) return true;
   if (/<EXAM_PAGE\b/i.test(text)) return true;
+  if (/<SACHU_ANIMATION\b/i.test(text)) return true;
   if (/```mermaid/i.test(text)) return true;
   if (/^#{1,3}\s+/m.test(text)) return true;
   if (text.trim().length >= 160) return true;
@@ -435,41 +647,41 @@ export function RichMessageContent({
       <div
         className={
           isExam
-            ? 'rounded-2xl border border-cyan-300/25 bg-[#070E17]/90 p-3.5 shadow-[0_8px_24px_rgba(0,0,0,0.4)]'
-            : 'mt-3 space-y-1.5'
+            ? 'my-3 rounded-2xl border border-cyan-300/25 bg-[#070E17]/90 p-3.5 shadow-[0_8px_24px_rgba(0,0,0,0.4)]'
+            : 'my-3 space-y-2'
         }
       >
-        <div className="mb-2 flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2">
           <span className="text-[10px] font-semibold tracking-[0.18em] text-cyan-300/95 uppercase">
-            {isExam ? 'Anatomical Diagrams' : 'Reference Images'}
+            {isExam ? 'Verified Anatomical Diagrams' : 'Verified Diagram Reference'}
           </span>
-          {isExam && (
-            <span className="text-[10px] text-slate-400">Tap diagram to zoom</span>
-          )}
+          <span className="text-[10px] text-slate-400">Tap to zoom</span>
         </div>
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-          {visibleImages.map((img, idx) => {
+        <div className={`grid gap-2.5 ${visibleImages.length === 1 ? 'grid-cols-1' : 'grid-cols-2'}`}>
+          {visibleImages.slice(0, 2).map((img, idx) => {
             const imgKey = img.thumbnailUrl || img.fullUrl;
             return (
               <button
                 key={`${imgKey}-${idx}`}
                 type="button"
                 onClick={() => onZoomImage?.(img)}
-                className="group relative cursor-pointer overflow-hidden rounded-xl border border-white/15 bg-black/60 text-left transition-all hover:border-cyan-300/65"
+                className="group relative flex cursor-pointer flex-col overflow-hidden rounded-xl border border-cyan-300/30 bg-white p-2 text-left shadow-sm transition-all hover:border-cyan-400 hover:shadow-[0_0_20px_rgba(34,211,238,0.22)]"
               >
-                <img
-                  src={img.thumbnailUrl}
-                  alt={img.title}
-                  loading="lazy"
-                  onError={() =>
-                    setFailedImageUrls((prev) => ({
-                      ...prev,
-                      [imgKey]: true,
-                    }))
-                  }
-                  className="h-32 w-full bg-[#0A131E] object-contain p-1 transition-transform duration-200 group-hover:scale-105"
-                />
-                <div className="line-clamp-2 border-t border-white/10 px-2 py-1.5 text-[10px] leading-tight text-slate-200">
+                <div className="flex h-36 w-full items-center justify-center overflow-hidden rounded-lg bg-white">
+                  <img
+                    src={img.thumbnailUrl}
+                    alt={img.title}
+                    loading="lazy"
+                    onError={() =>
+                      setFailedImageUrls((prev) => ({
+                        ...prev,
+                        [imgKey]: true,
+                      }))
+                    }
+                    className="max-h-full w-auto object-contain transition-transform duration-200 group-hover:scale-105"
+                  />
+                </div>
+                <div className="mt-1.5 line-clamp-2 border-t border-slate-200 pt-1 text-[10.5px] font-medium leading-tight text-slate-700">
                   {img.title}
                 </div>
               </button>
@@ -480,10 +692,10 @@ export function RichMessageContent({
     );
   };
 
-  const { pages, preamble, epilogue } = parseExamPages(text);
+  const { cleanText, animations } = extractInteractiveAnimations(text);
+  const { pages, preamble, epilogue } = parseExamPages(cleanText);
 
   if (pages.length > 0) {
-    const insertDiagramAfterPage = pages.length >= 2 ? 2 : 1;
     let diagramRendered = false;
 
     return (
@@ -493,9 +705,13 @@ export function RichMessageContent({
         )}
 
         {pages.map((p) => {
-          const shouldAttachDiagramAfter =
-            visibleImages.length > 0 && !diagramRendered && p.page === insertDiagramAfterPage;
-          if (shouldAttachDiagramAfter) diagramRendered = true;
+          const shouldAttachDiagramInside = visibleImages.length > 0 && !diagramRendered;
+          if (shouldAttachDiagramInside) {
+            diagramRendered = true;
+          }
+          const pageParts = shouldAttachDiagramInside
+            ? splitAfterFirstHeading(p.content)
+            : null;
 
           return (
             <div key={`${messageId}-page-${p.page}`} className="space-y-3">
@@ -511,11 +727,20 @@ export function RichMessageContent({
                     {p.title}
                   </h3>
                 </div>
-                <div className="space-y-2">
-                  {renderMarkdownContent(p.content, messageId, onZoomSvg)}
-                </div>
+                {shouldAttachDiagramInside && pageParts ? (
+                  <div className="space-y-2">
+                    {pageParts.hasHeading && pageParts.before && (
+                      <>{renderMarkdownContent(pageParts.before, messageId, onZoomSvg)}</>
+                    )}
+                    {renderDiagramsStrip(true)}
+                    {renderMarkdownContent(pageParts.after, messageId, onZoomSvg)}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {renderMarkdownContent(p.content, messageId, onZoomSvg)}
+                  </div>
+                )}
               </section>
-              {shouldAttachDiagramAfter && renderDiagramsStrip(true)}
             </div>
           );
         })}
@@ -525,14 +750,30 @@ export function RichMessageContent({
         {epilogue && (
           <div className="space-y-2">{renderMarkdownContent(epilogue, messageId, onZoomSvg)}</div>
         )}
+
+        {animations.map((anim) => (
+          <InteractiveAnimationCard key={`${messageId}-${anim.id}`} animation={anim} />
+        ))}
       </div>
     );
   }
 
+  const parts = visibleImages.length > 0 ? splitAfterFirstHeading(cleanText) : null;
+
   return (
     <div className="sachu-markdown space-y-2 text-[13.5px] leading-relaxed text-slate-100 sm:text-sm">
-      {renderMarkdownContent(text, messageId, onZoomSvg)}
-      {renderDiagramsStrip(false)}
+      {parts ? (
+        <>
+          {parts.hasHeading && parts.before && renderMarkdownContent(parts.before, messageId, onZoomSvg)}
+          {renderDiagramsStrip(false)}
+          {parts.after && renderMarkdownContent(parts.after, messageId, onZoomSvg)}
+        </>
+      ) : (
+        renderMarkdownContent(cleanText, messageId, onZoomSvg)
+      )}
+      {animations.map((anim) => (
+        <InteractiveAnimationCard key={`${messageId}-${anim.id}`} animation={anim} />
+      ))}
     </div>
   );
 }

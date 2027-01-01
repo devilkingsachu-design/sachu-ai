@@ -34,6 +34,8 @@ export const STORAGE_KEYS = {
   GEMINI_MODEL: 'sachu_gemini_model',
   WAKE_WORD_ENABLED: 'sachu_wake_word_enabled',
   WHISPER_NOTIFICATIONS: 'sachu_whisper_notifications',
+  WHATSAPP_AUTO_REPLY_ENABLED: 'sachu_wa_auto_reply_enabled',
+  WHATSAPP_AUTO_REPLY_WHITELIST: 'sachu_wa_auto_reply_whitelist',
   WALLPAPER_FITNESS_HUD: 'sachu_wallpaper_fitness_hud',
   MANUAL_STEPS: 'sachu_manual_steps',
   SECRET_DIAL_CODE: 'sachu_secret_dial_code',

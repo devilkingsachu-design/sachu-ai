@@ -6,20 +6,23 @@ import {
   EyeOff,
   Headphones,
   Loader2,
+  MessageCircle,
   Mic,
+  Plus,
   Smartphone,
   Sparkles,
   SunMedium,
   Trash2,
 } from 'lucide-react';
 import { BRANDING, GEMINI_MODELS, getActiveVoiceId } from '../config/branding';
-import { validateApiKey } from '../services/aiClient';
+import { normalizePhoneKey, validateApiKey } from '../services/aiClient';
 import type {
   AIProvider,
   GeminiModelId,
   StoredSettings,
   UserHonorific,
   VoiceLanguage,
+  WhatsAppWhitelistEntry,
 } from '../types/assistant';
 import { PermissionHub } from './PermissionHub';
 
@@ -48,11 +51,74 @@ export function EvoHomeSettings({
   const [showOpenRouterKey, setShowOpenRouterKey] = useState(false);
   const [showElevenLabsKey, setShowElevenLabsKey] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [waNumberInput, setWaNumberInput] = useState('');
+  const [waLabelInput, setWaLabelInput] = useState('');
+  const [waBulkInput, setWaBulkInput] = useState('');
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     message: string;
     savedInPreview?: boolean;
   } | null>(null);
+
+  const handleAddSingleWhitelistNumber = () => {
+    const rawNum = waNumberInput.trim();
+    const key = normalizePhoneKey(rawNum);
+    if (!key) {
+      onNotice('Enter a valid phone number (at least 7–10 digits).');
+      return;
+    }
+    const current = settings.whatsappAutoReplyWhitelist ?? [];
+    if (current.some((e) => normalizePhoneKey(e.number) === key)) {
+      onNotice('That number is already in your allowed list.');
+      return;
+    }
+    const label = waLabelInput.trim();
+    const next: WhatsAppWhitelistEntry[] = [
+      ...current,
+      label ? { number: rawNum, label } : { number: rawNum },
+    ];
+    onUpdateSettings({ whatsappAutoReplyWhitelist: next });
+    setWaNumberInput('');
+    setWaLabelInput('');
+    onNotice(`Added ${label ? `${label} (${rawNum})` : rawNum} to WhatsApp auto-reply list.`);
+  };
+
+  const handleAddBulkWhitelistNumbers = () => {
+    const raw = waBulkInput.trim();
+    if (!raw) return;
+    const tokens = raw
+      .split(/[\n,;]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const current = settings.whatsappAutoReplyWhitelist ?? [];
+    const seen = new Set(current.map((e) => normalizePhoneKey(e.number)).filter(Boolean));
+    const additions: WhatsAppWhitelistEntry[] = [];
+    for (const token of tokens) {
+      const key = normalizePhoneKey(token);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      additions.push({ number: token });
+    }
+    if (additions.length === 0) {
+      onNotice('No new valid phone numbers found in bulk input.');
+      return;
+    }
+    const next = [...current, ...additions];
+    onUpdateSettings({ whatsappAutoReplyWhitelist: next });
+    setWaBulkInput('');
+    onNotice(`Added ${additions.length} number${additions.length === 1 ? '' : 's'} to WhatsApp auto-reply list.`);
+  };
+
+  const handleDeleteWhitelistNumber = (index: number) => {
+    const current = settings.whatsappAutoReplyWhitelist ?? [];
+    const next = current.filter((_, idx) => idx !== index);
+    onUpdateSettings({ whatsappAutoReplyWhitelist: next });
+  };
+
+  const handleClearWhitelist = () => {
+    onUpdateSettings({ whatsappAutoReplyWhitelist: [] });
+    onNotice('Cleared all WhatsApp auto-reply allowed numbers.');
+  };
 
   const handleSetDefaultAssistant = () => {
     if (window.AndroidBridge?.setDefaultAssistant) {
@@ -359,6 +425,164 @@ export function EvoHomeSettings({
                     RUN BRIEFING
                   </button>
                 </div>
+              </div>
+            </section>
+
+            {/* c3b) WHATSAPP AUTO-REPLY (PERSONAL CHATS ONLY, UNLIMITED WHITELIST) */}
+            <section className="rounded-2xl border border-emerald-400/25 bg-[#0E1218] p-5 space-y-4">
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-start gap-2.5">
+                  <MessageCircle className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300" aria-hidden="true" />
+                  <div>
+                    <h2 className="text-xs font-semibold tracking-[0.18em] text-white">
+                      WHATSAPP AUTO-REPLY: {settings.whatsappAutoReplyEnabled ? 'ON' : 'OFF'}
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-400">
+                      Silently auto-replies ONLY to 1-on-1 personal chats from your allowed numbers below. All group chats are strictly blocked.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.whatsappAutoReplyEnabled}
+                  aria-label="Toggle WhatsApp Auto-Reply"
+                  onClick={() => {
+                    const next = !settings.whatsappAutoReplyEnabled;
+                    onUpdateSettings({ whatsappAutoReplyEnabled: next });
+                    onNotice(
+                      next
+                        ? 'WhatsApp Auto-Reply turned ON (personal whitelisted chats only).'
+                        : 'WhatsApp Auto-Reply turned OFF.'
+                    );
+                  }}
+                  className={`flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-1 ring-1 ring-inset transition-colors ${
+                    settings.whatsappAutoReplyEnabled
+                      ? 'bg-emerald-500/40 ring-emerald-300/75'
+                      : 'bg-black/60 ring-white/15'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none block h-5 w-5 rounded-full transition-transform duration-200 ${
+                      settings.whatsappAutoReplyEnabled
+                        ? 'translate-x-5 bg-emerald-200 shadow-[0_0_10px_rgba(52,211,153,0.85)]'
+                        : 'translate-x-0 bg-slate-400'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="border-t border-white/10 pt-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[11px] font-semibold tracking-[0.16em] text-emerald-200">
+                    AUTO-REPLY ALLOWED NUMBERS ({(settings.whatsappAutoReplyWhitelist ?? []).length})
+                  </h3>
+                  {(settings.whatsappAutoReplyWhitelist ?? []).length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearWhitelist}
+                      className="cursor-pointer text-[11px] font-medium text-rose-300 transition-colors hover:text-rose-200"
+                    >
+                      Clear All
+                    </button>
+                  )}
+                </div>
+
+                {/* Single-number entry with optional label */}
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="tel"
+                    value={waNumberInput}
+                    onChange={(e) => setWaNumberInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddSingleWhitelistNumber();
+                      }
+                    }}
+                    placeholder="Phone number (e.g. +91 9876543210)"
+                    autoComplete="off"
+                    className="h-10 flex-1 rounded-xl border border-white/15 bg-black/60 px-3.5 text-xs text-white placeholder:text-slate-500 focus:border-emerald-300/60 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={waLabelInput}
+                    onChange={(e) => setWaLabelInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddSingleWhitelistNumber();
+                      }
+                    }}
+                    placeholder="Label (optional)"
+                    autoComplete="off"
+                    className="h-10 w-full rounded-xl border border-white/15 bg-black/60 px-3.5 text-xs text-white placeholder:text-slate-500 focus:border-emerald-300/60 focus:outline-none sm:w-36"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddSingleWhitelistNumber}
+                    className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-emerald-300/40 bg-emerald-500/15 px-3.5 text-xs font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/25"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Add</span>
+                  </button>
+                </div>
+
+                {/* Comma / newline-separated bulk entry (unlimited 20-100+ numbers) */}
+                <div className="space-y-2">
+                  <textarea
+                    rows={2}
+                    value={waBulkInput}
+                    onChange={(e) => setWaBulkInput(e.target.value)}
+                    placeholder="Bulk add: paste comma or newline-separated numbers (no limit)…"
+                    className="w-full rounded-xl border border-white/15 bg-black/60 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:border-emerald-300/60 focus:outline-none"
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleAddBulkWhitelistNumbers}
+                      disabled={!waBulkInput.trim()}
+                      className="inline-flex h-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/5 px-3 text-[11px] font-medium text-slate-200 transition-colors hover:border-emerald-300/40 hover:bg-emerald-500/15 hover:text-emerald-100 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Add Bulk Numbers
+                    </button>
+                  </div>
+                </div>
+
+                {/* Scrollable list of allowed numbers */}
+                {(settings.whatsappAutoReplyWhitelist ?? []).length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-white/10 bg-black/30 px-3.5 py-3 text-center text-[11px] text-slate-500">
+                    No numbers added yet. Auto-reply stays dormant until you add allowed numbers.
+                  </div>
+                ) : (
+                  <div className="max-h-48 overflow-y-auto divide-y divide-white/8 rounded-xl border border-white/10 bg-black/45">
+                    {(settings.whatsappAutoReplyWhitelist ?? []).map((entry, idx) => (
+                      <div
+                        key={`${normalizePhoneKey(entry.number)}-${idx}`}
+                        className="flex items-center justify-between gap-2 px-3.5 py-2"
+                      >
+                        <div className="min-w-0 truncate">
+                          {entry.label && (
+                            <span className="mr-2 text-xs font-medium text-white">
+                              {entry.label}
+                            </span>
+                          )}
+                          <span className="font-mono text-[11px] text-emerald-200/90">
+                            {entry.number}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteWhitelistNumber(idx)}
+                          aria-label={`Remove ${entry.label || entry.number}`}
+                          className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-rose-500/15 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </section>
 

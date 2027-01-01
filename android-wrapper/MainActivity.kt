@@ -407,16 +407,24 @@ class MainActivity : Activity() {
         ) {
             WakeWordService.startService(this)
         }
+
+        // Execute Android 15 lock-screen scheduled call if launched via AlarmManager
+        handleScheduledCallIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         if (intent == null) return
         setIntent(intent)
+        val isScheduledCallIntent = intent.action == AndroidBridge.ACTION_EXECUTE_SCHEDULED_CALL
         val isEarpieceCallIntent =
             intent.getBooleanExtra(SecretDialerReceiver.EXTRA_START_EARPIECE_AI_CALL, false)
-        if (!isEarpieceCallIntent && !AndroidBridge.isMasterPowerOn(this)) return
+        if (!isEarpieceCallIntent && !isScheduledCallIntent && !AndroidBridge.isMasterPowerOn(this)) return
         configureLockScreenWakeFlags()
+        if (isScheduledCallIntent) {
+            handleScheduledCallIntent(intent)
+            return
+        }
         captureWakeIntent(intent)
         if (pendingStartEarpieceCall && webPageLoaded && this::webView.isInitialized) {
             deliverEarpieceCallToWeb()
@@ -432,6 +440,36 @@ class MainActivity : Activity() {
                 deliverWakeStateToWeb(isLocked)
                 pendingWakeTriggered = false
             }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleScheduledCallIntent(src: Intent?) {
+        if (src?.action != AndroidBridge.ACTION_EXECUTE_SCHEDULED_CALL) return
+        val phoneNumber = src.getStringExtra(AndroidBridge.EXTRA_CALL_NUMBER)?.trim().orEmpty()
+        val contactName = src.getStringExtra(AndroidBridge.EXTRA_CALL_NAME)?.trim().orEmpty()
+            .ifEmpty { phoneNumber }
+        // Clear action so duplicate lifecycle replays never re-dial
+        src.action = ""
+        if (phoneNumber.isEmpty()) return
+
+        configureLockScreenWakeFlags()
+        Log.i(TAG, "Executing scheduled call to $contactName ($phoneNumber)")
+
+        if (this::androidBridge.isInitialized) {
+            androidBridge.speak("Calling $contactName as scheduled")
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) {
+            try {
+                val dialIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(phoneNumber)}")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(dialIntent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Scheduled call dial failed: ${e.message}")
+            }
+        } else {
+            Log.w(TAG, "Scheduled call skipped: CALL_PHONE permission missing.")
         }
     }
 

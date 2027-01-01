@@ -17,11 +17,13 @@ export type AssistantStatus =
   | 'SYSTEM OFFLINE';
 
 export interface ChatAttachment {
-  kind: 'image' | 'document';
+  kind: 'image' | 'video' | 'document';
   name: string;
   mimeType: string;
   dataUrl: string;
   sizeBytes?: number;
+  frameCount?: number;
+  durationSec?: number;
 }
 
 export interface UnreadMessageItem {
@@ -179,6 +181,12 @@ export interface BriefingData {
   usage: TodayAppUsagePayload;
 }
 
+export interface GeneratedImageData {
+  url: string;
+  prompt: string;
+  source: 'pollinations' | 'gemini';
+}
+
 export interface ChatMessage {
   id: string;
   role: 'assistant' | 'user';
@@ -188,9 +196,15 @@ export interface ChatMessage {
   attachment?: ChatAttachment;
   unreadAppGroups?: UnreadAppGroup[];
   referenceImages?: ReferenceImage[];
+  generatedImage?: GeneratedImageData;
   quiz?: QuizSessionData;
   discovery?: DiscoveryPayload;
   briefing?: BriefingData;
+}
+
+export interface WhatsAppWhitelistEntry {
+  number: string;
+  label?: string;
 }
 
 export interface StoredSettings {
@@ -202,6 +216,8 @@ export interface StoredSettings {
   geminiModel: GeminiModelId;
   wakeWordEnabled: boolean;
   whisperNotificationsEnabled: boolean;
+  whatsappAutoReplyEnabled: boolean;
+  whatsappAutoReplyWhitelist: WhatsAppWhitelistEntry[];
   wallpaperFitnessHudEnabled: boolean;
   honorific: UserHonorific;
   voiceLanguage: VoiceLanguage;
@@ -432,6 +448,13 @@ export interface ActionPlanStatusEvent {
   path?: string;
 }
 
+export interface ContactCandidateItem {
+  name: string;
+  number: string;
+  formattedNumber: string;
+  score: number;
+}
+
 export interface PendingConfirmation {
   id: string;
   kind:
@@ -441,12 +464,15 @@ export interface PendingConfirmation {
     | 'delete_pending_file'
     | 'open_permission_settings'
     | 'call_contact'
+    | 'schedule_call'
+    | 'call_disambiguation'
     | 'uninstall_app';
   title: string;
   description: string;
   confirmLabel: string;
   files?: UnwantedFileItem[];
   selectedPaths?: string[];
+  candidates?: ContactCandidateItem[];
   payload: Record<string, string>;
 }
 
@@ -543,6 +569,8 @@ export interface AndroidBridgeAPI {
   getRecentSms?: (limit: number) => string;
   sendSms?: (number: string, body: string) => string;
   getContactsJson?: () => string;
+  resolveContactByName?: (queryName: string) => string;
+  scheduleNativeCall?: (contactName: string, phoneNumber: string, delayMillis: number) => string;
   callContact?: (numberOrName: string) => string;
   sendWhatsAppDirect?: (contactName: string, messageText: string) => string;
   sendWhatsAppText?: (contactName: string, message: string) => string;
@@ -593,6 +621,9 @@ export interface AndroidBridgeAPI {
   syncElevenLabsApiKey?: (apiKey: string) => void;
   syncVoiceConfig?: (apiKey: string, voiceId: string, honorific: string) => void;
   syncGeminiApiKey?: (apiKey: string) => void;
+  syncOpenRouterApiKey?: (apiKey: string) => void;
+  setWhatsAppAutoReplyConfig?: (enabled: boolean, numbersJson: string) => void;
+  getWhatsAppAutoReplyConfigJson?: () => string;
   openExternalUrl?: (url: string) => void;
   saveAndSharePdf?: (fileName: string, base64Data: string) => string;
   speak?: (text: string) => void;

@@ -161,10 +161,13 @@ export async function exportMessageToPdf(message: ChatMessage): Promise<PdfExpor
   let diagramCursor = 0;
 
   const renderMarkdownSection = (sectionText: string) => {
-    const textWithoutMermaid = sectionText.replace(
-      /```mermaid[\s\S]*?```/gi,
-      '\n[[DIAGRAM_PLACEHOLDER]]\n'
-    );
+    const textWithoutMermaid = sectionText
+      .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*?<\/SACHU_ANIMATION>/gi, '\n[Interactive 60fps animation available in Sachu AI app]\n')
+      .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*$/gi, '')
+      .replace(
+        /```mermaid[\s\S]*?```/gi,
+        '\n[[DIAGRAM_PLACEHOLDER]]\n'
+      );
     const lines = textWithoutMermaid.split(/\r?\n/);
     let inCodeBlock = false;
 

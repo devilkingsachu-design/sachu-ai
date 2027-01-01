@@ -24,6 +24,11 @@ class CallRejectActionReceiver : BroadcastReceiver() {
         const val REJECT_MESSAGE_MAAM =
             "Greetings, this is Sachu AI, Ma'am's personal AI assistant. She has stepped away from her phone right now, so I have declined the call on her behalf. Please reply here and I will pass your message along right away."
 
+        @Volatile
+        private var lastActionAtMs: Long = 0L
+        private const val ACTION_DEBOUNCE_MS = 10_000L
+        private val actionDebounceLock = Any()
+
         fun getSavedHonorific(context: Context): String {
             return try {
                 val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -94,6 +99,20 @@ class CallRejectActionReceiver : BroadcastReceiver() {
         if (!AndroidBridge.isMasterPowerOn(context)) return
         if (intent?.action != IncomingCallReceiver.ACTION_REJECT_AND_REPLY) return
 
+        val shouldProceed = synchronized(actionDebounceLock) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (lastActionAtMs != 0L && (now - lastActionAtMs) in 0 until ACTION_DEBOUNCE_MS) {
+                false
+            } else {
+                lastActionAtMs = now
+                true
+            }
+        }
+        if (!shouldProceed) {
+            Log.i(TAG, "Debounced duplicate AI Reject & Reply broadcast within 10s window.")
+            return
+        }
+
         val callerNumber = intent.getStringExtra(IncomingCallReceiver.EXTRA_CALLER_NUMBER).orEmpty().trim()
         val callerName = intent.getStringExtra(IncomingCallReceiver.EXTRA_CALLER_NAME).orEmpty().trim()
 
@@ -106,7 +125,8 @@ class CallRejectActionReceiver : BroadcastReceiver() {
         } catch (_: Exception) {
         }
 
-        // Delegate to AndroidBridge helper method
+        // Delegate to AndroidBridge helper method (pause call-colliding listeners safely first)
+        AndroidBridge.suspendAudioForPhoneCall(context.applicationContext)
         AndroidBridge.executeAiRejectAndReply(context.applicationContext, callerNumber, callerName)
     }
 }

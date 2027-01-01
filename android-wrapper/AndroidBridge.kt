@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlarmManager
+import android.app.PendingIntent
 import android.app.AppOpsManager
 import android.app.KeyguardManager
 import android.app.NotificationManager
@@ -108,6 +109,13 @@ class AndroidBridge(
         const val KEY_ELEVENLABS_VOICE_ID = "elevenlabs_voice_id"
         const val KEY_USER_HONORIFIC = "user_honorific"
         const val KEY_VOICE_LANGUAGE = "voice_language"
+        const val KEY_OPENROUTER_API_KEY = "openrouter_api_key"
+        const val KEY_WHATSAPP_AUTO_REPLY_ENABLED = "whatsapp_auto_reply_enabled"
+        const val KEY_WHATSAPP_AUTO_REPLY_WHITELIST_JSON = "whatsapp_auto_reply_whitelist_json"
+        const val CALL_EVENT_DEBOUNCE_MS = 10_000L
+        const val ACTION_EXECUTE_SCHEDULED_CALL = "com.sachu.assistant.ACTION_EXECUTE_SCHEDULED_CALL"
+        const val EXTRA_CALL_NAME = "EXTRA_CALL_NAME"
+        const val EXTRA_CALL_NUMBER = "EXTRA_CALL_NUMBER"
         const val VOICE_ID_MALE = "TDTTIZEngvvWARkECefs"
         const val VOICE_ID_FEMALE = "weA4Q36twV5kwSaTEL0Q"
         const val VOICE_ID_TAMIL_RAJAN = "NsQE1nARp8lz1QelRCh9"
@@ -115,9 +123,105 @@ class AndroidBridge(
         const val UTTERANCE_WA_VOICE_NOTE = "wa_voice_note"
 
         private val speechExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+        private val callDebounceLock = Any()
 
         @Volatile
         private var sharedMediaPlayer: MediaPlayer? = null
+
+        @Volatile
+        var isPhoneCallActive: Boolean = false
+
+        @Volatile
+        var lastCallEventAtMs: Long = 0L
+
+        @Volatile
+        private var savedAudioModeBeforeCall: Int = AudioManager.MODE_NORMAL
+
+        @Volatile
+        private var wasAudioSuspendedForCall: Boolean = false
+
+        fun tryAcquireCallEventDebounce(minGapMs: Long = CALL_EVENT_DEBOUNCE_MS): Boolean {
+            synchronized(callDebounceLock) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (lastCallEventAtMs != 0L && (now - lastCallEventAtMs) in 0 until minGapMs) {
+                    return false
+                }
+                lastCallEventAtMs = now
+                return true
+            }
+        }
+
+        fun isTelephonyOrAudioCallActive(context: Context): Boolean {
+            if (isPhoneCallActive) return true
+            try {
+                val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am != null && (
+                        am.mode == AudioManager.MODE_IN_CALL ||
+                            am.mode == AudioManager.MODE_RINGTONE
+                        )
+                ) {
+                    return true
+                }
+            } catch (_: Exception) {
+                // ignore
+            }
+            try {
+                if (ContextCompat.checkSelfPermission(
+                        context.applicationContext,
+                        Manifest.permission.READ_PHONE_STATE
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    val tm = context.applicationContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                    @Suppress("DEPRECATION")
+                    val callState = tm?.callState ?: TelephonyManager.CALL_STATE_IDLE
+                    if (callState == TelephonyManager.CALL_STATE_RINGING ||
+                        callState == TelephonyManager.CALL_STATE_OFFHOOK
+                    ) {
+                        return true
+                    }
+                }
+            } catch (_: Exception) {
+                // ignore
+            }
+            return false
+        }
+
+        fun suspendAudioForPhoneCall(context: Context) {
+            isPhoneCallActive = true
+            releaseSharedMediaPlayer()
+            try {
+                val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am != null && !wasAudioSuspendedForCall) {
+                    savedAudioModeBeforeCall = am.mode
+                    wasAudioSuspendedForCall = true
+                    @Suppress("DEPRECATION")
+                    am.abandonAudioFocus(null)
+                }
+            } catch (_: Exception) {
+                // ignore
+            }
+            WakeWordService.pauseForPhoneCall(context.applicationContext)
+            SachuNotificationListenerService.pauseForPhoneCall()
+        }
+
+        fun restoreAudioAfterPhoneCall(context: Context) {
+            isPhoneCallActive = false
+            try {
+                val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am != null && wasAudioSuspendedForCall) {
+                    wasAudioSuspendedForCall = false
+                    if (am.mode == AudioManager.MODE_IN_COMMUNICATION || am.mode == AudioManager.MODE_RINGTONE) {
+                        am.mode = AudioManager.MODE_NORMAL
+                    }
+                    savedAudioModeBeforeCall = AudioManager.MODE_NORMAL
+                    @Suppress("DEPRECATION")
+                    am.abandonAudioFocus(null)
+                }
+            } catch (_: Exception) {
+                wasAudioSuspendedForCall = false
+            }
+            WakeWordService.resumeAfterPhoneCall(context.applicationContext)
+        }
 
         fun getVoiceLanguage(context: Context): String {
             return try {
@@ -725,6 +829,10 @@ class AndroidBridge(
         @SuppressLint("MissingPermission")
         fun executeAiRejectAndReply(context: Context, callerNumber: String, callerName: String) {
             if (!isMasterPowerOn(context)) return
+            if (!tryAcquireCallEventDebounce(CALL_EVENT_DEBOUNCE_MS)) {
+                Log.i("AIRejectReply", "Ignoring duplicate AI Reject & Reply trigger within 10s debounce window.")
+                return
+            }
 
             // 1. Immediately reject the call via TelecomManager.endCall()
             try {
@@ -1191,43 +1299,143 @@ class AndroidBridge(
             }
         }
 
-        fun resolveContactNumberStatic(context: Context, nameQuery: String): String? {
+        data class ContactCandidate(
+            val name: String,
+            val number: String,
+            val formattedNumber: String,
+            val score: Int
+        )
+
+        fun cleanContactText(raw: String): String {
+            return raw
+                .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
+
+        fun levenshteinDistance(aRaw: String, bRaw: String): Int {
+            val a = aRaw.lowercase(Locale.ROOT)
+            val b = bRaw.lowercase(Locale.ROOT)
+            if (a == b) return 0
+            if (a.isEmpty()) return b.length
+            if (b.isEmpty()) return a.length
+            val prev = IntArray(b.length + 1) { it }
+            val curr = IntArray(b.length + 1)
+            for (i in 1..a.length) {
+                curr[0] = i
+                for (j in 1..b.length) {
+                    val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                    curr[j] = minOf(
+                        curr[j - 1] + 1,
+                        prev[j] + 1,
+                        prev[j - 1] + cost
+                    )
+                }
+                System.arraycopy(curr, 0, prev, 0, prev.size)
+            }
+            return prev[b.length]
+        }
+
+        fun formatDisplayPhoneNumber(raw: String): String {
+            val trimmed = raw.trim()
+            val digits = trimmed.replace(Regex("[^0-9]"), "")
+            return when {
+                digits.length == 12 && digits.startsWith("91") ->
+                    "+91 ${digits.substring(2, 7)} ${digits.substring(7)}"
+                digits.length == 10 ->
+                    "${digits.substring(0, 5)} ${digits.substring(5)}"
+                else -> trimmed
+            }
+        }
+
+        private fun scoreContactMatch(cleanDisplayName: String, cleanQuery: String): Int {
+            if (cleanDisplayName.isEmpty() || cleanQuery.isEmpty()) return 0
+            val nameLower = cleanDisplayName.lowercase(Locale.ROOT)
+            val queryLower = cleanQuery.lowercase(Locale.ROOT)
+
+            // 1. Exact Match (100 pts)
+            if (nameLower == queryLower) return 100
+
+            val words = nameLower.split(Regex("\\s+")).filter { it.isNotEmpty() }
+
+            // 2. Exact Whole-Word Match (85 pts)
+            if (words.any { it == queryLower }) return 85
+
+            // 3. Starts-With Match (65 pts) — only if length difference <= 3
+            if (nameLower.startsWith(queryLower) && (nameLower.length - queryLower.length) <= 3) {
+                return 65
+            }
+
+            // 4. Close Phonetic / Spelling Match (50 pts) — Levenshtein distance <= 2 on whole words
+            if (queryLower.length >= 3) {
+                val wordMatch = words.any { word ->
+                    kotlin.math.abs(word.length - queryLower.length) <= 2 &&
+                        levenshteinDistance(word, queryLower) <= 2
+                }
+                if (wordMatch) return 50
+                if (queryLower.contains(' ') &&
+                    kotlin.math.abs(nameLower.length - queryLower.length) <= 2 &&
+                    levenshteinDistance(nameLower, queryLower) <= 2
+                ) {
+                    return 50
+                }
+            }
+
+            return 0
+        }
+
+        fun resolveContactsRankedStatic(context: Context, queryName: String): List<ContactCandidate> {
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
-                return null
+                return emptyList()
             }
-            val bridge = activeInstance?.get()
-            if (bridge != null) {
-                return bridge.resolveContactNumber(nameQuery)
-            }
-            val cleaned = SachuNotificationListenerService.cleanSenderTitle(nameQuery)
-            if (cleaned.isEmpty()) return null
-            return try {
+            val cleanedQuery = cleanContactText(SachuNotificationListenerService.cleanSenderTitle(queryName))
+            if (cleanedQuery.isEmpty()) return emptyList()
+
+            val bestByNormalizedNumber = LinkedHashMap<String, ContactCandidate>()
+            try {
                 context.contentResolver.query(
                     ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                     arrayOf(
                         ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
                         ContactsContract.CommonDataKinds.Phone.NUMBER
                     ),
-                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-                    arrayOf("%$cleaned%"),
+                    null,
+                    null,
                     "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
                 )?.use { cursor ->
-                    val lowerQuery = cleaned.lowercase(Locale.ROOT)
-                    var firstValid: String? = null
                     while (cursor.moveToNext()) {
-                        val name = cursor.getString(0)?.trim().orEmpty()
+                        val rawName = cursor.getString(0)?.trim().orEmpty()
                         val rawNum = cursor.getString(1)?.trim().orEmpty()
-                        if (name.isEmpty() || rawNum.isEmpty()) continue
-                        val single = normalizeSinglePhoneNumber(rawNum) ?: continue
-                        if (name.lowercase(Locale.ROOT) == lowerQuery) return single
-                        if (firstValid == null) firstValid = single
+                        if (rawName.isEmpty() || rawNum.isEmpty()) continue
+                        val normalizedNum = normalizeSinglePhoneNumber(rawNum) ?: continue
+                        val cleanDisplayName = cleanContactText(rawName)
+                        val score = scoreContactMatch(cleanDisplayName, cleanedQuery)
+                        if (score <= 0) continue
+                        val dedupKey = normalizedNum.replace(Regex("[^0-9]"), "").let {
+                            if (it.length >= 10) it.takeLast(10) else it
+                        }
+                        val candidate = ContactCandidate(
+                            name = rawName,
+                            number = normalizedNum,
+                            formattedNumber = formatDisplayPhoneNumber(normalizedNum),
+                            score = score
+                        )
+                        val existing = bestByNormalizedNumber[dedupKey]
+                        if (existing == null || candidate.score > existing.score) {
+                            bestByNormalizedNumber[dedupKey] = candidate
+                        }
                     }
-                    firstValid
                 }
             } catch (e: Exception) {
-                Log.e("SachuBridge", "resolveContactNumberStatic failed: ${e.message}")
-                null
+                Log.e("SachuBridge", "resolveContactsRankedStatic failed: ${e.message}")
             }
+
+            return bestByNormalizedNumber.values
+                .sortedWith(compareByDescending<ContactCandidate> { it.score }.thenBy { it.name.lowercase(Locale.ROOT) })
+        }
+
+        fun resolveContactNumberStatic(context: Context, nameQuery: String): String? {
+            return resolveContactsRankedStatic(context, nameQuery).firstOrNull()?.number
         }
 
         fun sendSmsFromService(context: Context, target: String, body: String): Pair<Boolean, String> {
@@ -1832,6 +2040,32 @@ class AndroidBridge(
         prefs.edit()
             .putString(SachuNotificationListenerService.KEY_GEMINI_API_KEY, apiKey.trim())
             .apply()
+    }
+
+    @JavascriptInterface
+    fun syncOpenRouterApiKey(apiKey: String) {
+        prefs.edit()
+            .putString(KEY_OPENROUTER_API_KEY, apiKey.trim())
+            .apply()
+    }
+
+    @JavascriptInterface
+    fun setWhatsAppAutoReplyConfig(enabled: Boolean, numbersJson: String) {
+        val cleanJson = numbersJson.trim().ifEmpty { "[]" }
+        prefs.edit()
+            .putBoolean(KEY_WHATSAPP_AUTO_REPLY_ENABLED, enabled)
+            .putString(KEY_WHATSAPP_AUTO_REPLY_WHITELIST_JSON, cleanJson)
+            .apply()
+    }
+
+    @JavascriptInterface
+    fun getWhatsAppAutoReplyConfigJson(): String {
+        val enabled = prefs.getBoolean(KEY_WHATSAPP_AUTO_REPLY_ENABLED, false)
+        val numbersJson = prefs.getString(KEY_WHATSAPP_AUTO_REPLY_WHITELIST_JSON, "[]") ?: "[]"
+        return JSONObject().apply {
+            put("enabled", enabled)
+            put("numbersJson", numbersJson)
+        }.toString()
     }
 
     @JavascriptInterface
@@ -4801,6 +5035,151 @@ class AndroidBridge(
         }
     }
 
+    @JavascriptInterface
+    fun resolveContactByName(queryName: String): String {
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("query", queryName.trim())
+                put("ambiguous", false)
+                put("message", "READ_CONTACTS permission is required.")
+                put("candidates", JSONArray())
+            }.toString()
+        }
+        val query = queryName.trim()
+        val ranked = resolveContactsRankedStatic(context, query)
+        if (ranked.isEmpty()) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("query", query)
+                put("ambiguous", false)
+                put("message", "Could not find a matching contact for '$query'.")
+                put("candidates", JSONArray())
+            }.toString()
+        }
+        val topScore = ranked.first().score
+        val topTies = ranked.filter { it.score == topScore }
+        val candidatesArr = JSONArray()
+        for (c in topTies) {
+            candidatesArr.put(
+                JSONObject().apply {
+                    put("name", c.name)
+                    put("number", c.number)
+                    put("formattedNumber", c.formattedNumber)
+                    put("score", c.score)
+                }
+            )
+        }
+        val best = topTies.first()
+        val matchObj = JSONObject().apply {
+            put("name", best.name)
+            put("number", best.number)
+            put("formattedNumber", best.formattedNumber)
+            put("score", best.score)
+        }
+        return JSONObject().apply {
+            put("ok", true)
+            put("query", query)
+            put("topScore", topScore)
+            put("ambiguous", topTies.size > 1)
+            put("match", matchObj)
+            put("candidates", candidatesArr)
+        }.toString()
+    }
+
+    @SuppressLint("MissingPermission")
+    @JavascriptInterface
+    fun scheduleNativeCall(contactName: String, phoneNumber: String, delayMillis: Long): String {
+        if (!isMasterPowerOn(context)) return statusJson(false, POWER_OFF_ERROR_MESSAGE)
+        if (!hasPermission(Manifest.permission.CALL_PHONE)) {
+            return statusJson(false, "CALL_PHONE permission is required.")
+        }
+        val targetNumber = normalizeSinglePhoneNumber(phoneNumber.trim())
+            ?: return statusJson(false, "Invalid phone number for '$contactName'.")
+        if (!isDialablePhoneLength(targetNumber)) {
+            return statusJson(false, "Refusing to schedule call to invalid phone number ($targetNumber).")
+        }
+        val safeDelayMs = delayMillis.coerceAtLeast(1_000L)
+        val triggerAtMillis = System.currentTimeMillis() + safeDelayMs
+        val cleanName = contactName.trim().ifEmpty { formatDisplayPhoneNumber(targetNumber) }
+        val formattedNumber = formatDisplayPhoneNumber(targetNumber)
+
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            ?: return statusJson(false, "AlarmManager unavailable on this device.")
+
+        val requestCode = (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
+        val callActivityIntent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_EXECUTE_SCHEDULED_CALL
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_CALL_NAME, cleanName)
+            putExtra(EXTRA_CALL_NUMBER, targetNumber)
+        }
+        val pendingActivityIntent = PendingIntent.getActivity(
+            context,
+            requestCode,
+            callActivityIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val timeLabel = try {
+            java.text.SimpleDateFormat("h:mm a", Locale.getDefault()).format(java.util.Date(triggerAtMillis))
+        } catch (_: Exception) {
+            ""
+        }
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingActivityIntent)
+                JSONObject().apply {
+                    put("ok", true)
+                    put("exact", false)
+                    put("needsExactAlarmPermission", true)
+                    put("contactName", cleanName)
+                    put("phoneNumber", targetNumber)
+                    put("formattedNumber", formattedNumber)
+                    put("triggerAtMillis", triggerAtMillis)
+                    put(
+                        "message",
+                        "Scheduled call to $cleanName ($formattedNumber)${if (timeLabel.isNotEmpty()) " at $timeLabel" else ""}. Please allow 'Alarms & reminders' in Settings for exact lock-screen wake-up."
+                    )
+                }.toString()
+            } else {
+                val info = AlarmManager.AlarmClockInfo(triggerAtMillis, pendingActivityIntent)
+                alarmManager.setAlarmClock(info, pendingActivityIntent)
+                JSONObject().apply {
+                    put("ok", true)
+                    put("exact", true)
+                    put("needsExactAlarmPermission", false)
+                    put("contactName", cleanName)
+                    put("phoneNumber", targetNumber)
+                    put("formattedNumber", formattedNumber)
+                    put("triggerAtMillis", triggerAtMillis)
+                    put(
+                        "message",
+                        "Scheduled exact call to $cleanName ($formattedNumber)${if (timeLabel.isNotEmpty()) " at $timeLabel" else ""}."
+                    )
+                }.toString()
+            }
+        } catch (e: SecurityException) {
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingActivityIntent)
+            JSONObject().apply {
+                put("ok", true)
+                put("exact", false)
+                put("needsExactAlarmPermission", true)
+                put("contactName", cleanName)
+                put("phoneNumber", targetNumber)
+                put("formattedNumber", formattedNumber)
+                put("triggerAtMillis", triggerAtMillis)
+                put(
+                    "message",
+                    "Scheduled call to $cleanName ($formattedNumber)${if (timeLabel.isNotEmpty()) " at $timeLabel" else ""}. Please allow 'Alarms & reminders' for exact timing."
+                )
+            }.toString()
+        } catch (e: Exception) {
+            statusJson(false, e.message ?: "Failed to schedule call.")
+        }
+    }
+
     @SuppressLint("MissingPermission")
     @JavascriptInterface
     fun callContact(numberOrName: String): String {
@@ -4827,17 +5206,51 @@ class AndroidBridge(
         }
 
         val cleanQuery = parsed.contactName
-        val rawTarget = if (cleanQuery.any { it.isDigit() } && !cleanQuery.any { it.isLetter() }) {
-            cleanQuery
+        val isDirectNumber = cleanQuery.any { it.isDigit() } && !cleanQuery.any { it.isLetter() }
+        val resolvedName: String
+        val rawTarget: String
+        if (isDirectNumber) {
+            rawTarget = cleanQuery
+            resolvedName = resolveCallerNameFromContacts(context, cleanQuery)?.takeIf { it.isNotBlank() }.orEmpty()
         } else {
-            resolveContactNumber(cleanQuery)
-                ?: return statusJson(false, "Could not find contact '$cleanQuery'.")
+            val ranked = resolveContactsRankedStatic(context, cleanQuery)
+            if (ranked.isEmpty()) {
+                return statusJson(false, "Could not find contact '$cleanQuery'.")
+            }
+            val topScore = ranked.first().score
+            val topTies = ranked.filter { it.score == topScore }
+            if (topTies.size > 1) {
+                val arr = JSONArray()
+                for (c in topTies) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("name", c.name)
+                            put("number", c.number)
+                            put("formattedNumber", c.formattedNumber)
+                            put("score", c.score)
+                        }
+                    )
+                }
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("ambiguous", true)
+                    put("query", cleanQuery)
+                    put("candidates", arr)
+                    put("message", "Multiple contacts matched '$cleanQuery'. Please choose which contact to call.")
+                }.toString()
+            }
+            val best = topTies.first()
+            resolvedName = best.name
+            rawTarget = best.number
         }
+
         val targetNumber = normalizeSinglePhoneNumber(rawTarget)
             ?: return statusJson(false, "Invalid phone number length for '$cleanQuery'.")
         if (!isDialablePhoneLength(targetNumber)) {
             return statusJson(false, "Refusing to dial invalid phone number ($targetNumber).")
         }
+        val formattedNumber = formatDisplayPhoneNumber(targetNumber)
+        val displayLabel = if (resolvedName.isNotEmpty()) "$resolvedName ($formattedNumber)" else formattedNumber
 
         return try {
             val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(targetNumber)}")).apply {
@@ -4845,7 +5258,7 @@ class AndroidBridge(
             }
             context.startActivity(intent)
             enableSpeakerphoneOnAudioManager(context)
-            statusJson(true, "Calling $targetNumber.")
+            statusJson(true, "Calling $displayLabel...")
         } catch (e: Exception) {
             statusJson(false, e.message ?: "Call failed.")
         }
@@ -5569,48 +5982,7 @@ class AndroidBridge(
     }
 
     private fun resolveContactNumber(nameQuery: String): String? {
-        if (!hasPermission(Manifest.permission.READ_CONTACTS)) return null
-        val cleaned = SachuNotificationListenerService.cleanSenderTitle(nameQuery)
-        val alphaFallback = cleaned.replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-        val queries = listOf(cleaned, alphaFallback).filter { it.isNotEmpty() }.distinct()
-        if (queries.isEmpty()) return null
-        return try {
-            for (q in queries) {
-                val cursor = context.contentResolver.query(
-                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                    arrayOf(
-                        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                        ContactsContract.CommonDataKinds.Phone.NUMBER
-                    ),
-                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-                    arrayOf("%$q%"),
-                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
-                )
-                cursor?.use {
-                    val lowerQuery = q.lowercase(Locale.ROOT)
-                    var firstValid: String? = null
-                    while (it.moveToNext()) {
-                        val name = it.getString(0)?.trim().orEmpty()
-                        val rawNum = it.getString(1)?.trim().orEmpty()
-                        if (name.isEmpty() || rawNum.isEmpty()) continue
-                        val singleNumber = normalizeSinglePhoneNumber(rawNum) ?: continue
-                        if (name.lowercase(Locale.ROOT) == lowerQuery) {
-                            return singleNumber
-                        }
-                        if (firstValid == null) {
-                            firstValid = singleNumber
-                        }
-                    }
-                    if (firstValid != null) return firstValid
-                }
-            }
-            null
-        } catch (e: Exception) {
-            Log.e("SachuBridge", "resolveContactNumber failed: ${e.message}")
-            null
-        }
+        return resolveContactsRankedStatic(context, nameQuery).firstOrNull()?.number
     }
 
     private fun launchSettingsIntent(primaryAction: String, fallbackAction: String? = null) {

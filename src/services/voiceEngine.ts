@@ -703,6 +703,9 @@ export class SachuVoiceEngine {
     this.stopSpeaking();
 
     const cleaned = text
+      .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*?<\/SACHU_ANIMATION>/gi, ' An interactive animation is displayed on your screen. ')
+      .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*$/gi, ' An interactive animation is displayed on your screen. ')
+      .replace(/<\/?EXAM_PAGE\b[^>]*>/gi, ' ')
       .replace(/```mermaid[\s\S]*?```/gi, ' A visual flowchart is displayed on your screen. ')
       .replace(/```[\s\S]*?```/g, ' ')
       .replace(/\|/g, ' ')

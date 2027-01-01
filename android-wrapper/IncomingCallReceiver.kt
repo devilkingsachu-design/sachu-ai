@@ -43,6 +43,10 @@ class IncomingCallReceiver : BroadcastReceiver() {
 
         @Volatile
         private var lastState: String = ""
+
+        @Volatile
+        private var lastRingingNotificationAtMs: Long = 0L
+        private const val CALL_EVENT_DEBOUNCE_MS = 10_000L
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -50,18 +54,31 @@ class IncomingCallReceiver : BroadcastReceiver() {
         val stateStr = intent?.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
         val rawNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER).orEmpty().trim()
 
-        if (stateStr == TelephonyManager.EXTRA_STATE_IDLE || stateStr == TelephonyManager.EXTRA_STATE_OFFHOOK) {
+        if (stateStr == TelephonyManager.EXTRA_STATE_IDLE) {
             lastState = stateStr
             dismissCallNotification(context)
+            AndroidBridge.restoreAudioAfterPhoneCall(context.applicationContext)
+            return
+        }
+
+        if (stateStr == TelephonyManager.EXTRA_STATE_OFFHOOK) {
+            lastState = stateStr
+            dismissCallNotification(context)
+            AndroidBridge.suspendAudioForPhoneCall(context.applicationContext)
             return
         }
 
         if (stateStr == TelephonyManager.EXTRA_STATE_RINGING) {
-            if (lastState == TelephonyManager.EXTRA_STATE_RINGING && rawNumber == lastRingingNumber) {
-                return // Already processing this ringing session
+            val now = android.os.SystemClock.elapsedRealtime()
+            val isDuplicateSameSession = lastState == TelephonyManager.EXTRA_STATE_RINGING && rawNumber == lastRingingNumber
+            val isDebounced = lastRingingNotificationAtMs != 0L && (now - lastRingingNotificationAtMs) in 0 until CALL_EVENT_DEBOUNCE_MS
+            AndroidBridge.suspendAudioForPhoneCall(context.applicationContext)
+            if (isDuplicateSameSession || isDebounced) {
+                return // Already processing or debounced this ringing session
             }
             lastState = TelephonyManager.EXTRA_STATE_RINGING
             lastRingingNumber = rawNumber
+            lastRingingNotificationAtMs = now
 
             val cleanNumber = rawNumber.replace(Regex("[^0-9+]"), "").trim()
             val resolvedName = resolveCallerName(context, cleanNumber).ifBlank {

@@ -59,6 +59,8 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_STOP = "com.sachu.assistant.action.STOP_WAKE_WORD"
         const val ACTION_PAUSE = "com.sachu.assistant.action.PAUSE_WAKE_WORD"
         const val ACTION_RESUME = "com.sachu.assistant.action.RESUME_WAKE_WORD"
+        const val ACTION_PAUSE_CALL = "com.sachu.assistant.action.PAUSE_WAKE_WORD_CALL"
+        const val ACTION_RESUME_CALL = "com.sachu.assistant.action.RESUME_WAKE_WORD_CALL"
 
         const val EXTRA_WAKE_TRIGGERED = "EXTRA_WAKE_TRIGGERED"
         const val EXTRA_IS_LOCKED = "EXTRA_IS_LOCKED"
@@ -154,6 +156,35 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
                     }
                 } else {
                     startService(context)
+                }
+            }
+        }
+
+        fun pauseForPhoneCall(context: Context) {
+            if (!isRunning) return
+            try {
+                context.startService(
+                    Intent(context, WakeWordService::class.java).apply {
+                        action = ACTION_PAUSE_CALL
+                    }
+                )
+            } catch (_: Exception) {
+                // ignore
+            }
+        }
+
+        fun resumeAfterPhoneCall(context: Context) {
+            if (!isRunning) return
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (isMasterPowerOn(context) && prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false)) {
+                try {
+                    context.startService(
+                        Intent(context, WakeWordService::class.java).apply {
+                            action = ACTION_RESUME_CALL
+                        }
+                    )
+                } catch (_: Exception) {
+                    // ignore
                 }
             }
         }
@@ -258,6 +289,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     private val restartRunnable = Runnable {
         if (!stopRequested &&
             !isPausedForActiveMic &&
+            !isPhoneCallActive() &&
             isMasterPowerOn(this) &&
             isWakeWordEnabledInPrefs()
         ) {
@@ -297,7 +329,17 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
             }
             ACTION_RESUME -> {
                 isPausedForActiveMic = false
-                scheduleNextCycle(600L)
+                if (!isPhoneCallActive()) {
+                    scheduleNextCycle(600L)
+                }
+                return START_STICKY
+            }
+            ACTION_PAUSE_CALL -> {
+                handleCallStateChange(TelephonyManager.CALL_STATE_OFFHOOK)
+                return START_STICKY
+            }
+            ACTION_RESUME_CALL -> {
+                handleCallStateChange(TelephonyManager.CALL_STATE_IDLE)
                 return START_STICKY
             }
         }
@@ -448,12 +490,17 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun isPhoneCallActive(): Boolean {
-        if (isPausedForPhoneCall) return true
-        return try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
-            am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_RINGTONE
+        if (isPausedForPhoneCall || AndroidBridge.isPhoneCallActive) return true
+        return AndroidBridge.isTelephonyOrAudioCallActive(this)
+    }
+
+    private fun abandonWakeAudioFocus() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            @Suppress("DEPRECATION")
+            am.abandonAudioFocus(null)
         } catch (_: Exception) {
-            false
+            // ignore
         }
     }
 
@@ -461,18 +508,29 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
         when (state) {
             TelephonyManager.CALL_STATE_RINGING,
             TelephonyManager.CALL_STATE_OFFHOOK -> {
+                AndroidBridge.isPhoneCallActive = true
                 if (!isPausedForPhoneCall) {
                     isPausedForPhoneCall = true
                     mainHandler.removeCallbacks(restartRunnable)
                     destroyRecognizer()
-                    Log.i(TAG, "Phone call active (state=$state) — pausing WakeWordService mic loop.")
+                    try {
+                        tts?.stop()
+                    } catch (_: Exception) {
+                        // ignore
+                    }
+                    abandonWakeAudioFocus()
+                    Log.i(TAG, "Phone call active (state=$state) — pausing WakeWordService mic loop and abandoning audio focus.")
                 }
             }
             TelephonyManager.CALL_STATE_IDLE -> {
+                AndroidBridge.isPhoneCallActive = false
                 if (isPausedForPhoneCall) {
                     isPausedForPhoneCall = false
-                    Log.i(TAG, "Phone call ended — resuming WakeWordService mic loop.")
-                    scheduleNextCycle(900L)
+                    abandonWakeAudioFocus()
+                    Log.i(TAG, "Phone call ended — audio focus cleared, resuming WakeWordService mic loop.")
+                    if (!stopRequested && !isPausedForActiveMic && isMasterPowerOn(this) && isWakeWordEnabledInPrefs()) {
+                        scheduleNextCycle(1200L)
+                    }
                 }
             }
         }
@@ -550,7 +608,7 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun canSpeakPoliteAlert(): Boolean {
-        if (stopRequested || !isMasterPowerOn(this)) return false
+        if (stopRequested || !isMasterPowerOn(this) || isPhoneCallActive()) return false
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             if (audioManager != null && audioManager.ringerMode != AudioManager.RINGER_MODE_NORMAL) {

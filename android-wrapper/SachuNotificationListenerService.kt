@@ -24,6 +24,8 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.Manifest
 import android.provider.CallLog
+import android.provider.ContactsContract
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -147,6 +149,36 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         private val replyEntriesByKey = ConcurrentHashMap<String, CachedReplyEntry>()
         private val replyEntriesByAppSender = ConcurrentHashMap<String, CachedReplyEntry>()
         private val whisperCooldowns = ConcurrentHashMap<String, Long>()
+        private val whatsAppAutoReplyCooldowns = ConcurrentHashMap<String, Long>()
+
+        private const val WHATSAPP_AUTO_REPLY_COOLDOWN_MS = 15_000L
+        private const val OPENROUTER_AUTO_REPLY_URL = "https://openrouter.ai/api/v1/chat/completions"
+        private const val OPENROUTER_AUTO_REPLY_MODEL = "amazon/ergo-1.0"
+        private const val AUTO_REPLY_CONNECT_TIMEOUT_MS = 3500
+        private const val AUTO_REPLY_READ_TIMEOUT_MS = 5000
+
+        fun pauseForPhoneCall() {
+            val svc = instance ?: return
+            svc.mainHandler.post {
+                svc.stopHeadphoneRecognizerInternal(resumeWakeWord = false)
+                svc.activeListenMode = VoiceReplyState.IDLE
+                voiceReplyState = VoiceReplyState.IDLE
+                try {
+                    svc.whisperTts?.stop()
+                } catch (_: Exception) {
+                    // ignore
+                }
+            }
+        }
+
+        private fun normalizeLast10Digits(raw: String): String {
+            val digits = raw.replace(Regex("[^0-9]"), "")
+            return when {
+                digits.length >= 10 -> digits.takeLast(10)
+                digits.length >= 7 -> digits
+                else -> ""
+            }
+        }
 
         private val IGNORED_PACKAGES = setOf(
             "android",
@@ -760,7 +792,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         mode: VoiceReplyState = VoiceReplyState.AWAITING_REPLY_COMMAND,
         timeoutMs: Long = REPLY_COMMAND_TIMEOUT_MS
     ) {
-        if (!isMasterPowerOn()) return
+        if (!isMasterPowerOn() || AndroidBridge.isTelephonyOrAudioCallActive(this)) return
         if (ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.RECORD_AUDIO
@@ -806,6 +838,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     }
 
     private fun launchHeadphoneRecognizerAttempt(mode: VoiceReplyState) {
+        if (AndroidBridge.isTelephonyOrAudioCallActive(this)) return
         try {
             try {
                 headphoneRecognizer?.cancel()
@@ -1129,10 +1162,11 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     }
 
     private fun queueHeadphoneSpeak(text: String, utterancePrefix: String, flush: Boolean = false) {
+        if (AndroidBridge.isTelephonyOrAudioCallActive(this)) return
         val prefs = getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
         val elevenKey = prefs.getString(AndroidBridge.KEY_ELEVENLABS_API_KEY, "").orEmpty().trim()
         if (elevenKey.isNotEmpty() && AndroidBridge.checkNetworkAvailable(this)) {
-            if (!isMasterPowerOn()) return
+            if (!isMasterPowerOn() || AndroidBridge.isTelephonyOrAudioCallActive(this)) return
             AndroidBridge.speakOrSynthesizeWithSachuVoice(
                 context = this,
                 text = text,
@@ -1147,7 +1181,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         }
 
         mainHandler.post {
-            if (!isMasterPowerOn()) return@post
+            if (!isMasterPowerOn() || AndroidBridge.isTelephonyOrAudioCallActive(this)) return@post
             if (!whisperTtsReady || whisperTts == null) {
                 pendingWhisperText = text
                 pendingWhisperUtterancePrefix = utterancePrefix
@@ -1160,7 +1194,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     }
 
     private fun maybeWhisperNotification(entry: CachedReplyEntry) {
-        if (!isMasterPowerOn() || !isWhisperEnabled()) return
+        if (!isMasterPowerOn() || !isWhisperEnabled() || AndroidBridge.isTelephonyOrAudioCallActive(this)) return
         if (!areEarphonesConnected()) return
 
         val dedupKey = "${entry.packageName}:${entry.senderName}:${entry.messageText.take(40)}"
@@ -1281,6 +1315,310 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         if (entry != null) {
             maybeWhisperNotification(entry)
         }
+        maybeAutoReplyWhatsAppPersonal(sbn)
+    }
+
+    private fun loadWhatsAppWhitelistSet(): HashSet<String> {
+        val result = HashSet<String>()
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val rawJson = prefs.getString(AndroidBridge.KEY_WHATSAPP_AUTO_REPLY_WHITELIST_JSON, "[]") ?: "[]"
+        try {
+            val arr = JSONArray(rawJson)
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i)
+                val rawNumber = when (item) {
+                    is JSONObject -> item.optString("number").ifBlank { item.optString("phone") }
+                    is String -> item
+                    else -> item?.toString().orEmpty()
+                }
+                val norm = normalizeLast10Digits(rawNumber)
+                if (norm.isNotEmpty()) {
+                    result.add(norm)
+                }
+            }
+        } catch (_: Exception) {
+            // ignore malformed JSON
+        }
+        return result
+    }
+
+    private fun findMatchedWhitelistNumberForSender(
+        rawTitle: String,
+        cleanedSender: String,
+        messagingStyle: NotificationCompat.MessagingStyle?,
+        whitelistSet: HashSet<String>
+    ): String? {
+        // 1. Direct phone number check on title / cleaned sender
+        val directCandidates = LinkedHashSet<String>()
+        directCandidates.add(rawTitle)
+        directCandidates.add(cleanedSender)
+
+        messagingStyle?.messages?.lastOrNull()?.person?.let { person ->
+            person.name?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { directCandidates.add(it) }
+            val uriStr = person.uri.orEmpty()
+            if (uriStr.startsWith("tel:", ignoreCase = true)) {
+                directCandidates.add(uriStr.removePrefix("tel:"))
+            }
+        }
+
+        for (candidate in directCandidates) {
+            val norm = normalizeLast10Digits(candidate)
+            if (norm.isNotEmpty() && whitelistSet.contains(norm)) {
+                return norm
+            }
+        }
+
+        // 2. Android ContactsContract display-name lookup (READ_CONTACTS)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return null
+        }
+        val namesToLookup = directCandidates
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.any { ch -> ch.isLetter() } }
+            .distinct()
+
+        for (displayName in namesToLookup) {
+            try {
+                contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} = ? COLLATE NOCASE",
+                    arrayOf(displayName),
+                    null
+                )?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val number = cursor.getString(0).orEmpty()
+                        val norm = normalizeLast10Digits(number)
+                        if (norm.isNotEmpty() && whitelistSet.contains(norm)) {
+                            return norm
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // ignore contact lookup failures
+            }
+        }
+        return null
+    }
+
+    private fun generateWhatsAppAutoReplyText(
+        senderName: String,
+        incomingMessage: String,
+        honorificLabel: String
+    ): String {
+        val possessive = if (honorificLabel == "Ma'am") "Ma'am's" else "Sir's"
+        val offlineFallback =
+            "Hi, this is Sachu AI ($possessive personal assistant). They are currently busy and will get back to you shortly."
+        if (!AndroidBridge.checkNetworkAvailable(applicationContext)) {
+            return offlineFallback
+        }
+
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val openRouterKey = prefs.getString(AndroidBridge.KEY_OPENROUTER_API_KEY, "").orEmpty().trim()
+        val geminiKey = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim()
+
+        val prompt = buildString {
+            append("You are Sachu AI, ")
+            append(possessive)
+            append(" polite personal assistant, auto-replying to a 1-on-1 personal WhatsApp message from ")
+            append(senderName)
+            append(". Incoming message: \"")
+            append(incomingMessage.take(300))
+            append("\". Reply in 1-2 short natural sentences stating that ")
+            append(honorificLabel)
+            append(" is currently busy and will get back shortly, addressing anything urgent concisely. Return ONLY the reply message text with no quotes or labels.")
+        }
+
+        // 1. Primary: OpenRouter (amazon/ergo-1.0) — strictly user role, NEVER system role
+        if (openRouterKey.isNotEmpty()) {
+            try {
+                val url = URL(OPENROUTER_AUTO_REPLY_URL)
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = AUTO_REPLY_CONNECT_TIMEOUT_MS
+                    readTimeout = AUTO_REPLY_READ_TIMEOUT_MS
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Authorization", "Bearer $openRouterKey")
+                    setRequestProperty("HTTP-Referer", "https://sachu-ai.local")
+                    setRequestProperty("X-Title", "Sachu AI")
+                }
+                val body = JSONObject().apply {
+                    put("model", OPENROUTER_AUTO_REPLY_MODEL)
+                    put("max_tokens", 120)
+                    put("temperature", 0.5)
+                    put("messages", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("role", "user")
+                            put("content", prompt)
+                        })
+                    })
+                }
+                conn.outputStream.use { os ->
+                    os.write(body.toString().toByteArray(Charsets.UTF_8))
+                }
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                    conn.disconnect()
+                    val text = JSONObject(raw)
+                        .optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("message")
+                        ?.optString("content")
+                        .orEmpty()
+                        .trim()
+                        .replace(Regex("^[\"'“”]+|[\"'“”]+$"), "")
+                        .trim()
+                    if (text.isNotEmpty()) return text
+                } else {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {
+                // fall through to Gemini
+            }
+        }
+
+        // 2. Fallback: Gemini (gemini-3.5-flash-lite)
+        if (geminiKey.isNotEmpty()) {
+            try {
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_FAST_MODEL:generateContent?key=$geminiKey")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = AUTO_REPLY_CONNECT_TIMEOUT_MS
+                    readTimeout = AUTO_REPLY_READ_TIMEOUT_MS
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                val body = JSONObject().apply {
+                    put("contents", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("parts", JSONArray().apply {
+                                put(JSONObject().apply { put("text", prompt) })
+                            })
+                        })
+                    })
+                    put("generationConfig", JSONObject().apply {
+                        put("maxOutputTokens", 120)
+                        put("temperature", 0.5)
+                    })
+                }
+                conn.outputStream.use { os ->
+                    os.write(body.toString().toByteArray(Charsets.UTF_8))
+                }
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                    conn.disconnect()
+                    val text = JSONObject(raw)
+                        .optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text")
+                        .orEmpty()
+                        .trim()
+                        .replace(Regex("^[\"'“”]+|[\"'“”]+$"), "")
+                        .trim()
+                    if (text.isNotEmpty()) return text
+                } else {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {
+                // fall through to offline fallback
+            }
+        }
+
+        return offlineFallback
+    }
+
+    private fun maybeAutoReplyWhatsAppPersonal(sbn: StatusBarNotification) {
+        val pkg = sbn.packageName ?: return
+        if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") return
+        if (!isMasterPowerOn()) return
+
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val enabled = prefs.getBoolean(AndroidBridge.KEY_WHATSAPP_AUTO_REPLY_ENABLED, false)
+        if (!enabled) return
+
+        val whitelistSet = loadWhatsAppWhitelistSet()
+        if (whitelistSet.isEmpty()) return
+
+        val notif = sbn.notification ?: return
+        if (sbn.isOngoing) return
+        if ((notif.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
+        if ((notif.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) return
+        if (notif.category == Notification.CATEGORY_CALL) return
+
+        val extras = notif.extras ?: return
+        val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val rawConvTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
+
+        // STRICT PERSONAL-CHAT-ONLY FILTER — Block ALL group chats (even if sender is whitelisted)
+        if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        if (extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)) return
+        val messagingStyle = try {
+            NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notif)
+        } catch (_: Exception) {
+            null
+        }
+        if (messagingStyle?.isGroupConversation == true) return
+        if ((rawConvTitle.isNotEmpty() && !rawConvTitle.equals(rawTitle, ignoreCase = true)) ||
+            rawTitle.contains(": ")
+        ) {
+            return
+        }
+
+        val plainText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+        val messageText = (if (bigText.isNotEmpty()) bigText else plainText)
+        if (messageText.isEmpty() ||
+            NOISE_TEXT_REGEX.containsMatchIn(messageText) ||
+            STATUS_LINE_NOISE_REGEX.containsMatchIn(messageText)
+        ) {
+            return
+        }
+
+        val extracted = extractReplyAction(notif) ?: return
+        val replyAction = extracted.first
+        val remoteInput = extracted.second
+        val actionIntent = replyAction.actionIntent ?: return
+
+        val cleanedSender = cleanSenderTitle(rawTitle.ifBlank { rawConvTitle })
+        if (cleanedSender.isEmpty()) return
+
+        val matchedNumber = findMatchedWhitelistNumberForSender(
+            rawTitle = rawTitle,
+            cleanedSender = cleanedSender,
+            messagingStyle = messagingStyle,
+            whitelistSet = whitelistSet
+        ) ?: return
+
+        val now = System.currentTimeMillis()
+        val cooldownKey = "$pkg:$matchedNumber"
+        val lastSent = whatsAppAutoReplyCooldowns[cooldownKey] ?: 0L
+        if (now - lastSent < WHATSAPP_AUTO_REPLY_COOLDOWN_MS) return
+        whatsAppAutoReplyCooldowns[cooldownKey] = now
+
+        val honorificLabel = getHonorificLabel()
+        Thread {
+            val replyText = generateWhatsAppAutoReplyText(
+                senderName = cleanedSender,
+                incomingMessage = messageText,
+                honorificLabel = honorificLabel
+            )
+            if (replyText.isBlank() || !isMasterPowerOn()) return@Thread
+            try {
+                val fillInIntent = Intent()
+                val bundle = Bundle()
+                bundle.putCharSequence(remoteInput.resultKey, replyText)
+                RemoteInput.addResultsToIntent(arrayOf(remoteInput), fillInIntent, bundle)
+                actionIntent.send(applicationContext, 0, fillInIntent)
+            } catch (_: Exception) {
+                // ignore expired/cancelled PendingIntent
+            }
+        }.start()
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {

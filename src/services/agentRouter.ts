@@ -48,6 +48,7 @@ import type {
   ActionPlan,
   BriefingData,
   CalendarEventItem,
+  ContactCandidateItem,
   DeviceStatus,
   InstalledAppItem,
   NotificationItem,
@@ -1732,7 +1733,26 @@ export function executeConfirmedAction(confirmation: PendingConfirmation): strin
         bridge.callContact?.(confirmation.payload.target),
         'Unable to place call.'
       );
+      if (res.ok && confirmation.payload.contactName && confirmation.payload.formattedNumber) {
+        return `Calling ${confirmation.payload.contactName} (${confirmation.payload.formattedNumber})...`;
+      }
       return res.message;
+    }
+    case 'schedule_call': {
+      const contactName = confirmation.payload.contactName || 'Contact';
+      const phoneNumber = confirmation.payload.phoneNumber || '';
+      const delayMs = Number(confirmation.payload.delayMs) || 60_000;
+      if (!bridge.scheduleNativeCall) {
+        return 'Scheduling calls requires the Android APK.';
+      }
+      const raw = bridge.scheduleNativeCall(contactName, phoneNumber, delayMs);
+      const parsed = safeParseJson<{
+        ok?: boolean;
+        exact?: boolean;
+        needsExactAlarmPermission?: boolean;
+        message?: string;
+      }>(raw, { ok: false, message: 'Unable to schedule call.' });
+      return parsed.message || (parsed.ok ? `Call to ${contactName} scheduled.` : 'Unable to schedule call.');
     }
     case 'uninstall_app': {
       const ok = bridge.uninstallApp?.(confirmation.payload.packageName) ?? false;
@@ -2782,6 +2802,96 @@ export async function routeAutonomousCommand(
     if (!bridge?.controlCall) return { handled: true, reply: 'Call control requires the Android APK.' };
     return { handled: true, reply: parseActionStatus(bridge.controlCall('reject'), 'Could not end call.').message };
   }
+  // 8b. Delayed / Scheduled phone calls ("call [Name] after [N] minutes" / "call [Name] in [N] mins")
+  const delayedCallMatch = input.match(
+    /^(?:please\s+|hey\s+sachu[\s,]+|sachu[\s,]+)?(?:call|dial|ring)\s+(?:to\s+)?(.+?)\s+(?:after|in)\s+(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min)\s*[.!?]*$/i
+  );
+  if (delayedCallMatch) {
+    const contactQuery = delayedCallMatch[1].trim().replace(/^["']|["']$/g, '');
+    const delayMinutes = Number(delayedCallMatch[2]);
+    if (contactQuery && Number.isFinite(delayMinutes) && delayMinutes > 0) {
+      const delayMs = Math.max(1000, Math.round(delayMinutes * 60_000));
+      const scheduledAt = new Date(Date.now() + delayMs);
+      const scheduledTimeLabel = scheduledAt.toLocaleTimeString([], {
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      });
+      const minuteText = delayMinutes === 1 ? '1 minute' : `${delayMinutes} minutes`;
+
+      if (!bridge?.resolveContactByName || !bridge?.scheduleNativeCall) {
+        return {
+          handled: true,
+          reply: `Scheduling a call to ${contactQuery} in ${minuteText} requires the Android APK with CALL_PHONE and READ_CONTACTS permissions.`,
+        };
+      }
+
+      const resolved = safeParseJson<{
+        ok?: boolean;
+        ambiguous?: boolean;
+        message?: string;
+        match?: ContactCandidateItem;
+        candidates?: ContactCandidateItem[];
+      }>(bridge.resolveContactByName(contactQuery), {
+        ok: false,
+        message: `Could not resolve contact "${contactQuery}".`,
+      });
+
+      if (!resolved.ok || !resolved.candidates || resolved.candidates.length === 0) {
+        return {
+          handled: true,
+          reply: resolved.message || `Could not find a matching contact for "${contactQuery}".`,
+        };
+      }
+
+      if (resolved.ambiguous && resolved.candidates.length > 1) {
+        const namesList = resolved.candidates.map((c) => c.name).join(' or ');
+        return {
+          handled: true,
+          reply: `Multiple contacts matched "${contactQuery}". Please pick who to call in ${minuteText}: ${namesList}.`,
+          pendingConfirmation: {
+            id: `call-disambig-${Date.now()}`,
+            kind: 'call_disambiguation',
+            title: 'Select Contact to Schedule',
+            description: `Multiple contacts matched "${contactQuery}". Choose one to schedule in ${minuteText} (at ${scheduledTimeLabel}).`,
+            confirmLabel: 'SELECT',
+            candidates: resolved.candidates,
+            payload: {
+              isDelayed: 'true',
+              delayMinutes: String(delayMinutes),
+              delayMs: String(delayMs),
+              scheduledTimeLabel,
+              minuteText,
+            },
+          },
+        };
+      }
+
+      const match = resolved.match ?? resolved.candidates[0];
+      saveSessionEntities({ lastContactName: match.name });
+      return {
+        handled: true,
+        reply: `Schedule a call to ${match.name} (${match.formattedNumber}) in ${minuteText}, at ${scheduledTimeLabel}? Tap Grant & Schedule or say granted.`,
+        pendingConfirmation: {
+          id: `sched-call-${Date.now()}`,
+          kind: 'schedule_call',
+          title: 'Grant & Schedule Call',
+          description: `Contact: ${match.name} (${match.formattedNumber}) · In ${minuteText} (at ${scheduledTimeLabel})`,
+          confirmLabel: 'Grant & Schedule',
+          payload: {
+            contactName: match.name,
+            phoneNumber: match.number,
+            formattedNumber: match.formattedNumber,
+            delayMinutes: String(delayMinutes),
+            delayMs: String(delayMs),
+            minuteText,
+            scheduledTimeLabel,
+          },
+        },
+      };
+    }
+  }
+
   const parsedCall = parseCallAndRelayCommand(input, getStoredHonorific());
   if (parsedCall) {
     saveSessionEntities({ lastContactName: parsedCall.contactName });
@@ -2795,6 +2905,61 @@ export async function routeAutonomousCommand(
     if (!bridge?.callContact) {
       return { handled: true, reply: `Calling ${target} requires the Android APK with CALL_PHONE permission.` };
     }
+
+    const isDirectDigits = /\d/.test(target) && !/[a-zA-Z\u0B80-\u0BFF]/.test(target);
+    if (!isDirectDigits && bridge.resolveContactByName) {
+      const resolved = safeParseJson<{
+        ok?: boolean;
+        ambiguous?: boolean;
+        message?: string;
+        match?: ContactCandidateItem;
+        candidates?: ContactCandidateItem[];
+      }>(bridge.resolveContactByName(target), { ok: false });
+
+      if (!resolved.ok || !resolved.candidates || resolved.candidates.length === 0) {
+        return {
+          handled: true,
+          reply: resolved.message || `Could not find a matching contact for "${target}".`,
+        };
+      }
+
+      if (resolved.ambiguous && resolved.candidates.length > 1) {
+        const namesList = resolved.candidates.map((c) => c.name).join(' or ');
+        return {
+          handled: true,
+          reply: `Multiple contacts matched "${target}". Choose one: ${namesList}.`,
+          pendingConfirmation: {
+            id: `call-disambig-${Date.now()}`,
+            kind: 'call_disambiguation',
+            title: 'Which Contact Should I Call?',
+            description: `Multiple contacts matched "${target}". Tap the right person to dial.`,
+            confirmLabel: 'CALL NOW',
+            candidates: resolved.candidates,
+            payload: { isDelayed: 'false' },
+          },
+        };
+      }
+
+      const match = resolved.match ?? resolved.candidates[0];
+      saveSessionEntities({ lastContactName: match.name });
+      return {
+        handled: true,
+        reply: `Confirm outgoing call to ${match.name} (${match.formattedNumber}).`,
+        pendingConfirmation: {
+          id: `call-${Date.now()}`,
+          kind: 'call_contact',
+          title: 'Confirm Phone Call',
+          description: `Call ${match.name} (${match.formattedNumber})?`,
+          confirmLabel: 'CALL NOW',
+          payload: {
+            target: match.number,
+            contactName: match.name,
+            formattedNumber: match.formattedNumber,
+          },
+        },
+      };
+    }
+
     return {
       handled: true,
       reply: `Confirm outgoing call to ${target}.`,

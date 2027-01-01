@@ -7,13 +7,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
   Camera,
+  Download,
   ExternalLink,
   FileDown,
   FileText,
+  Film,
   Gamepad2,
   Image as ImageIcon,
   Lock,
   Maximize2,
+  MessageCircle,
   Minimize2,
   Mic,
   MicOff,
@@ -37,12 +40,15 @@ import {
   analyzeVisionScan,
   clearStoredKeys,
   detectExamAnswerSpec,
+  detectScienceOrAnimationIntent,
   fetchMedicalDiagrams,
   formatCloudCongestedReply,
+  generateFreeAiImage,
   generateQuizFromContent,
   isAllGeminiModelsBusyError,
   isCloudBusyOrUnavailableError,
   loadStoredSettings,
+  parseImageGenerationPrompt,
   parseImageSearchQuery,
   saveStoredSettings,
   searchGroundedDiscovery,
@@ -61,6 +67,10 @@ import { QuizCard, type ActiveQuizHandle } from './components/QuizCard';
 import { DiscoveryCards } from './components/DiscoveryCards';
 import { BriefingCard } from './components/BriefingCard';
 import { exportMessageToPdf } from './utils/pdfExport';
+import {
+  compressImageToJpegBase64,
+  extractVideoStoryboardFrames,
+} from './utils/mediaProcessor';
 import { SachuVoiceEngine } from './services/voiceEngine';
 import { SachuWakeWordListener } from './services/wakeWord';
 import {
@@ -113,6 +123,7 @@ import type {
   ChatMessage,
   DiscoveryPayload,
   FoodCardItem,
+  GeneratedImageData,
   LockscreenTelemetry,
   PendingConfirmation,
   ReferenceImage,
@@ -154,6 +165,7 @@ function resolveDocumentMimeType(file: File): string {
 }
 
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+const MAX_VIDEO_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 
 function createGreetingMessage(
   honorific?: UserHonorific,
@@ -198,10 +210,12 @@ export default function App() {
   const [inputText, setInputText] = useState('');
   const [interimTranscript, setInterimTranscript] = useState('');
   const [attachedFile, setAttachedFile] = useState<ChatAttachment | null>(null);
+  const [processingMedia, setProcessingMedia] = useState(false);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [previewInfoNote, setPreviewInfoNote] = useState<string | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
+  const pendingConfirmationRef = useRef<PendingConfirmation | null>(null);
   const [pendingMessageApproval, setPendingMessageApproval] = useState<PendingMessageApproval | null>(null);
   const [expandedUnreadApp, setExpandedUnreadApp] = useState<Record<string, string | null>>({});
   const [selectedUnreadTarget, setSelectedUnreadTarget] = useState<SelectedUnreadTarget | null>(null);
@@ -342,6 +356,10 @@ export default function App() {
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
+
+  useEffect(() => {
+    pendingConfirmationRef.current = pendingConfirmation;
+  }, [pendingConfirmation]);
 
   // Close attachment popup menu when tapping outside or pressing Escape
   useEffect(() => {
@@ -2047,6 +2065,64 @@ export default function App() {
         return;
       }
 
+      // 1b. Intercept verbal "granted" / "cancel" for a pending Grant & Schedule Call card
+      if (
+        !fileAttachment &&
+        pendingConfirmationRef.current?.kind === 'schedule_call'
+      ) {
+        if (isMessageApprovalGrantCommand(rawText)) {
+          const currentConfirm = pendingConfirmationRef.current;
+          pendingConfirmationRef.current = null;
+          setPendingConfirmation(null);
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          const resultText = executeConfirmedAction(currentConfirm);
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+            { id: `a-${Date.now() + 1}`, role: 'assistant', text: resultText, timestamp: formatTimestamp() },
+          ]);
+          if (!mutedRef.current && voiceEngineRef.current) {
+            setStatus('SPEAKING');
+            voiceEngineRef.current.speak(resultText, {
+              onStart: () => setStatus('SPEAKING'),
+              onEnd: () => {
+                if (liveCallRef.current) scheduleLiveCallRelisten();
+                else setStatus('READY');
+              },
+            });
+          } else {
+            setStatus('READY');
+          }
+          return;
+        }
+        if (isMessageApprovalCancelCommand(rawText)) {
+          pendingConfirmationRef.current = null;
+          setPendingConfirmation(null);
+          if (overridePrompt === undefined) setInputText('');
+          setInterimTranscript('');
+          const cancelText = `Scheduled call cancelled, ${formatHonorificLabel(currentSettings.honorific)}.`;
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-${Date.now()}`, role: 'user', text: rawText, timestamp: formatTimestamp() },
+            { id: `a-${Date.now() + 1}`, role: 'assistant', text: cancelText, timestamp: formatTimestamp() },
+          ]);
+          if (!mutedRef.current && voiceEngineRef.current) {
+            setStatus('SPEAKING');
+            voiceEngineRef.current.speak(cancelText, {
+              onStart: () => setStatus('SPEAKING'),
+              onEnd: () => {
+                if (liveCallRef.current) scheduleLiveCallRelisten();
+                else setStatus('READY');
+              },
+            });
+          } else {
+            setStatus('READY');
+          }
+          return;
+        }
+      }
+
       // 2. Intercept verbal "grant" / "confirm send" / "cancel" for a pending outgoing message approval
       if (!fileAttachment && pendingMessageApprovalRef.current) {
         if (isMessageApprovalGrantCommand(rawText)) {
@@ -2125,14 +2201,19 @@ export default function App() {
       const defaultLabel =
         fileAttachment?.kind === 'document'
           ? 'Explain and solve the questions in this document step by step.'
-          : 'Solve and explain this uploaded question step by step.';
+          : fileAttachment?.kind === 'video'
+            ? 'Analyze this 16-frame chronological video trajectory grid (F1 to F16) and reconstruct what happens.'
+            : 'Solve and explain this uploaded question step by step.';
 
       const userMessage: ChatMessage = {
         id: `u-${Date.now()}`,
         role: 'user',
         text: rawText || defaultLabel,
         timestamp: formatTimestamp(),
-        imageDataUrl: fileAttachment?.kind === 'image' ? fileAttachment.dataUrl : undefined,
+        imageDataUrl:
+          fileAttachment?.kind === 'image' || fileAttachment?.kind === 'video'
+            ? fileAttachment.dataUrl
+            : undefined,
         attachment: fileAttachment ?? undefined,
       };
 
@@ -2586,7 +2667,36 @@ export default function App() {
           return;
         }
 
-        // 4. Pure open-ended general knowledge Q&A / image-doc analysis via Gemini (`gemini-3-flash` -> `gemini-3.5-flash-lite`)
+        // 3.5. $0.00 AI Image Generation via Pollinations (Gemini fallback only if needed)
+        const imageGenPrompt = !fileAttachment ? parseImageGenerationPrompt(rawText) : null;
+        if (imageGenPrompt) {
+          localActionHandled = true;
+          const generated = await generateFreeAiImage(imageGenPrompt, currentSettings);
+          const replyText =
+            currentSettings.voiceLanguage === 'ta'
+              ? `Sir, "${imageGenPrompt}" image ready-ஆ generate பண்ணிட்டேன். கீழ Save / Share பண்ணிக்கலாம்.`
+              : `Here is your generated image of "${imageGenPrompt}", ${formatHonorificLabel(currentSettings.honorific)}. You can save or share it below.`;
+          const assistantMsg: ChatMessage = {
+            id: `a-${Date.now()}`,
+            role: 'assistant',
+            text: replyText,
+            timestamp: formatTimestamp(),
+            generatedImage: generated,
+          };
+          setMessages((prev) => [...prev, assistantMsg]);
+          if (!mutedRef.current && voiceEngine) {
+            setStatus('SPEAKING');
+            voiceEngine.speak(replyText, {
+              onStart: () => setStatus('SPEAKING'),
+              onEnd: () => scheduleLiveCallRelisten(),
+            });
+          } else {
+            scheduleLiveCallRelisten();
+          }
+          return;
+        }
+
+        // 4. Open-ended Q&A, MBBS Essays, 60fps Animations, Vision & Video (OpenRouter Ergo / Free Vision first, Gemini fallback)
         const sessionEntityContext = formatSessionEntitiesContext();
         const combinedContext = [deviceContext, sessionEntityContext].filter(Boolean).join('\n\n');
         const enrichedPrompt = combinedContext
@@ -2594,7 +2704,9 @@ export default function App() {
           : rawText;
 
         const examSpec = !fileAttachment ? detectExamAnswerSpec(rawText) : null;
+        const scienceAnimTopic = !fileAttachment ? detectScienceOrAnimationIntent(rawText) : null;
         const imageTopic = !fileAttachment ? parseImageSearchQuery(rawText) : null;
+        const diagramQueryTopic = examSpec?.cleanTopic || scienceAnimTopic || null;
         const [replyText, referenceImages] = await Promise.all([
           sendAssistantMessage({
             settings: currentSettings,
@@ -2602,8 +2714,8 @@ export default function App() {
             prompt: enrichedPrompt,
             attachment: fileAttachment ?? undefined,
           }),
-          examSpec
-            ? fetchMedicalDiagrams(examSpec.cleanTopic)
+          diagramQueryTopic
+            ? fetchMedicalDiagrams(diagramQueryTopic)
             : imageTopic
               ? searchWikimediaReferenceImages(imageTopic)
               : Promise.resolve<ReferenceImage[]>([]),
@@ -2699,6 +2811,7 @@ export default function App() {
       return;
     }
     const current = pendingConfirmation;
+    pendingConfirmationRef.current = null;
     setPendingConfirmation(null);
     if (current.kind === 'delete_pending_file') {
       pendingVoiceDeleteRef.current = false;
@@ -2721,6 +2834,68 @@ export default function App() {
       });
     }
   }, [pendingConfirmation, showNotice]);
+
+  const handleSelectCallCandidate = useCallback(
+    (candidate: { name: string; number: string; formattedNumber: string }) => {
+      if (!masterPowerRef.current || !pendingConfirmation) return;
+      const payload = pendingConfirmation.payload;
+      if (payload.isDelayed === 'true') {
+        const minuteText = payload.minuteText || `${payload.delayMinutes || '1'} minutes`;
+        const scheduledTimeLabel = payload.scheduledTimeLabel || '';
+        const nextConfirm: PendingConfirmation = {
+          id: `sched-call-${Date.now()}`,
+          kind: 'schedule_call',
+          title: 'Grant & Schedule Call',
+          description: `Contact: ${candidate.name} (${candidate.formattedNumber}) · In ${minuteText}${scheduledTimeLabel ? ` (at ${scheduledTimeLabel})` : ''}`,
+          confirmLabel: 'Grant & Schedule',
+          payload: {
+            contactName: candidate.name,
+            phoneNumber: candidate.number,
+            formattedNumber: candidate.formattedNumber,
+            delayMinutes: payload.delayMinutes || '1',
+            delayMs: payload.delayMs || '60000',
+            minuteText,
+            scheduledTimeLabel,
+          },
+        };
+        pendingConfirmationRef.current = nextConfirm;
+        setPendingConfirmation(nextConfirm);
+        return;
+      }
+
+      pendingConfirmationRef.current = null;
+      setPendingConfirmation(null);
+      const outcome = executeConfirmedAction({
+        id: `call-${Date.now()}`,
+        kind: 'call_contact',
+        title: 'Confirm Phone Call',
+        description: `Call ${candidate.name} (${candidate.formattedNumber})?`,
+        confirmLabel: 'CALL NOW',
+        payload: {
+          target: candidate.number,
+          contactName: candidate.name,
+          formattedNumber: candidate.formattedNumber,
+        },
+      });
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `c-${Date.now()}`,
+          role: 'assistant',
+          text: outcome,
+          timestamp: formatTimestamp(),
+        },
+      ]);
+      if (!mutedRef.current && voiceEngineRef.current) {
+        setStatus('SPEAKING');
+        voiceEngineRef.current.speak(outcome, {
+          onStart: () => setStatus('SPEAKING'),
+          onEnd: () => setStatus('READY'),
+        });
+      }
+    },
+    [pendingConfirmation]
+  );
 
   const handleGrantMessageApproval = useCallback(() => {
     if (!masterPowerRef.current) return;
@@ -3140,7 +3315,75 @@ export default function App() {
     }
   }, [hasAnyKey, showNotice]);
 
-  const handleFilePick = (
+  const handleSaveOrShareImage = useCallback(
+    async (img: GeneratedImageData) => {
+      const safeName =
+        img.prompt
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 40) || 'sachu-ai-image';
+      const fileName = `${safeName}.png`;
+
+      try {
+        if (img.url.startsWith('data:')) {
+          if (navigator.share && typeof File !== 'undefined') {
+            const resp = await fetch(img.url);
+            const blob = await resp.blob();
+            const file = new File([blob], fileName, { type: blob.type || 'image/png' });
+            if (navigator.canShare?.({ files: [file] })) {
+              await navigator.share({ title: img.prompt, files: [file] });
+              return;
+            }
+          }
+          const a = document.createElement('a');
+          a.href = img.url;
+          a.download = fileName;
+          a.click();
+          showNotice('Image saved.');
+          return;
+        }
+
+        // Try fetching blob for native share / download first
+        try {
+          const resp = await fetch(img.url);
+          if (resp.ok) {
+            const blob = await resp.blob();
+            if (navigator.share && typeof File !== 'undefined') {
+              const file = new File([blob], fileName, { type: blob.type || 'image/jpeg' });
+              if (navigator.canShare?.({ files: [file] })) {
+                await navigator.share({ title: img.prompt, files: [file] });
+                return;
+              }
+            }
+            const blobUrl = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = blobUrl;
+            a.download = fileName;
+            a.click();
+            window.setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
+            showNotice('Image saved.');
+            return;
+          }
+        } catch {
+          // Cross-origin fallback below
+        }
+
+        if (window.AndroidBridge?.openExternalUrl) {
+          window.AndroidBridge.openExternalUrl(img.url);
+          showNotice('Opened image in browser to save or share.');
+        } else {
+          window.open(img.url, '_blank', 'noopener,noreferrer');
+          showNotice('Opened image in a new tab.');
+        }
+      } catch {
+        showNotice('Could not save image automatically. Tap the image to open full size.');
+      }
+    },
+    [showNotice]
+  );
+
+  const handleFilePick = async (
     e: React.ChangeEvent<HTMLInputElement>,
     kind: 'image' | 'document'
   ) => {
@@ -3149,37 +3392,89 @@ export default function App() {
     setAttachMenuOpen(false);
     if (!file) return;
 
+    const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|webm|mkv|3gp|m4v)$/i.test(file.name);
+    const isImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp|heic)$/i.test(file.name);
+
+    if (kind === 'image') {
+      if (!isImage && !isVideo) {
+        showNotice('Please select a valid image or video file.');
+        return;
+      }
+      if (isVideo) {
+        if (file.size > MAX_VIDEO_ATTACHMENT_BYTES) {
+          showNotice('Video is too large. Please select a video under 100 MB.');
+          return;
+        }
+        setProcessingMedia(true);
+        showNotice('Building 16-frame 4×4 trajectory grid…');
+        try {
+          const storyboard = await extractVideoStoryboardFrames(file, 16, 0.85);
+          setAttachedFile({
+            kind: 'video',
+            name: file.name,
+            mimeType: 'image/jpeg',
+            dataUrl: storyboard.dataUrl,
+            sizeBytes: storyboard.sizeBytes,
+            frameCount: storyboard.frameCount,
+            durationSec: storyboard.durationSec,
+          });
+          showNotice(`Video ready (${storyboard.frameCount}-frame F1–F16 grid).`);
+        } catch (err) {
+          showNotice(
+            err instanceof Error ? err.message : 'Unable to extract frames from this video.'
+          );
+        } finally {
+          setProcessingMedia(false);
+        }
+        return;
+      }
+
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        showNotice('Image is too large. Please upload an image under 15 MB.');
+        return;
+      }
+      setProcessingMedia(true);
+      try {
+        const compressed = await compressImageToJpegBase64(file, 1280);
+        setAttachedFile({
+          kind: 'image',
+          name: file.name,
+          mimeType: 'image/jpeg',
+          dataUrl: compressed.dataUrl,
+          sizeBytes: compressed.sizeBytes,
+        });
+      } catch (err) {
+        showNotice(err instanceof Error ? err.message : 'Unable to compress the selected image.');
+      } finally {
+        setProcessingMedia(false);
+      }
+      return;
+    }
+
     if (file.size > MAX_ATTACHMENT_BYTES) {
       showNotice('File is too large. Please upload a file under 15 MB.');
       return;
     }
 
-    if (kind === 'image') {
-      if (!file.type.startsWith('image/')) {
-        showNotice('Please select a valid image file.');
-        return;
-      }
-    } else {
-      const lower = file.name.toLowerCase();
-      const allowed =
-        lower.endsWith('.pdf') ||
-        lower.endsWith('.txt') ||
-        lower.endsWith('.md') ||
-        file.type === 'application/pdf' ||
-        file.type === 'text/plain' ||
-        file.type === 'text/markdown';
-      if (!allowed) {
-        showNotice('Please select a PDF, TXT, or MD document.');
-        return;
-      }
+    const lower = file.name.toLowerCase();
+    const allowed =
+      lower.endsWith('.pdf') ||
+      lower.endsWith('.txt') ||
+      lower.endsWith('.md') ||
+      file.type === 'application/pdf' ||
+      file.type === 'text/plain' ||
+      file.type === 'text/markdown';
+    if (!allowed) {
+      showNotice('Please select a PDF, TXT, or MD document.');
+      return;
     }
 
-    const mimeType = kind === 'image' ? file.type || 'image/jpeg' : resolveDocumentMimeType(file);
+    const mimeType = resolveDocumentMimeType(file);
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
         setAttachedFile({
-          kind,
+          kind: 'document',
           name: file.name,
           mimeType,
           dataUrl: reader.result,
@@ -3310,6 +3605,38 @@ export default function App() {
               );
             })}
           </div>
+
+          {/* Compact 1-tap WhatsApp Auto-Reply status pill */}
+          <button
+            type="button"
+            disabled={!masterPowerOn}
+            onClick={() => {
+              const next = !settings.whatsappAutoReplyEnabled;
+              handleUpdateSettings({ whatsappAutoReplyEnabled: next });
+              showNotice(
+                next
+                  ? 'WhatsApp Auto-Reply ON (personal whitelisted chats only).'
+                  : 'WhatsApp Auto-Reply OFF.'
+              );
+            }}
+            aria-pressed={settings.whatsappAutoReplyEnabled}
+            aria-label={
+              settings.whatsappAutoReplyEnabled
+                ? 'Turn off WhatsApp Auto-Reply'
+                : 'Turn on WhatsApp Auto-Reply'
+            }
+            title="1-tap toggle: WhatsApp Auto-Reply (personal whitelisted chats only)"
+            className={`inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2 text-[10px] font-semibold tracking-[0.04em] transition-colors disabled:cursor-not-allowed disabled:opacity-30 sm:px-2.5 ${
+              settings.whatsappAutoReplyEnabled
+                ? 'border-emerald-300/70 bg-emerald-500/20 text-emerald-200 shadow-[0_0_12px_rgba(52,211,153,0.3)]'
+                : 'border-white/12 bg-[#0B0F16]/80 text-slate-400 hover:border-white/25 hover:text-slate-200'
+            }`}
+          >
+            <MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">
+              {settings.whatsappAutoReplyEnabled ? 'Auto-Reply ON' : 'Auto-Reply OFF'}
+            </span>
+          </button>
 
           <button
             type="button"
@@ -3469,6 +3796,26 @@ export default function App() {
                           </span>
                         ) : null}
                       </div>
+                    ) : msg.attachment?.kind === 'video' ? (
+                      <div className="relative mb-2 overflow-hidden rounded-xl border border-cyan-300/30 bg-slate-950">
+                        <img
+                          src={msg.attachment.dataUrl}
+                          alt={`Video storyboard: ${msg.attachment.name}`}
+                          className="max-h-44 w-full object-contain"
+                        />
+                        <div className="flex items-center justify-between gap-2 border-t border-white/10 bg-black/75 px-2.5 py-1 text-[10px] text-cyan-200">
+                          <span className="inline-flex items-center gap-1 truncate font-medium">
+                            <Film className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span className="truncate">{msg.attachment.name}</span>
+                          </span>
+                          <span className="shrink-0 font-mono text-[9.5px] text-slate-300">
+                            {msg.attachment.frameCount ?? 16}-frame grid
+                            {msg.attachment.durationSec
+                              ? ` · ${msg.attachment.durationSec.toFixed(1)}s`
+                              : ''}
+                          </span>
+                        </div>
+                      </div>
                     ) : (
                       (msg.attachment?.dataUrl || msg.imageDataUrl) && (
                         <img
@@ -3521,6 +3868,44 @@ export default function App() {
                           void handleBusDiscovery(origin, destination, mode);
                         }}
                       />
+                    )}
+
+                    {isAssistant && msg.generatedImage && (
+                      <div className="mt-3 overflow-hidden rounded-2xl border border-cyan-300/30 bg-[#060D18]/95 p-2.5 shadow-[0_10px_28px_rgba(0,0,0,0.48)]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setZoomPreview({
+                              kind: 'image',
+                              src: msg.generatedImage!.url,
+                              title: msg.generatedImage!.prompt,
+                              fullUrl: msg.generatedImage!.url,
+                            })
+                          }
+                          className="group block w-full cursor-pointer overflow-hidden rounded-xl bg-black/70"
+                        >
+                          <img
+                            src={msg.generatedImage.url}
+                            alt={msg.generatedImage.prompt}
+                            className="max-h-80 w-full object-contain transition-transform duration-200 group-hover:scale-[1.02]"
+                          />
+                        </button>
+                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 px-1">
+                          <span className="min-w-0 truncate text-[10.5px] font-medium text-slate-300">
+                            {msg.generatedImage.source === 'pollinations'
+                              ? 'Pollinations AI · $0.00'
+                              : 'Gemini Image'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveOrShareImage(msg.generatedImage!)}
+                            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-300/40 bg-cyan-400/15 px-3 py-1.5 text-[11px] font-semibold tracking-[0.04em] text-cyan-100 transition-colors hover:border-cyan-300/75 hover:bg-cyan-400/25"
+                          >
+                            <Download className="h-3.5 w-3.5 text-cyan-300" aria-hidden="true" />
+                            <span>Save / Share Image</span>
+                          </button>
+                        </div>
+                      </div>
                     )}
 
                     {isAssistant && msg.briefing && (
@@ -3757,6 +4142,54 @@ export default function App() {
                   </div>
                 )}
 
+                {pendingConfirmation.kind === 'schedule_call' && (
+                  <div className="mt-3 space-y-1.5 rounded-xl border border-amber-300/20 bg-black/45 px-3 py-2.5 text-xs">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-amber-200/80">
+                        Contact
+                      </span>
+                      <span className="font-medium text-white">
+                        {pendingConfirmation.payload.contactName}{' '}
+                        <span className="font-mono text-[11px] text-amber-200/90">
+                          ({pendingConfirmation.payload.formattedNumber})
+                        </span>
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-amber-200/80">
+                        Scheduled Time
+                      </span>
+                      <span className="text-slate-100">
+                        In {pendingConfirmation.payload.minuteText || `${pendingConfirmation.payload.delayMinutes} minutes`}
+                        {pendingConfirmation.payload.scheduledTimeLabel
+                          ? ` (at ${pendingConfirmation.payload.scheduledTimeLabel})`
+                          : ''}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {pendingConfirmation.kind === 'call_disambiguation' &&
+                  pendingConfirmation.candidates && (
+                    <div className="mt-3 max-h-40 space-y-1.5 overflow-y-auto pr-1">
+                      {pendingConfirmation.candidates.map((candidate) => (
+                        <button
+                          key={`${candidate.name}-${candidate.number}`}
+                          type="button"
+                          onClick={() => handleSelectCallCandidate(candidate)}
+                          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-amber-300/30 bg-black/55 px-3 py-2.5 text-left text-xs transition-colors hover:border-amber-200/70 hover:bg-amber-300/15"
+                        >
+                          <span className="truncate font-semibold text-white">
+                            Call {candidate.name}
+                          </span>
+                          <span className="shrink-0 font-mono text-[11px] text-amber-200/90">
+                            {candidate.formattedNumber}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
                 <div className="mt-3.5 flex items-center justify-end gap-2">
                   <button
                     type="button"
@@ -3765,19 +4198,22 @@ export default function App() {
                         pendingVoiceDeleteRef.current = false;
                         window.AndroidBridge?.cancelDeletePendingFile?.();
                       }
+                      pendingConfirmationRef.current = null;
                       setPendingConfirmation(null);
                     }}
                     className="h-9 cursor-pointer rounded-xl border border-white/15 bg-black/50 px-3.5 text-[11px] font-medium tracking-[0.12em] text-slate-300 hover:border-white/30 hover:text-white"
                   >
                     CANCEL
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleConfirmPending}
-                    className="h-9 cursor-pointer rounded-xl bg-amber-300 px-4 text-[11px] font-semibold tracking-[0.12em] text-black hover:bg-amber-200"
-                  >
-                    {pendingConfirmation.confirmLabel}
-                  </button>
+                  {pendingConfirmation.kind !== 'call_disambiguation' && (
+                    <button
+                      type="button"
+                      onClick={handleConfirmPending}
+                      className="h-9 cursor-pointer rounded-xl bg-amber-300 px-4 text-[11px] font-semibold tracking-[0.12em] text-black hover:bg-amber-200"
+                    >
+                      {pendingConfirmation.confirmLabel}
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -3895,12 +4331,19 @@ export default function App() {
             {/* Compact removable attachment preview chip (image thumbnail or PDF/doc chip) */}
             {attachedFile && (
               <div className="pointer-events-auto flex max-w-full items-center gap-2.5 self-start rounded-xl border border-cyan-200/25 bg-[#101620]/95 p-2 pr-2.5 shadow-[0_10px_28px_rgba(0,0,0,0.75)]">
-                {attachedFile.kind === 'image' ? (
-                  <img
-                    src={attachedFile.dataUrl}
-                    alt={attachedFile.name}
-                    className="h-11 w-11 shrink-0 rounded-lg object-cover border border-white/10"
-                  />
+                {attachedFile.kind === 'image' || attachedFile.kind === 'video' ? (
+                  <div className="relative h-11 w-11 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-black">
+                    <img
+                      src={attachedFile.dataUrl}
+                      alt={attachedFile.name}
+                      className="h-full w-full object-cover"
+                    />
+                    {attachedFile.kind === 'video' && (
+                      <span className="absolute right-0.5 bottom-0.5 flex h-4 w-4 items-center justify-center rounded bg-black/80 text-cyan-300">
+                        <Film className="h-2.5 w-2.5" aria-hidden="true" />
+                      </span>
+                    )}
+                  </div>
                 ) : (
                   <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-cyan-300/30 bg-cyan-500/15 text-cyan-200">
                     <FileText className="h-5 w-5" aria-hidden="true" />
@@ -3913,7 +4356,9 @@ export default function App() {
                   <div className="mt-0.5 text-[10px] tracking-[0.06em] text-slate-400">
                     {attachedFile.kind === 'document'
                       ? `${attachedFile.name.toLowerCase().endsWith('.pdf') ? 'PDF' : 'DOC'}${attachedFile.sizeBytes ? ` · ${formatFileSize(attachedFile.sizeBytes)}` : ''}`
-                      : `Image ready${attachedFile.sizeBytes ? ` · ${formatFileSize(attachedFile.sizeBytes)}` : ''}`}
+                      : attachedFile.kind === 'video'
+                        ? `Video · ${attachedFile.frameCount ?? 16}-frame grid${attachedFile.durationSec ? ` (${attachedFile.durationSec.toFixed(1)}s)` : ''}`
+                        : `Image ready${attachedFile.sizeBytes ? ` · ${formatFileSize(attachedFile.sizeBytes)}` : ''}`}
                   </div>
                 </div>
                 <button
@@ -3986,27 +4431,27 @@ export default function App() {
               }}
               className="pointer-events-auto relative flex w-full max-w-2xl items-center gap-2 rounded-full border border-white/15 bg-[#0E1218]/94 px-2.5 py-2 shadow-[0_12px_40px_rgba(0,0,0,0.85)]"
             >
-              {/* Hidden file pickers for Camera, Gallery Image, and PDF / Text Documents */}
+              {/* Hidden file pickers for Camera, Gallery Image/Video, and PDF / Text Documents */}
               <input
                 ref={cameraInputRef}
                 type="file"
                 accept="image/*"
                 capture="environment"
-                onChange={(e) => handleFilePick(e, 'image')}
+                onChange={(e) => void handleFilePick(e, 'image')}
                 className="hidden"
               />
               <input
                 ref={galleryInputRef}
                 type="file"
-                accept="image/*"
-                onChange={(e) => handleFilePick(e, 'image')}
+                accept="image/*,video/*"
+                onChange={(e) => void handleFilePick(e, 'image')}
                 className="hidden"
               />
               <input
                 ref={docInputRef}
                 type="file"
                 accept=".pdf,.txt,.md,application/pdf,text/plain,text/markdown"
-                onChange={(e) => handleFilePick(e, 'document')}
+                onChange={(e) => void handleFilePick(e, 'document')}
                 className="hidden"
               />
 
@@ -4051,9 +4496,9 @@ export default function App() {
                         <ImageIcon className="h-4 w-4" aria-hidden="true" />
                       </span>
                       <span>
-                        <span className="block">Upload Image</span>
+                        <span className="block">Upload Image / Video</span>
                         <span className="block text-[10px] font-normal text-slate-400">
-                          Screenshots &amp; diagrams
+                          Photos, clips &amp; diagrams
                         </span>
                       </span>
                     </button>
@@ -4146,7 +4591,7 @@ export default function App() {
 
               <button
                 type="submit"
-                disabled={!masterPowerOn || sending || (!inputText.trim() && !attachedFile)}
+                disabled={!masterPowerOn || sending || processingMedia || (!inputText.trim() && !attachedFile)}
                 aria-label="Send message"
                 className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-black transition-colors hover:bg-cyan-100 disabled:cursor-not-allowed disabled:bg-white/15 disabled:text-slate-500"
               >
@@ -4290,7 +4735,7 @@ export default function App() {
                 <img
                   src={zoomPreview.src}
                   alt={zoomPreview.title}
-                  className="max-h-[76vh] w-auto rounded-lg object-contain"
+                  className="max-h-[76vh] w-auto rounded-xl bg-white p-2 object-contain"
                 />
               ) : (
                 <div

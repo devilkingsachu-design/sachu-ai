@@ -25,6 +25,7 @@ import type {
   UserHonorific,
   VisionScanMode,
   VoiceLanguage,
+  WhatsAppWhitelistEntry,
 } from '../types/assistant';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
@@ -102,9 +103,59 @@ function getEnvGeminiApiKey(): string {
   return '';
 }
 
+export function normalizePhoneKey(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length >= 10) return digits.slice(-10);
+  return digits.length >= 7 ? digits : '';
+}
+
+function parseStoredWhitelist(raw: string | null): WhatsAppWhitelistEntry[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: WhatsAppWhitelistEntry[] = [];
+    for (const item of parsed) {
+      const number =
+        typeof item === 'string'
+          ? item.trim()
+          : item && typeof item === 'object' && typeof item.number === 'string'
+            ? item.number.trim()
+            : '';
+      const label =
+        item && typeof item === 'object' && typeof item.label === 'string'
+          ? item.label.trim()
+          : '';
+      const key = normalizePhoneKey(number);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(label ? { number, label } : { number });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function syncWhatsAppAutoReplyConfig(
+  enabled: boolean,
+  whitelist: WhatsAppWhitelistEntry[]
+): void {
+  try {
+    const numbers = whitelist.map((e) => e.number).filter(Boolean);
+    window.AndroidBridge?.setWhatsAppAutoReplyConfig?.(enabled, JSON.stringify(numbers));
+  } catch {
+    // ignore outside APK
+  }
+}
+
 export function syncCurrentVoiceConfig(
   settings: Pick<StoredSettings, 'elevenLabsApiKey' | 'honorific'> & {
     voiceLanguage?: VoiceLanguage;
+    openRouterKey?: string;
+    whatsappAutoReplyEnabled?: boolean;
+    whatsappAutoReplyWhitelist?: WhatsAppWhitelistEntry[];
   }
 ): void {
   try {
@@ -126,6 +177,22 @@ export function syncCurrentVoiceConfig(
       getEnvGeminiApiKey() ||
       (localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ?? '').trim();
     window.AndroidBridge?.syncGeminiApiKey?.(geminiKey);
+    const openRouterKey = (
+      settings.openRouterKey ??
+      localStorage.getItem(STORAGE_KEYS.OPENROUTER_API_KEY) ??
+      localStorage.getItem('sachu_openrouter_api_key') ??
+      ''
+    ).trim();
+    window.AndroidBridge?.syncOpenRouterApiKey?.(openRouterKey);
+    const autoReplyEnabled =
+      settings.whatsappAutoReplyEnabled !== undefined
+        ? settings.whatsappAutoReplyEnabled
+        : localStorage.getItem(STORAGE_KEYS.WHATSAPP_AUTO_REPLY_ENABLED) === 'true';
+    const autoReplyWhitelist =
+      settings.whatsappAutoReplyWhitelist !== undefined
+        ? settings.whatsappAutoReplyWhitelist
+        : parseStoredWhitelist(localStorage.getItem(STORAGE_KEYS.WHATSAPP_AUTO_REPLY_WHITELIST));
+    syncWhatsAppAutoReplyConfig(autoReplyEnabled, autoReplyWhitelist);
   } catch {
     // ignore bridge sync errors outside APK
   }
@@ -135,7 +202,11 @@ export function loadStoredSettings(): StoredSettings {
   const geminiKey =
     getEnvGeminiApiKey() ||
     (localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ?? '').trim();
-  const openRouterKey = (localStorage.getItem(STORAGE_KEYS.OPENROUTER_API_KEY) ?? '').trim();
+  const openRouterKey = (
+    localStorage.getItem(STORAGE_KEYS.OPENROUTER_API_KEY) ||
+    localStorage.getItem('sachu_openrouter_api_key') ||
+    ''
+  ).trim();
   const openRouterEngineMode =
     (localStorage.getItem(STORAGE_KEYS.OPENROUTER_ENGINE_MODE) ?? '').trim() ||
     'Amazon Ergo (amazon/ergo-1.0) + Free Auto-Fallback';
@@ -172,6 +243,12 @@ export function loadStoredSettings(): StoredSettings {
       ? nativeWhisper
       : storedWhisper === 'true';
 
+  const whatsappAutoReplyEnabled =
+    localStorage.getItem(STORAGE_KEYS.WHATSAPP_AUTO_REPLY_ENABLED) === 'true';
+  const whatsappAutoReplyWhitelist = parseStoredWhitelist(
+    localStorage.getItem(STORAGE_KEYS.WHATSAPP_AUTO_REPLY_WHITELIST)
+  );
+
   const nativeFitnessHud = window.AndroidBridge?.getWallpaperFitnessHud?.();
   const storedFitnessHud = localStorage.getItem(STORAGE_KEYS.WALLPAPER_FITNESS_HUD);
   const wallpaperFitnessHudEnabled =
@@ -195,6 +272,8 @@ export function loadStoredSettings(): StoredSettings {
     geminiModel,
     wakeWordEnabled,
     whisperNotificationsEnabled,
+    whatsappAutoReplyEnabled,
+    whatsappAutoReplyWhitelist,
     wallpaperFitnessHudEnabled,
     honorific,
     voiceLanguage,
@@ -215,8 +294,18 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
   }
   if (next.openRouterKey !== undefined) {
     const val = next.openRouterKey.trim();
-    if (val) localStorage.setItem(STORAGE_KEYS.OPENROUTER_API_KEY, val);
-    else localStorage.removeItem(STORAGE_KEYS.OPENROUTER_API_KEY);
+    if (val) {
+      localStorage.setItem(STORAGE_KEYS.OPENROUTER_API_KEY, val);
+      localStorage.setItem('sachu_openrouter_api_key', val);
+    } else {
+      localStorage.removeItem(STORAGE_KEYS.OPENROUTER_API_KEY);
+      localStorage.removeItem('sachu_openrouter_api_key');
+    }
+    try {
+      window.AndroidBridge?.syncOpenRouterApiKey?.(val);
+    } catch {
+      // ignore outside APK
+    }
   }
   if (next.openRouterEngineMode !== undefined) {
     localStorage.setItem(STORAGE_KEYS.OPENROUTER_ENGINE_MODE, next.openRouterEngineMode);
@@ -245,6 +334,28 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
       next.whisperNotificationsEnabled ? 'true' : 'false'
     );
     window.AndroidBridge?.setWhisperNotificationsEnabled?.(next.whisperNotificationsEnabled);
+  }
+  if (
+    next.whatsappAutoReplyEnabled !== undefined ||
+    next.whatsappAutoReplyWhitelist !== undefined
+  ) {
+    const enabled =
+      next.whatsappAutoReplyEnabled !== undefined
+        ? next.whatsappAutoReplyEnabled
+        : localStorage.getItem(STORAGE_KEYS.WHATSAPP_AUTO_REPLY_ENABLED) === 'true';
+    const whitelist =
+      next.whatsappAutoReplyWhitelist !== undefined
+        ? next.whatsappAutoReplyWhitelist
+        : parseStoredWhitelist(localStorage.getItem(STORAGE_KEYS.WHATSAPP_AUTO_REPLY_WHITELIST));
+    localStorage.setItem(
+      STORAGE_KEYS.WHATSAPP_AUTO_REPLY_ENABLED,
+      enabled ? 'true' : 'false'
+    );
+    localStorage.setItem(
+      STORAGE_KEYS.WHATSAPP_AUTO_REPLY_WHITELIST,
+      JSON.stringify(whitelist)
+    );
+    syncWhatsAppAutoReplyConfig(enabled, whitelist);
   }
   if (next.wallpaperFitnessHudEnabled !== undefined) {
     localStorage.setItem(
@@ -288,9 +399,11 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
 export function clearStoredKeys(): void {
   localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
   localStorage.removeItem(STORAGE_KEYS.OPENROUTER_API_KEY);
+  localStorage.removeItem('sachu_openrouter_api_key');
   localStorage.removeItem(STORAGE_KEYS.ELEVENLABS_API_KEY);
   syncCurrentVoiceConfig({
     elevenLabsApiKey: '',
+    openRouterKey: '',
     honorific: getStoredHonorific(),
     voiceLanguage: getStoredVoiceLanguage(),
   });
@@ -591,12 +704,39 @@ const DEFAULT_ATTACHMENT_PROMPT =
  * Sends text or multimodal vision/document queries directly from the browser/WebView via
  * native fetch() using strictly the user's own localStorage API key.
  */
+const OPENROUTER_VISION_MODELS = [
+  'openai/gpt-6.3-astra',
+  'openai/gpt-4o',
+  'anthropic/claude-sonnet-4',
+  'google/gemini-2.5-flash',
+  'google/gemma-3-27b-it:free',
+] as const;
+
+const OPENROUTER_ERGO_MODELS = [
+  'amazon/ergo-1.0',
+  'meta-llama/llama-3.3-70b-instruct:free',
+  'google/gemma-3-27b-it:free',
+  'openrouter/free',
+] as const;
+
+const OPENROUTER_FREE_TEXT_MODELS = [
+  'meta-llama/llama-3.3-70b-instruct:free',
+  'google/gemma-3-27b-it:free',
+  'openrouter/free',
+] as const;
+
+function normalizeVisionDataUrl(imageInput: string, mimeType = 'image/jpeg'): string {
+  const url = imageInput.trim();
+  return url.startsWith('data:') ? url : `data:${mimeType};base64,${url.replace(/\s+/g, '')}`;
+}
+
 export async function callOpenRouter(
   prompt: string,
   systemInstruction: string,
   imageBase64OrNull?: string | null,
   expectJson = false,
-  settings?: StoredSettings
+  settings?: StoredSettings,
+  imageMimeType = 'image/jpeg'
 ): Promise<string> {
   const currentSettings = settings ?? loadStoredSettings();
   const openRouterKey = (currentSettings.openRouterKey ?? '').trim();
@@ -604,35 +744,30 @@ export async function callOpenRouter(
     throw new Error('No OpenRouter API key saved.');
   }
 
-  const engineMode = currentSettings.openRouterEngineMode || 'Amazon Ergo (amazon/ergo-1.0) + Free Auto-Fallback';
-  let models: string[] = [];
-  if (engineMode.includes('Amazon Ergo') || engineMode.includes('Amazon Nova') || engineMode.includes('ergo') || engineMode.includes('Amazon')) {
-    models = [
-      'amazon/ergo-1.0',
-      'meta-llama/llama-3.3-70b-instruct:free',
-      'google/gemma-3-27b-it:free',
-      'openrouter/free',
-    ];
-  } else {
-    models = [
-      'meta-llama/llama-3.3-70b-instruct:free',
-      'google/gemma-3-27b-it:free',
-      'openrouter/free',
-    ];
-  }
+  const hasImage = Boolean(imageBase64OrNull && imageBase64OrNull.trim().length > 0);
+  const engineMode =
+    currentSettings.openRouterEngineMode || 'Amazon Ergo (amazon/ergo-1.0) + Free Auto-Fallback';
+
+  // CRITICAL: NEVER send images/video frames to text-only amazon/ergo-1.0.
+  // Route multimodal media through verified frontier vision models first, then Gemini fallback.
+  const models: readonly string[] = hasImage
+    ? OPENROUTER_VISION_MODELS
+    : engineMode.includes('100% Free Models Only')
+      ? OPENROUTER_FREE_TEXT_MODELS
+      : OPENROUTER_ERGO_MODELS;
 
   const fullContent = systemInstruction
-    ? `[System Instruction]\n${systemInstruction}\n\n[User Request]\n${prompt}`
+    ? `${systemInstruction}\n\n---\n\n${prompt}`
     : prompt;
 
-  let messageContent: string | Array<{ type: string; text?: string; image_url?: { url: string } }> = fullContent;
-  if (imageBase64OrNull) {
-    const dataUrl = imageBase64OrNull.startsWith('data:') ? imageBase64OrNull : `data:image/jpeg;base64,${imageBase64OrNull}`;
-    messageContent = [
-      { type: 'text', text: fullContent },
-      { type: 'image_url', image_url: { url: dataUrl } },
-    ];
-  }
+  const messageContent:
+    | string
+    | Array<{ type: string; text?: string; image_url?: { url: string } }> = hasImage
+    ? [
+        { type: 'text', text: fullContent },
+        { type: 'image_url', image_url: { url: normalizeVisionDataUrl(imageBase64OrNull!, imageMimeType) } },
+      ]
+    : fullContent;
 
   let lastError: Error = new Error('OpenRouter request failed.');
 
@@ -654,6 +789,7 @@ export async function callOpenRouter(
               content: messageContent,
             },
           ],
+          max_tokens: 8192,
           ...(expectJson ? { response_format: { type: 'json_object' } } : {}),
           temperature: expectJson ? 0.1 : 0.7,
         }),
@@ -662,9 +798,17 @@ export async function callOpenRouter(
       const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
 
       if (!response.ok) {
-        const errText = data?.error?.message || `OpenRouter returned HTTP ${response.status} for ${modelId}.`;
+        const errText =
+          data?.error?.message || `OpenRouter returned HTTP ${response.status} for ${modelId}.`;
         lastError = new Error(errText);
-        if (response.status === 402 || response.status === 429 || response.status >= 500) {
+        // Try next model on quota, payment, provider errors, unsupported format, or 5xx
+        if (
+          response.status === 400 ||
+          response.status === 402 ||
+          response.status === 404 ||
+          response.status === 429 ||
+          response.status >= 500
+        ) {
           continue;
         }
         throw new Error(errText);
@@ -685,6 +829,10 @@ export async function callOpenRouter(
       return text;
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
+      // Stop immediately only on explicit auth failure (401)
+      if (/\b401\b|invalid api key|unauthorized/i.test(lastError.message)) {
+        break;
+      }
     }
   }
 
@@ -704,144 +852,181 @@ export async function sendAssistantMessage({
       ? { kind: 'image', name: 'image', mimeType: 'image/jpeg', dataUrl: imageDataUrl }
       : undefined);
 
-  const activeProvider: AIProvider =
-    settings.provider === 'openrouter' && settings.openRouterKey
-      ? 'openrouter'
-      : settings.geminiKey
-        ? 'gemini'
-        : settings.openRouterKey
-          ? 'openrouter'
-          : settings.provider;
+  const isPdfDoc =
+    activeAttachment?.kind === 'document' &&
+    ((activeAttachment.mimeType || '').toLowerCase().includes('pdf') ||
+      activeAttachment.name.toLowerCase().endsWith('.pdf'));
 
-  if (activeProvider === 'gemini') {
-    const apiKey = settings.geminiKey.trim();
-    if (!apiKey) {
-      throw new Error('No Google Gemini API key saved. Open Settings to configure your key.');
-    }
+  const isVisualAttachment =
+    activeAttachment?.kind === 'image' || activeAttachment?.kind === 'video';
 
-    const contents: Array<{
-      role: 'user' | 'model';
-      parts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }>;
-    }> = [];
+  const userOnlyPrompt = prompt.split('\n\n[Live device context]')[0] ?? prompt;
+  const examSpec = !activeAttachment ? detectExamAnswerSpec(userOnlyPrompt) : null;
+  const examInstruction = examSpec ? buildExamAnswerInstruction(examSpec) : '';
+  const scienceAnimTopic =
+    !activeAttachment ? detectScienceOrAnimationIntent(userOnlyPrompt) : null;
+  const animationInstruction = scienceAnimTopic
+    ? buildAnimationInstruction(examSpec?.cleanTopic || scienceAnimTopic)
+    : '';
 
-    for (const msg of history.slice(-10)) {
-      const parts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }> = [];
-      const histDataUrl = msg.attachment?.dataUrl ?? msg.imageDataUrl;
-      if (histDataUrl) {
-        const parsed = parseDataUrl(histDataUrl);
-        if (parsed) {
-          parts.push({
-            inline_data: {
-              mime_type: msg.attachment?.mimeType || parsed.mimeType,
-              data: parsed.base64,
-            },
-          });
+  const systemPrompt = `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}${examInstruction}${animationInstruction}${formatMemoryVaultForSystemPrompt()}`;
+
+  const videoPromptNote =
+    activeAttachment?.kind === 'video'
+      ? `\n\n[Attached 16-Frame Chronological 4×4 Trajectory Grid (F1..F16) from "${activeAttachment.name}"${activeAttachment.durationSec ? ` (${activeAttachment.durationSec.toFixed(1)}s duration)` : ''}.]\n` +
+        `SPATIO-TEMPORAL TRAJECTORY & PEN-STROKE RECONSTRUCTION INSTRUCTIONS:\n` +
+        `- Read tiles strictly in chronological order row-by-row: Row 1 (F1→F2→F3→F4), Row 2 (F5→F6→F7→F8), Row 3 (F9→F10→F11→F12), Row 4 (F13→F14→F15→F16).\n` +
+        `- Track moving objects, hands, fingers, stylus/pen tips, pointers, and gestures across consecutive tiles to reconstruct the exact continuous path/trajectory.\n` +
+        `- If someone is writing, drawing, sketching in the air, or tracing characters/shapes/digits/equations with a finger or pen, trace the stroke start points, turns, curves, loops, direction changes, and lifts across F1..F16 to reconstruct the exact written word, number, symbol, or drawing.\n` +
+        `- Explain what happens step by step across the timeline with your final confident conclusion first, followed by concise chronological frame evidence.`
+      : '';
+
+  const baseEffectivePrompt =
+    (prompt.trim() || (activeAttachment ? DEFAULT_ATTACHMENT_PROMPT : '')) + videoPromptNote;
+
+  const textDocContext =
+    activeAttachment?.kind === 'document' && !isPdfDoc
+      ? (() => {
+          const parsed = parseDataUrl(activeAttachment.dataUrl);
+          const decoded = parsed ? decodeBase64Text(parsed.base64) : '';
+          return `\n\n[Attached document: ${activeAttachment.name}]\n${decoded.slice(0, 24000)}`;
+        })()
+      : '';
+
+  const openRouterKey = settings.openRouterKey.trim();
+  const geminiKey = settings.geminiKey.trim();
+
+  // Route ALL non-PDF queries (text, MBBS essays, 60fps animations, Tanglish, images & video frames)
+  // through OpenRouter FIRST whenever an OpenRouter API key is saved so Gemini quota is NEVER drained
+  // unless OpenRouter fails.
+  const shouldTryOpenRouterFirst = Boolean(openRouterKey) && !isPdfDoc;
+
+  if (shouldTryOpenRouterFirst) {
+    const compactHistory = history
+      .slice(-6)
+      .filter((m) => m.text && m.text.trim())
+      .map((m) => {
+        const cleanText = m.text
+          .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*?<\/SACHU_ANIMATION>/gi, '[interactive animation]')
+          .slice(0, 600);
+        return `${m.role === 'assistant' ? 'Sachu' : 'User'}: ${cleanText}`;
+      })
+      .join('\n');
+
+    const promptWithHistory = compactHistory
+      ? `[Recent Conversation]\n${compactHistory}\n\n[Current Message]\n${baseEffectivePrompt}${textDocContext}`
+      : `${baseEffectivePrompt}${textDocContext}`;
+
+    try {
+      const text = await callOpenRouter(
+        promptWithHistory,
+        systemPrompt,
+        isVisualAttachment ? activeAttachment!.dataUrl : null,
+        false,
+        settings,
+        activeAttachment?.kind === 'video' ? 'image/jpeg' : activeAttachment?.mimeType || 'image/jpeg'
+      );
+      if (text) return text;
+    } catch (orErr) {
+      // Fall back to Gemini ONLY if OpenRouter fails AND a Gemini key is configured
+      if (!geminiKey) {
+        const errMsg = orErr instanceof Error ? orErr.message : String(orErr);
+        if (isGeminiOverloadError(0, errMsg) || isGeminiModelUnavailableError(0, errMsg)) {
+          throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
         }
-      }
-      if (msg.text) {
-        parts.push({ text: msg.text });
-      }
-      if (parts.length > 0) {
-        contents.push({
-          role: msg.role === 'assistant' ? 'model' : 'user',
-          parts,
-        });
+        throw orErr;
       }
     }
+  }
 
-    const userParts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }> = [];
-    if (activeAttachment) {
-      const parsed = parseDataUrl(activeAttachment.dataUrl);
+  // Gemini path (PDF documents, no OpenRouter key saved, or fallback after OpenRouter failure)
+  if (!geminiKey) {
+    throw new Error('No OpenRouter or Google Gemini API key saved. Open Settings to configure your key.');
+  }
+
+  const contents: Array<{
+    role: 'user' | 'model';
+    parts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }>;
+  }> = [];
+
+  for (const msg of history.slice(-10)) {
+    const parts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }> = [];
+    const histDataUrl = msg.attachment?.dataUrl ?? msg.imageDataUrl;
+    if (histDataUrl) {
+      const parsed = parseDataUrl(histDataUrl);
       if (parsed) {
-        userParts.push({
+        parts.push({
           inline_data: {
-            mime_type: activeAttachment.mimeType || parsed.mimeType,
+            mime_type:
+              msg.attachment?.kind === 'video'
+                ? 'image/jpeg'
+                : msg.attachment?.mimeType || parsed.mimeType,
             data: parsed.base64,
           },
         });
       }
     }
-    userParts.push({
-      text: prompt.trim() || (activeAttachment ? DEFAULT_ATTACHMENT_PROMPT : ''),
-    });
-    contents.push({ role: 'user', parts: userParts });
-
-    const userOnlyPrompt = prompt.split('\n\n[Live device context]')[0] ?? prompt;
-    const examSpec = detectExamAnswerSpec(userOnlyPrompt);
-    const examInstruction = examSpec ? buildExamAnswerInstruction(examSpec) : '';
-    const systemPrompt = `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}${examInstruction}${formatMemoryVaultForSystemPrompt()}`;
-    const res = await postGeminiWithFallback(apiKey, settings.geminiModel, {
-      system_instruction: {
-        parts: [{ text: systemPrompt }],
-      },
-      contents,
-      generationConfig: {
-        maxOutputTokens: 8192,
-      },
-    });
-
-    if (!res.ok) {
-      const apiError = res.errorMessage ?? `Gemini returned HTTP ${res.status}.`;
-      if (isProxyGenerationDisabled(apiError)) {
-        throw new Error(
-          'AI Studio preview blocks direct Google API calls (PROXY_GENERATION_DISABLED). Switch to OpenRouter in preview, or install the Android APK to run Gemini natively.'
-        );
-      }
-      if (res.allBusy || isGeminiOverloadError(res.status, apiError) || isGeminiModelUnavailableError(res.status, apiError)) {
-        throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
-      }
-      throw new Error(apiError);
+    if (msg.text) {
+      parts.push({ text: msg.text });
     }
-
-    const text = extractGeminiText(res.data);
-    if (!text) {
-      throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
+    if (parts.length > 0) {
+      contents.push({
+        role: msg.role === 'assistant' ? 'model' : 'user',
+        parts,
+      });
     }
-    return text;
   }
 
-  // OpenRouter via callOpenRouter
-  const openRouterKey = settings.openRouterKey.trim();
-  if (!openRouterKey) {
-    throw new Error('No OpenRouter API key saved. Open Settings to configure your key.');
-  }
-
-  const userOnlyPrompt = prompt.split('\n\n[Live device context]')[0] ?? prompt;
-  const examSpec = detectExamAnswerSpec(userOnlyPrompt);
-  const examInstruction = examSpec ? buildExamAnswerInstruction(examSpec) : '';
-  const systemPrompt = `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}${examInstruction}${formatMemoryVaultForSystemPrompt()}`;
-
-  const effectivePrompt = prompt.trim() || (activeAttachment ? DEFAULT_ATTACHMENT_PROMPT : '');
-
-  if (activeAttachment?.kind === 'document') {
+  const userParts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }> = [];
+  if (activeAttachment) {
     const parsed = parseDataUrl(activeAttachment.dataUrl);
-    const mime = (activeAttachment.mimeType || parsed?.mimeType || '').toLowerCase();
-    if (mime.includes('pdf') || activeAttachment.name.toLowerCase().endsWith('.pdf')) {
+    if (parsed) {
+      userParts.push({
+        inline_data: {
+          mime_type:
+            activeAttachment.kind === 'video'
+              ? 'image/jpeg'
+              : activeAttachment.mimeType || parsed.mimeType,
+          data: parsed.base64,
+        },
+      });
+    }
+  }
+  userParts.push({ text: baseEffectivePrompt });
+  contents.push({ role: 'user', parts: userParts });
+
+  const res = await postGeminiWithFallback(geminiKey, settings.geminiModel, {
+    system_instruction: {
+      parts: [{ text: systemPrompt }],
+    },
+    contents,
+    generationConfig: {
+      maxOutputTokens: 8192,
+    },
+  });
+
+  if (!res.ok) {
+    const apiError = res.errorMessage ?? `Gemini returned HTTP ${res.status}.`;
+    if (isProxyGenerationDisabled(apiError)) {
       throw new Error(
-        'PDF documents are read natively by Google Gemini. Switch Primary AI Provider to Google Gemini in Settings to analyze PDF notes.'
+        'AI Studio preview blocks direct Google API calls (PROXY_GENERATION_DISABLED). Save an OpenRouter key in Settings to use Amazon Ergo & free vision in preview.'
       );
     }
+    if (
+      res.allBusy ||
+      isGeminiOverloadError(res.status, apiError) ||
+      isGeminiModelUnavailableError(res.status, apiError)
+    ) {
+      throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
+    }
+    throw new Error(apiError);
   }
 
-  try {
-    const text = await callOpenRouter(
-      effectivePrompt,
-      systemPrompt,
-      activeAttachment?.dataUrl,
-      false,
-      settings
-    );
-    if (!text) {
-      throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
-    }
-    return text;
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    if (isGeminiOverloadError(0, errMsg) || isGeminiModelUnavailableError(0, errMsg)) {
-      throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
-    }
-    throw err;
+  const text = extractGeminiText(res.data);
+  if (!text) {
+    throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
   }
+  return text;
 }
 
 export interface JsonPlannerParams {
@@ -864,72 +1049,60 @@ export async function callJsonPlanner({
   responseSchema,
   modelChain,
 }: JsonPlannerParams): Promise<string> {
-  const activeProvider: AIProvider =
-    settings.provider === 'openrouter' && settings.openRouterKey
-      ? 'openrouter'
-      : settings.geminiKey
-        ? 'gemini'
-        : settings.openRouterKey
-          ? 'openrouter'
-          : settings.provider;
+  const openRouterKey = settings.openRouterKey.trim();
+  const geminiKey = settings.geminiKey.trim();
 
-  if (activeProvider === 'gemini') {
-    const apiKey = settings.geminiKey.trim();
-    if (!apiKey) {
-      throw new Error('No Google Gemini API key saved.');
-    }
-    const res = await postGeminiWithFallback(
-      apiKey,
-      settings.geminiModel,
-      {
-        system_instruction: {
-          parts: [{ text: systemPrompt }],
-        },
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: userPrompt }],
-          },
-        ],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema,
-          temperature: 0.1,
-        },
-      },
-      modelChain
-    );
-
-    if (!res.ok) {
-      const msg = res.errorMessage ?? `Gemini planner returned HTTP ${res.status}.`;
-      if (res.allBusy) {
-        throw new AllGeminiModelsBusyError(msg);
+  // Prefer OpenRouter (amazon/ergo-1.0 + free auto-fallback) whenever key is saved
+  if (openRouterKey) {
+    try {
+      const text = await callOpenRouter(userPrompt, systemPrompt, null, true, settings);
+      if (text) return text;
+    } catch (orErr) {
+      if (!geminiKey) {
+        throw orErr instanceof Error ? orErr : new Error(String(orErr));
       }
-      throw new Error(msg);
     }
-
-    const text = extractGeminiText(res.data);
-    if (!text) {
-      throw new Error('Empty JSON plan received from Gemini.');
-    }
-    return text;
   }
 
-  const openRouterKey = settings.openRouterKey.trim();
-  if (!openRouterKey) {
+  if (!geminiKey) {
     throw new Error('No API key configured for action planning.');
   }
 
-  try {
-    const text = await callOpenRouter(userPrompt, systemPrompt, null, true, settings);
-    if (!text) {
-      throw new Error('Empty JSON plan received from OpenRouter.');
+  const res = await postGeminiWithFallback(
+    geminiKey,
+    settings.geminiModel,
+    {
+      system_instruction: {
+        parts: [{ text: systemPrompt }],
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: userPrompt }],
+        },
+      ],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema,
+        temperature: 0.1,
+      },
+    },
+    modelChain
+  );
+
+  if (!res.ok) {
+    const msg = res.errorMessage ?? `Gemini planner returned HTTP ${res.status}.`;
+    if (res.allBusy) {
+      throw new AllGeminiModelsBusyError(msg);
     }
-    return text;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
     throw new Error(msg);
   }
+
+  const text = extractGeminiText(res.data);
+  if (!text) {
+    throw new Error('Empty JSON plan received from Gemini.');
+  }
+  return text;
 }
 
 export interface ExamAnswerSpec {
@@ -1025,6 +1198,127 @@ export const STUDY_EXPLANATION_INSTRUCTION = `
 - Sachu AI must NEVER claim "Order confirmed", "Transaction complete", or "Ticket booked" in text.
 - Always instruct the user to tap a shop or transport card to complete checkout in the respective app (e.g. Swiggy, Zomato, RedBus, TNSTC, or Ixigo).`;
 
+const SCIENCE_MEDICAL_REGEX =
+  /\b(?:mbbs|anatomy|physiology|biochemistry|pathology|pharmacology|microbiology|histology|embryology|surgery|medicine|neuroanatomy|cardiology|pulmonology|nephrology|brachial\s+plexus|circle\s+of\s+willis|cranial\s+nerves?|heart|cardiac\s+cycle|nephron|ecg|ekg|action\s+potential|krebs\s+cycle|glycolysis|atp|mitochondria|dna|rna|transcription|translation|cell\s+cycle|mitosis|meiosis|synapse|neuron|respiration|pulmonary|glomerular|coagulation|immune|antibody|insulin|thyroid|pituitary|adrenal|liver|kidney|lung|brain|spinal\s+cord|femoral|sciatic|median\s+nerve|ulnar\s+nerve|radial\s+nerve|facial\s+nerve|vagus|sarcomere|muscle\s+contraction|photosynthesis|quantum|doppler|relativity|electromagnetic|thermodynamics|circuit|transistor|osmosis|diffusion|enzyme|catalyst|reaction\s+mechanism|fluid\s+dynamics|bernoulli|pendulum|wave\s+motion|orbit|gravity)\b/i;
+
+const EXPLICIT_ANIMATION_REGEX =
+  /\b(?:explain\s+with\s+(?:image\s+and\s+)?animation|with\s+animation|interactive\s+animation|animate|canvas\s+animation|show\s+animation|animated\s+(?:diagram|explanation)|60\s*fps\s+animation)\b/i;
+
+export function detectScienceOrAnimationIntent(rawInput: string): string | null {
+  const cleaned = rawInput.trim();
+  if (!cleaned) return null;
+  if (cleaned.split(/\s+/).length < 2 && !EXPLICIT_ANIMATION_REGEX.test(cleaned)) {
+    return null;
+  }
+  const hasExplicitAnim = EXPLICIT_ANIMATION_REGEX.test(cleaned);
+  const isExam = Boolean(detectExamAnswerSpec(cleaned));
+  const isScienceOrMedical = SCIENCE_MEDICAL_REGEX.test(cleaned);
+
+  if (!hasExplicitAnim && !isExam && !isScienceOrMedical) return null;
+
+  const topic = cleanAcademicTopic(cleaned)
+    .replace(
+      /\b(?:explain\s+with\s+image\s+and\s+animation|with\s+image\s+and\s+animation|with\s+animation|and\s+animation|interactive\s+animation|animate|show\s+animation|animated|image\s+and|with\s+image|please)\b/gi,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return (topic || cleaned).slice(0, 80);
+}
+
+export function buildAnimationInstruction(topic: string): string {
+  return `
+
+### 60fps Interactive HTML5 Canvas Animation (REQUIRED)
+In addition to your detailed structured Markdown explanation about "${topic}", append ONE complete, self-contained, smooth 60fps interactive HTML5 Canvas animation wrapped strictly inside:
+\`<SACHU_ANIMATION title="Short Title of ${topic} Simulation">\`
+\`<!DOCTYPE html>\`
+...complete HTML document with \`<canvas>\` and \`<script>\` using \`requestAnimationFrame\`...
+\`</SACHU_ANIMATION>\`
+
+Animation Rules:
+- Keep the canvas responsive (\`width:100%; height:100%; display:block;\` on a dark \`#020617\` background with zero scrollbars and \`margin:0; overflow:hidden;\`).
+- Draw crisp, visually clear, anatomically/scientifically accurate animated vector elements, flowing particles/signals/blood/impulses, smooth curved pathways, and clean glowing high-contrast labels in cyan (\`#22d3ee\`), sky (\`#38bdf8\`), emerald (\`#34d399\`), amber (\`#fbbf24\`), and rose (\`#fb7185\`).
+- Handle \`window.devicePixelRatio\` and resize cleanly so it looks razor-sharp at 60fps.
+- Zero external CDN dependencies—pure vanilla HTML5 Canvas + JavaScript only.
+- NEVER truncate the \`<script>\` or forget \`</SACHU_ANIMATION>\`.`;
+}
+
+const IMAGE_GEN_REGEX =
+  /^(?:hey\s+sachu[,:\s]+)?(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:generate|create|make|render|paint|draw|illustrate)\s+(?:me\s+)?(?:an?\s+|the\s+)?(?:ai\s+|hd\s+|4k\s+|realistic\s+)?(?:image|picture|photo|artwork|art|illustration|painting|portrait|wallpaper|poster|sketch)\s+(?:of|showing|depicting|for)\s+(.+)/i;
+
+const DRAW_SHORT_REGEX =
+  /^(?:hey\s+sachu[,:\s]+)?(?:please\s+)?(?:draw|paint|sketch)\s+(?:me\s+)?(?:an?\s+)?(.+)/i;
+
+export function parseImageGenerationPrompt(rawInput: string): string | null {
+  const cleaned = rawInput.trim();
+  if (!cleaned) return null;
+  // Avoid hijacking "draw a flowchart" or "diagram with animation" requests
+  if (/\b(?:flowchart|mermaid|animation|canvas|animate|essay|long\s+answer|short\s+answer|quiz)\b/i.test(cleaned)) {
+    return null;
+  }
+  const match = cleaned.match(IMAGE_GEN_REGEX) || cleaned.match(DRAW_SHORT_REGEX);
+  if (!match?.[1]) return null;
+  const subject = match[1].replace(/[?.!]+$/g, '').trim();
+  if (subject.length < 3) return null;
+  return subject.slice(0, 300);
+}
+
+export async function generateFreeAiImage(
+  cleanPrompt: string,
+  settings?: StoredSettings
+): Promise<{ url: string; prompt: string; source: 'pollinations' | 'gemini' }> {
+  const trimmed = cleanPrompt.trim();
+  const pollinationsUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(trimmed)}?width=1024&height=1024&nologo=true`;
+
+  // Verify Pollinations URL loads cleanly (zero Gemini quota used)
+  const loadedPollinations = await new Promise<boolean>((resolve) => {
+    const img = new Image();
+    const timer = window.setTimeout(() => resolve(true), 12000);
+    img.onload = () => {
+      window.clearTimeout(timer);
+      resolve(true);
+    };
+    img.onerror = () => {
+      window.clearTimeout(timer);
+      resolve(false);
+    };
+    img.src = pollinationsUrl;
+  });
+
+  if (loadedPollinations) {
+    return { url: pollinationsUrl, prompt: trimmed, source: 'pollinations' };
+  }
+
+  // Fallback to Gemini Image Generation only if Pollinations fails AND a Gemini key exists
+  const geminiKey = (settings ?? loadStoredSettings()).geminiKey.trim();
+  if (geminiKey) {
+    try {
+      const url = `${GEMINI_API_BASE}/gemini-2.5-flash-image-preview:generateContent?key=${encodeURIComponent(geminiKey)}`;
+      const res = await postGeminiJson(url, {
+        contents: [{ parts: [{ text: `Generate an image of: ${trimmed}` }] }],
+        generationConfig: { responseModalities: ['IMAGE'] },
+      });
+      if (res.ok) {
+        const parts = res.data.candidates?.[0]?.content?.parts as
+          | Array<{ inlineData?: { mimeType?: string; data?: string }; inline_data?: { mime_type?: string; data?: string } }>
+          | undefined;
+        const imgPart = parts?.find((p) => p.inlineData?.data || p.inline_data?.data);
+        const mime = imgPart?.inlineData?.mimeType || imgPart?.inline_data?.mime_type || 'image/png';
+        const b64 = imgPart?.inlineData?.data || imgPart?.inline_data?.data;
+        if (b64) {
+          return { url: `data:${mime};base64,${b64}`, prompt: trimmed, source: 'gemini' };
+        }
+      }
+    } catch {
+      // return Pollinations URL anyway so browser/WebView can retry loading it
+    }
+  }
+
+  return { url: pollinationsUrl, prompt: trimmed, source: 'pollinations' };
+}
+
 const IMAGE_REQUEST_REGEX =
   /\b(?:show|find|fetch|display|give|send|get)\s+(?:me\s+)?(?:an?\s+|some\s+|the\s+)?(?:reference\s+)?(?:images?|photos?|pictures?|pics?|diagrams?|illustrations?|charts?|anatomy\s+diagram|x-?ray|sketch)\s+(?:of|for|about|showing)\s+([^?.!,\n]+)/i;
 
@@ -1117,33 +1411,68 @@ async function queryWikimediaCommons(gsrsearchExpr: string, cleanLabel: string):
 
 export async function fetchMedicalDiagrams(topic: string): Promise<ReferenceImage[]> {
   const cleanMedicalTopic = cleanAcademicTopic(topic)
-    .replace(/\b(?:diagram|diagrams|labeled|labelled|labelled\s+diagram|medical|anatomy\s+of|physiology\s+of)\b/gi, ' ')
+    .replace(/\b(?:diagram|diagrams|labeled|labelled|labelled\s+diagram|medical|anatomy\s+of|physiology\s+of|animation|animated|interactive|explain\s+with|image\s+and)\b/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleanMedicalTopic) return [];
 
-  const primaryResults = await queryWikimediaCommons(
+  // Primary exact Wikimedia Commons anatomy query (gsrlimit=4, iiurlwidth=800)
+  const primaryEndpoint = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=filetype:bitmap+${encodeURIComponent(cleanMedicalTopic + ' anatomy')}&gsrlimit=4&prop=imageinfo&iiprop=url|mime&iiurlwidth=800&format=json&origin=*`;
+  const primaryResults: ReferenceImage[] = [];
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 7000);
+    const response = await fetch(primaryEndpoint, { signal: controller.signal });
+    window.clearTimeout(timer);
+    if (response.ok) {
+      const data = (await response.json()) as WikimediaQueryResponse;
+      for (const page of Object.values(data?.query?.pages ?? {})) {
+        const info = page.imageinfo?.[0];
+        if (!info) continue;
+        const mime = (info.mime ?? '').toLowerCase();
+        if (mime && !ALLOWED_DIAGRAM_MIMES.has(mime)) continue;
+        const thumbnailUrl = info.thumburl || info.url;
+        const fullUrl = info.url || info.thumburl;
+        if (!thumbnailUrl || !fullUrl) continue;
+        const title = (page.title ?? cleanMedicalTopic)
+          .replace(/^File:/i, '')
+          .replace(/\.[a-zA-Z0-9]{2,5}$/, '')
+          .replace(/_/g, ' ')
+          .trim();
+        primaryResults.push({
+          title: title || cleanMedicalTopic,
+          thumbnailUrl,
+          fullUrl,
+          pageUrl: info.descriptionurl,
+        });
+      }
+    }
+  } catch {
+    // ignore primary error and fall back below
+  }
+
+  if (primaryResults.length >= 2) {
+    return primaryResults.slice(0, 2);
+  }
+
+  const diagramFallback = await queryWikimediaCommons(
     `filetype:bitmap+${encodeURIComponent(`${cleanMedicalTopic} diagram`)}`,
     cleanMedicalTopic
   );
 
-  if (primaryResults.length >= 2) {
-    return primaryResults.slice(0, 3);
-  }
-
-  const fallbackResults = await queryWikimediaCommons(
-    encodeURIComponent(cleanMedicalTopic),
-    cleanMedicalTopic
-  );
+  const plainFallback =
+    primaryResults.length + diagramFallback.length >= 2
+      ? []
+      : await queryWikimediaCommons(encodeURIComponent(cleanMedicalTopic), cleanMedicalTopic);
 
   const seen = new Set<string>();
   const combined: ReferenceImage[] = [];
-  for (const item of [...primaryResults, ...fallbackResults]) {
+  for (const item of [...primaryResults, ...diagramFallback, ...plainFallback]) {
     const key = item.fullUrl || item.thumbnailUrl;
     if (!key || seen.has(key)) continue;
     seen.add(key);
     combined.push(item);
-    if (combined.length >= 3) break;
+    if (combined.length >= 2) break;
   }
   return combined;
 }
@@ -1190,64 +1519,58 @@ export async function analyzeVisionScan({
   }
 
   const promptText = mode === 'notes' ? VISION_NOTES_PROMPT : VISION_EXPLAIN_PROMPT;
-  const activeProvider: AIProvider =
-    settings.provider === 'openrouter' && settings.openRouterKey
-      ? 'openrouter'
-      : settings.geminiKey
-        ? 'gemini'
-        : settings.openRouterKey
-          ? 'openrouter'
-          : settings.provider;
+  const systemPrompt = `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}`;
+  const openRouterKey = settings.openRouterKey.trim();
+  const geminiKey = settings.geminiKey.trim();
 
-  if (activeProvider === 'gemini') {
-    const apiKey = settings.geminiKey.trim();
-    if (!apiKey) {
-      throw new Error('No Google Gemini API key saved. Open Settings to configure your key.');
-    }
-    const systemPrompt = `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}`;
-    const res = await postGeminiWithFallback(apiKey, 'gemini-3-flash', {
-      system_instruction: { parts: [{ text: systemPrompt }] },
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { inline_data: { mime_type: parsed.mimeType || 'image/jpeg', data: parsed.base64 } },
-            { text: promptText },
-          ],
-        },
-      ],
-    });
-    if (!res.ok) {
-      const apiError = res.errorMessage ?? `Gemini vision returned HTTP ${res.status}.`;
-      if (isProxyGenerationDisabled(apiError)) {
-        throw new Error(
-          'AI Studio preview blocks direct Google API calls (PROXY_GENERATION_DISABLED). Switch to OpenRouter in preview, or install the Android APK to run Gemini Vision natively.'
-        );
+  // Route Vision Scan through OpenRouter free vision (google/gemma-3-27b-it:free) FIRST
+  // so Gemini quota is NEVER drained unless OpenRouter fails.
+  if (openRouterKey) {
+    try {
+      const text = await callOpenRouter(promptText, systemPrompt, imageDataUrl, false, settings);
+      if (text) return text;
+    } catch (orErr) {
+      if (!geminiKey) {
+        throw orErr instanceof Error ? orErr : new Error(String(orErr));
       }
-      if (
-        res.allBusy ||
-        isGeminiOverloadError(res.status, apiError) ||
-        isGeminiModelUnavailableError(res.status, apiError)
-      ) {
-        throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
-      }
-      throw new Error(apiError);
     }
-    const text = extractGeminiText(res.data);
-    if (!text) {
-      throw new Error('Received an empty response from Gemini Vision.');
-    }
-    return text;
   }
 
-  const openRouterKey = settings.openRouterKey.trim();
-  if (!openRouterKey) {
+  if (!geminiKey) {
     throw new Error('No API key configured for Vision Scan.');
   }
-  const systemPrompt = `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}`;
-  const text = await callOpenRouter(promptText, systemPrompt, imageDataUrl, false, settings);
+
+  const res = await postGeminiWithFallback(geminiKey, 'gemini-3-flash', {
+    system_instruction: { parts: [{ text: systemPrompt }] },
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { inline_data: { mime_type: parsed.mimeType || 'image/jpeg', data: parsed.base64 } },
+          { text: promptText },
+        ],
+      },
+    ],
+  });
+  if (!res.ok) {
+    const apiError = res.errorMessage ?? `Gemini vision returned HTTP ${res.status}.`;
+    if (isProxyGenerationDisabled(apiError)) {
+      throw new Error(
+        'AI Studio preview blocks direct Google API calls (PROXY_GENERATION_DISABLED). Save an OpenRouter key in Settings to run Vision Scan in preview.'
+      );
+    }
+    if (
+      res.allBusy ||
+      isGeminiOverloadError(res.status, apiError) ||
+      isGeminiModelUnavailableError(res.status, apiError)
+    ) {
+      throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
+    }
+    throw new Error(apiError);
+  }
+  const text = extractGeminiText(res.data);
   if (!text) {
-    throw new Error('Received an empty response from Vision Scan.');
+    throw new Error('Received an empty response from Gemini Vision.');
   }
   return text;
 }
@@ -1310,23 +1633,27 @@ export async function generateQuizFromContent(
     `Provided Explanation Text (ALL 5 MCQs MUST come strictly and exclusively from this text):\n` +
     `${trimmedSource.slice(0, 24000)}`;
 
-  const activeProvider: AIProvider =
-    settings.provider === 'openrouter' && settings.openRouterKey
-      ? 'openrouter'
-      : settings.geminiKey
-        ? 'gemini'
-        : settings.openRouterKey
-          ? 'openrouter'
-          : settings.provider;
-
+  const openRouterKey = settings.openRouterKey.trim();
+  const geminiKey = settings.geminiKey.trim();
   let rawJson = '';
-  if (activeProvider === 'gemini') {
-    const apiKey = settings.geminiKey.trim();
-    if (!apiKey) {
-      throw new Error('No Google Gemini API key saved. Open Settings to configure your key.');
+
+  // Route Quiz generation through OpenRouter (amazon/ergo-1.0 + free auto-fallback) first
+  if (openRouterKey) {
+    try {
+      rawJson = await callOpenRouter(userPrompt, systemPrompt, null, true, settings);
+    } catch (orErr) {
+      if (!geminiKey) {
+        throw orErr instanceof Error ? orErr : new Error(String(orErr));
+      }
+    }
+  }
+
+  if (!rawJson) {
+    if (!geminiKey) {
+      throw new Error('No API key configured for Quiz Mode.');
     }
     const res = await postGeminiWithFallback(
-      apiKey,
+      geminiKey,
       'gemini-3.5-flash-lite',
       {
         system_instruction: {
@@ -1355,12 +1682,6 @@ export async function generateQuizFromContent(
       throw new Error(msg);
     }
     rawJson = extractGeminiText(res.data);
-  } else {
-    const openRouterKey = settings.openRouterKey.trim();
-    if (!openRouterKey) {
-      throw new Error('No API key configured for Quiz Mode.');
-    }
-    rawJson = await callOpenRouter(userPrompt, systemPrompt, null, true, settings);
   }
 
   const stripped = rawJson
