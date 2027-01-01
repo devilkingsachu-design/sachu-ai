@@ -196,6 +196,7 @@ export interface ChatMessage {
 export interface StoredSettings {
   geminiKey: string;
   openRouterKey: string;
+  openRouterEngineMode: string;
   elevenLabsApiKey: string;
   provider: AIProvider;
   geminiModel: GeminiModelId;

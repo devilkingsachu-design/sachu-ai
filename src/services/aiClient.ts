@@ -136,6 +136,9 @@ export function loadStoredSettings(): StoredSettings {
     getEnvGeminiApiKey() ||
     (localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ?? '').trim();
   const openRouterKey = (localStorage.getItem(STORAGE_KEYS.OPENROUTER_API_KEY) ?? '').trim();
+  const openRouterEngineMode =
+    (localStorage.getItem(STORAGE_KEYS.OPENROUTER_ENGINE_MODE) ?? '').trim() ||
+    'Amazon Ergo (amazon/ergo-1.0) + Free Auto-Fallback';
   const elevenLabsApiKey = (localStorage.getItem(STORAGE_KEYS.ELEVENLABS_API_KEY) ?? '').trim();
   const rawProvider = localStorage.getItem(STORAGE_KEYS.PRIMARY_PROVIDER);
   const provider: AIProvider =
@@ -186,6 +189,7 @@ export function loadStoredSettings(): StoredSettings {
   return {
     geminiKey,
     openRouterKey,
+    openRouterEngineMode,
     elevenLabsApiKey,
     provider,
     geminiModel,
@@ -213,6 +217,9 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
     const val = next.openRouterKey.trim();
     if (val) localStorage.setItem(STORAGE_KEYS.OPENROUTER_API_KEY, val);
     else localStorage.removeItem(STORAGE_KEYS.OPENROUTER_API_KEY);
+  }
+  if (next.openRouterEngineMode !== undefined) {
+    localStorage.setItem(STORAGE_KEYS.OPENROUTER_ENGINE_MODE, next.openRouterEngineMode);
   }
   if (next.elevenLabsApiKey !== undefined) {
     const val = next.elevenLabsApiKey.trim();
@@ -584,6 +591,106 @@ const DEFAULT_ATTACHMENT_PROMPT =
  * Sends text or multimodal vision/document queries directly from the browser/WebView via
  * native fetch() using strictly the user's own localStorage API key.
  */
+export async function callOpenRouter(
+  prompt: string,
+  systemInstruction: string,
+  imageBase64OrNull?: string | null,
+  expectJson = false,
+  settings?: StoredSettings
+): Promise<string> {
+  const currentSettings = settings ?? loadStoredSettings();
+  const openRouterKey = (currentSettings.openRouterKey ?? '').trim();
+  if (!openRouterKey) {
+    throw new Error('No OpenRouter API key saved.');
+  }
+
+  const engineMode = currentSettings.openRouterEngineMode || 'Amazon Ergo (amazon/ergo-1.0) + Free Auto-Fallback';
+  let models: string[] = [];
+  if (engineMode.includes('Amazon Ergo') || engineMode.includes('Amazon Nova') || engineMode.includes('ergo') || engineMode.includes('Amazon')) {
+    models = [
+      'amazon/ergo-1.0',
+      'meta-llama/llama-3.3-70b-instruct:free',
+      'google/gemma-3-27b-it:free',
+      'openrouter/free',
+    ];
+  } else {
+    models = [
+      'meta-llama/llama-3.3-70b-instruct:free',
+      'google/gemma-3-27b-it:free',
+      'openrouter/free',
+    ];
+  }
+
+  const fullContent = systemInstruction
+    ? `[System Instruction]\n${systemInstruction}\n\n[User Request]\n${prompt}`
+    : prompt;
+
+  let messageContent: string | Array<{ type: string; text?: string; image_url?: { url: string } }> = fullContent;
+  if (imageBase64OrNull) {
+    const dataUrl = imageBase64OrNull.startsWith('data:') ? imageBase64OrNull : `data:image/jpeg;base64,${imageBase64OrNull}`;
+    messageContent = [
+      { type: 'text', text: fullContent },
+      { type: 'image_url', image_url: { url: dataUrl } },
+    ];
+  }
+
+  let lastError: Error = new Error('OpenRouter request failed.');
+
+  for (const modelId of models) {
+    try {
+      const response = await fetch(OPENROUTER_API_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${openRouterKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://sachu.ai',
+          'X-Title': BRANDING.APP_NAME,
+        },
+        body: JSON.stringify({
+          model: modelId,
+          messages: [
+            {
+              role: 'user',
+              content: messageContent,
+            },
+          ],
+          ...(expectJson ? { response_format: { type: 'json_object' } } : {}),
+          temperature: expectJson ? 0.1 : 0.7,
+        }),
+      });
+
+      const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
+
+      if (!response.ok) {
+        const errText = data?.error?.message || `OpenRouter returned HTTP ${response.status} for ${modelId}.`;
+        lastError = new Error(errText);
+        if (response.status === 402 || response.status === 429 || response.status >= 500) {
+          continue;
+        }
+        throw new Error(errText);
+      }
+
+      let text = (data.choices?.[0]?.message?.content ?? '').trim();
+      if (!text) {
+        continue;
+      }
+
+      if (expectJson) {
+        text = text
+          .replace(/```(?:json)?/gi, '')
+          .replace(/```/g, '')
+          .trim();
+      }
+
+      return text;
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  throw lastError;
+}
+
 export async function sendAssistantMessage({
   settings,
   history,
@@ -693,7 +800,7 @@ export async function sendAssistantMessage({
     return text;
   }
 
-  // OpenRouter (Free) via direct native fetch()
+  // OpenRouter via callOpenRouter
   const openRouterKey = settings.openRouterKey.trim();
   if (!openRouterKey) {
     throw new Error('No OpenRouter API key saved. Open Settings to configure your key.');
@@ -702,35 +809,11 @@ export async function sendAssistantMessage({
   const userOnlyPrompt = prompt.split('\n\n[Live device context]')[0] ?? prompt;
   const examSpec = detectExamAnswerSpec(userOnlyPrompt);
   const examInstruction = examSpec ? buildExamAnswerInstruction(examSpec) : '';
-
-  const messages: Array<{
-    role: 'system' | 'user' | 'assistant';
-    content: string | Array<{ type: string; text?: string; image_url?: { url: string } }>;
-  }> = [
-    {
-      role: 'system',
-      content: `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}${examInstruction}${formatMemoryVaultForSystemPrompt()}`,
-    },
-  ];
-
-  for (const msg of history.slice(-10)) {
-    messages.push({
-      role: msg.role === 'assistant' ? 'assistant' : 'user',
-      content: msg.text,
-    });
-  }
+  const systemPrompt = `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}${examInstruction}${formatMemoryVaultForSystemPrompt()}`;
 
   const effectivePrompt = prompt.trim() || (activeAttachment ? DEFAULT_ATTACHMENT_PROMPT : '');
 
-  if (activeAttachment?.kind === 'image') {
-    messages.push({
-      role: 'user',
-      content: [
-        { type: 'text', text: effectivePrompt },
-        { type: 'image_url', image_url: { url: activeAttachment.dataUrl } },
-      ],
-    });
-  } else if (activeAttachment?.kind === 'document') {
+  if (activeAttachment?.kind === 'document') {
     const parsed = parseDataUrl(activeAttachment.dataUrl);
     const mime = (activeAttachment.mimeType || parsed?.mimeType || '').toLowerCase();
     if (mime.includes('pdf') || activeAttachment.name.toLowerCase().endsWith('.pdf')) {
@@ -738,43 +821,27 @@ export async function sendAssistantMessage({
         'PDF documents are read natively by Google Gemini. Switch Primary AI Provider to Google Gemini in Settings to analyze PDF notes.'
       );
     }
-    const textContent = parsed ? decodeBase64Text(parsed.base64) : '';
-    messages.push({
-      role: 'user',
-      content: `${effectivePrompt}\n\n[Attached document: ${activeAttachment.name}]\n${textContent.slice(0, 24000)}`,
-    });
-  } else {
-    messages.push({ role: 'user', content: effectivePrompt });
   }
 
-  const response = await fetch(OPENROUTER_API_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${openRouterKey}`,
-      'Content-Type': 'application/json',
-      'X-Title': BRANDING.APP_NAME,
-    },
-    body: JSON.stringify({
-      model: OPENROUTER_DEFAULT_MODEL,
-      messages,
-      ...(examSpec ? { max_tokens: 8192 } : {}),
-    }),
-  });
-
-  const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
-  if (!response.ok) {
-    const errMsg = data?.error?.message || `OpenRouter returned HTTP ${response.status}.`;
-    if (isGeminiOverloadError(response.status, errMsg) || isGeminiModelUnavailableError(response.status, errMsg)) {
+  try {
+    const text = await callOpenRouter(
+      effectivePrompt,
+      systemPrompt,
+      activeAttachment?.dataUrl,
+      false,
+      settings
+    );
+    if (!text) {
       throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
     }
-    throw new Error(errMsg);
+    return text;
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (isGeminiOverloadError(0, errMsg) || isGeminiModelUnavailableError(0, errMsg)) {
+      throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
+    }
+    throw err;
   }
-
-  const text = (data.choices?.[0]?.message?.content ?? '').trim();
-  if (!text) {
-    throw new AllGeminiModelsBusyError(formatCloudCongestedReply(settings.honorific));
-  }
-  return text;
 }
 
 export interface JsonPlannerParams {
@@ -853,33 +920,16 @@ export async function callJsonPlanner({
     throw new Error('No API key configured for action planning.');
   }
 
-  const response = await fetch(OPENROUTER_API_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${openRouterKey}`,
-      'Content-Type': 'application/json',
-      'X-Title': BRANDING.APP_NAME,
-    },
-    body: JSON.stringify({
-      model: OPENROUTER_DEFAULT_MODEL,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      response_format: { type: 'json_object' },
-      temperature: 0.1,
-    }),
-  });
-
-  const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
-  if (!response.ok) {
-    throw new Error(data?.error?.message || `OpenRouter planner returned HTTP ${response.status}.`);
+  try {
+    const text = await callOpenRouter(userPrompt, systemPrompt, null, true, settings);
+    if (!text) {
+      throw new Error('Empty JSON plan received from OpenRouter.');
+    }
+    return text;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(msg);
   }
-  const text = (data.choices?.[0]?.message?.content ?? '').trim();
-  if (!text) {
-    throw new Error('Empty JSON plan received from OpenRouter.');
-  }
-  return text;
 }
 
 export interface ExamAnswerSpec {
@@ -1194,32 +1244,8 @@ export async function analyzeVisionScan({
   if (!openRouterKey) {
     throw new Error('No API key configured for Vision Scan.');
   }
-  const response = await fetch(OPENROUTER_API_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${openRouterKey}`,
-      'Content-Type': 'application/json',
-      'X-Title': BRANDING.APP_NAME,
-    },
-    body: JSON.stringify({
-      model: OPENROUTER_DEFAULT_MODEL,
-      messages: [
-        { role: 'system', content: `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}` },
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: promptText },
-            { type: 'image_url', image_url: { url: imageDataUrl } },
-          ],
-        },
-      ],
-    }),
-  });
-  const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
-  if (!response.ok) {
-    throw new Error(data?.error?.message || `OpenRouter vision returned HTTP ${response.status}.`);
-  }
-  const text = (data.choices?.[0]?.message?.content ?? '').trim();
+  const systemPrompt = `${buildSystemPrompt(settings.honorific, settings.voiceLanguage)}${STUDY_EXPLANATION_INSTRUCTION}`;
+  const text = await callOpenRouter(promptText, systemPrompt, imageDataUrl, false, settings);
   if (!text) {
     throw new Error('Received an empty response from Vision Scan.');
   }
@@ -1334,27 +1360,7 @@ export async function generateQuizFromContent(
     if (!openRouterKey) {
       throw new Error('No API key configured for Quiz Mode.');
     }
-    const response = await fetch(OPENROUTER_API_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${openRouterKey}`,
-        'Content-Type': 'application/json',
-        'X-Title': BRANDING.APP_NAME,
-      },
-      body: JSON.stringify({
-        model: OPENROUTER_DEFAULT_MODEL,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-        temperature: 0.15,
-      }),
-    });
-    const data = (await response.json().catch(() => ({}))) as OpenRouterResponsePayload;
-    if (!response.ok) {
-      throw new Error(data?.error?.message || `OpenRouter quiz returned HTTP ${response.status}.`);
-    }
-    rawJson = (data.choices?.[0]?.message?.content ?? '').trim();
+    rawJson = await callOpenRouter(userPrompt, systemPrompt, null, true, settings);
   }
 
   const stripped = rawJson

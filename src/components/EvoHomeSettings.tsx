@@ -547,7 +547,7 @@ export function EvoHomeSettings({
                 </div>
               </div>
 
-              <div>
+               <div>
                 <label
                   htmlFor="settings-openrouter-key"
                   className="mb-2 block text-[11px] font-semibold tracking-[0.16em] text-slate-300"
@@ -577,6 +577,31 @@ export function EvoHomeSettings({
                     {showOpenRouterKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
                 </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="settings-openrouter-engine-mode"
+                  className="mb-2 block text-[11px] font-semibold tracking-[0.16em] text-slate-300"
+                >
+                  AI ENGINE MODE (OPENROUTER)
+                </label>
+                <select
+                  id="settings-openrouter-engine-mode"
+                  value={settings.openRouterEngineMode || 'Amazon Ergo (amazon/ergo-1.0) + Free Auto-Fallback'}
+                  onChange={(e) => {
+                    onUpdateSettings({ openRouterEngineMode: e.target.value });
+                    onNotice(`OpenRouter engine mode set to: ${e.target.value}`);
+                  }}
+                  className="h-11 w-full rounded-xl border border-white/15 bg-black/60 px-4 text-xs font-medium text-white focus:border-cyan-300/60 focus:outline-none"
+                >
+                  <option value="Amazon Ergo (amazon/ergo-1.0) + Free Auto-Fallback">Amazon Ergo (amazon/ergo-1.0) + Free Auto-Fallback</option>
+                  <option value="100% Free Models Only ($0.00)">100% Free Models Only ($0.00)</option>
+                  <option value="Gemini Search + OpenRouter Hybrid">Gemini Search + OpenRouter Hybrid</option>
+                </select>
+                <p className="mt-1.5 text-[11px] text-slate-400">
+                  Defaulting to Amazon Ergo with automatic free model and Gemini fallback.
+                </p>
               </div>
 
               <div>
