@@ -34,11 +34,13 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -150,12 +152,24 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         private val replyEntriesByAppSender = ConcurrentHashMap<String, CachedReplyEntry>()
         private val whisperCooldowns = ConcurrentHashMap<String, Long>()
         private val whatsAppAutoReplyCooldowns = ConcurrentHashMap<String, Long>()
+        private val lastSentReply = ConcurrentHashMap<String, String>()
+        private val conversationHistory = ConcurrentHashMap<String, ArrayDeque<String>>()
+        private val autoReplyExecutor = Executors.newSingleThreadExecutor()
+        private val fallbackVariantCounter = java.util.concurrent.atomic.AtomicInteger(0)
 
         private const val WHATSAPP_AUTO_REPLY_COOLDOWN_MS = 15_000L
+        private const val MAX_CONVERSATION_HISTORY = 6
         private const val OPENROUTER_AUTO_REPLY_URL = "https://openrouter.ai/api/v1/chat/completions"
-        private const val OPENROUTER_AUTO_REPLY_MODEL = "amazon/ergo-1.0"
-        private const val AUTO_REPLY_CONNECT_TIMEOUT_MS = 3500
-        private const val AUTO_REPLY_READ_TIMEOUT_MS = 5000
+        private val OPENROUTER_AUTO_REPLY_MODELS = listOf(
+            "meta-llama/llama-3.3-70b-instruct:free",
+            "amazon/ergo-1.0"
+        )
+        private val GEMINI_AUTO_REPLY_MODELS = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash"
+        )
+        private const val AUTO_REPLY_CONNECT_TIMEOUT_MS = 4000
+        private const val AUTO_REPLY_READ_TIMEOUT_MS = 6500
 
         fun pauseForPhoneCall() {
             val svc = instance ?: return
@@ -1401,136 +1415,206 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         return null
     }
 
+    private fun extractFirstName(senderName: String): String {
+        val cleaned = senderName.trim()
+        if (cleaned.isEmpty()) return "there"
+        val firstToken = cleaned.split(Regex("\\s+")).firstOrNull().orEmpty()
+            .replace(Regex("[^\\p{L}\\p{N}'-]"), "")
+            .trim()
+        return if (firstToken.isNotEmpty() && firstToken.any { it.isLetter() }) firstToken else "there"
+    }
+
+    private fun isVoiceNoteNotification(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        return trimmed.contains("🎤") ||
+            trimmed.contains("🎙") ||
+            Regex("\\b(voice\\s+message|voice\\s+note|audio\\s+message)\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(trimmed)
+    }
+
+    private fun appendConversationHistory(historyKey: String, entry: String) {
+        val deque = conversationHistory.getOrPut(historyKey) { ArrayDeque() }
+        synchronized(deque) {
+            deque.addLast(entry)
+            while (deque.size > MAX_CONVERSATION_HISTORY) {
+                deque.removeFirst()
+            }
+        }
+    }
+
+    private fun getConversationHistorySnapshot(historyKey: String): String {
+        val deque = conversationHistory[historyKey] ?: return ""
+        return synchronized(deque) {
+            deque.joinToString("\n")
+        }
+    }
+
+    private fun sanitizeAutoReplyText(candidate: String?): String? {
+        if (candidate == null) return null
+        val cleaned = candidate
+            .trim()
+            .replace(Regex("^[\"'“”]+|[\"'“”]+$"), "")
+            .trim()
+        if (cleaned.isBlank() || cleaned.equals("null", ignoreCase = true) || cleaned.length < 2) {
+            return null
+        }
+        return cleaned
+    }
+
+    private fun buildNaturalHumanFallback(firstName: String, honorificLabel: String): String {
+        val objPronoun = if (honorificLabel == "Ma'am") "her" else "him"
+        val subjPronoun = if (honorificLabel == "Ma'am") "she'll" else "he'll"
+        val variants = listOf(
+            "Got it $firstName, passing this straight to $objPronoun right now!",
+            "Noted $firstName, $subjPronoun get back to you soon!",
+            "Thanks $firstName, flagged this for $objPronoun to check as soon as possible!"
+        )
+        val idx = kotlin.math.abs(fallbackVariantCounter.getAndIncrement()) % variants.size
+        return variants[idx]
+    }
+
     private fun generateWhatsAppAutoReplyText(
+        historyKey: String,
         senderName: String,
+        firstName: String,
         incomingMessage: String,
-        honorificLabel: String
+        honorificLabel: String,
+        openRouterKey: String,
+        geminiKey: String
     ): String {
-        val possessive = if (honorificLabel == "Ma'am") "Ma'am's" else "Sir's"
-        val offlineFallback =
-            "Hi, this is Sachu AI ($possessive personal assistant). They are currently busy and will get back to you shortly."
+        val fallback = buildNaturalHumanFallback(firstName, honorificLabel)
         if (!AndroidBridge.checkNetworkAvailable(applicationContext)) {
-            return offlineFallback
+            return fallback
         }
 
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val openRouterKey = prefs.getString(AndroidBridge.KEY_OPENROUTER_API_KEY, "").orEmpty().trim()
-        val geminiKey = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim()
+        val possessive = if (honorificLabel == "Ma'am") "Ma'am's" else "Sir's"
+        val subjPronoun = if (honorificLabel == "Ma'am") "she" else "he"
+        val recentContext = getConversationHistorySnapshot(historyKey)
 
         val prompt = buildString {
-            append("You are Sachu AI, ")
-            append(possessive)
-            append(" polite personal assistant, auto-replying to a 1-on-1 personal WhatsApp message from ")
-            append(senderName)
-            append(". Incoming message: \"")
-            append(incomingMessage.take(300))
-            append("\". Reply in 1-2 short natural sentences stating that ")
-            append(honorificLabel)
-            append(" is currently busy and will get back shortly, addressing anything urgent concisely. Return ONLY the reply message text with no quotes or labels.")
-        }
-
-        // 1. Primary: OpenRouter (amazon/ergo-1.0) — strictly user role, NEVER system role
-        if (openRouterKey.isNotEmpty()) {
-            try {
-                val url = URL(OPENROUTER_AUTO_REPLY_URL)
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = AUTO_REPLY_CONNECT_TIMEOUT_MS
-                    readTimeout = AUTO_REPLY_READ_TIMEOUT_MS
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("Authorization", "Bearer $openRouterKey")
-                    setRequestProperty("HTTP-Referer", "https://sachu-ai.local")
-                    setRequestProperty("X-Title", "Sachu AI")
-                }
-                val body = JSONObject().apply {
-                    put("model", OPENROUTER_AUTO_REPLY_MODEL)
-                    put("max_tokens", 120)
-                    put("temperature", 0.5)
-                    put("messages", JSONArray().apply {
-                        put(JSONObject().apply {
-                            put("role", "user")
-                            put("content", prompt)
-                        })
-                    })
-                }
-                conn.outputStream.use { os ->
-                    os.write(body.toString().toByteArray(Charsets.UTF_8))
-                }
-                val code = conn.responseCode
-                if (code in 200..299) {
-                    val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                    conn.disconnect()
-                    val text = JSONObject(raw)
-                        .optJSONArray("choices")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("message")
-                        ?.optString("content")
-                        .orEmpty()
-                        .trim()
-                        .replace(Regex("^[\"'“”]+|[\"'“”]+$"), "")
-                        .trim()
-                    if (text.isNotEmpty()) return text
-                } else {
-                    conn.disconnect()
-                }
-            } catch (_: Exception) {
-                // fall through to Gemini
+            append("You are replying warmly and naturally on behalf of $honorificLabel (you are $possessive personal assistant Sachu AI) in a 1-on-1 personal WhatsApp chat with $senderName.\n")
+            if (recentContext.isNotEmpty()) {
+                append("Recent conversation context (oldest to newest):\n")
+                append(recentContext)
+                append("\n")
             }
+            append("Latest message from $firstName: \"")
+            append(incomingMessage.take(350))
+            append("\"\n")
+            append("Reply naturally like a helpful, attentive human assistant in 1-2 short warm sentences. Remember context from earlier messages (like urgent calls, dinner plans, or 'Code blue'). Do NOT repeat a robotic busy template. Say $subjPronoun when referring to $honorificLabel. Return ONLY the exact message text to send, with no quotes or labels.")
         }
 
-        // 2. Fallback: Gemini (gemini-3.5-flash-lite)
-        if (geminiKey.isNotEmpty()) {
-            try {
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_FAST_MODEL:generateContent?key=$geminiKey")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = AUTO_REPLY_CONNECT_TIMEOUT_MS
-                    readTimeout = AUTO_REPLY_READ_TIMEOUT_MS
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
-                }
-                val body = JSONObject().apply {
-                    put("contents", JSONArray().apply {
-                        put(JSONObject().apply {
-                            put("parts", JSONArray().apply {
-                                put(JSONObject().apply { put("text", prompt) })
+        // 1. Primary: OpenRouter (meta-llama/llama-3.3-70b-instruct:free -> amazon/ergo-1.0), max_tokens: 600
+        if (openRouterKey.isNotEmpty()) {
+            for (modelId in OPENROUTER_AUTO_REPLY_MODELS) {
+                try {
+                    val url = URL(OPENROUTER_AUTO_REPLY_URL)
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = AUTO_REPLY_CONNECT_TIMEOUT_MS
+                        readTimeout = AUTO_REPLY_READ_TIMEOUT_MS
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        setRequestProperty("Authorization", "Bearer $openRouterKey")
+                        setRequestProperty("HTTP-Referer", "https://sachu-ai.local")
+                        setRequestProperty("X-Title", "Sachu AI")
+                    }
+                    val body = JSONObject().apply {
+                        put("model", modelId)
+                        put("max_tokens", 600)
+                        put("temperature", 0.6)
+                        put("messages", JSONArray().apply {
+                            put(JSONObject().apply {
+                                put("role", "user")
+                                put("content", prompt)
                             })
                         })
-                    })
-                    put("generationConfig", JSONObject().apply {
-                        put("maxOutputTokens", 120)
-                        put("temperature", 0.5)
-                    })
+                    }
+                    conn.outputStream.use { os ->
+                        os.write(body.toString().toByteArray(Charsets.UTF_8))
+                    }
+                    val code = conn.responseCode
+                    if (code in 200..299) {
+                        val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                        conn.disconnect()
+                        val msgObj = try {
+                            JSONObject(raw)
+                                .optJSONArray("choices")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("message")
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (msgObj != null && !msgObj.isNull("content")) {
+                            val candidate = sanitizeAutoReplyText(msgObj.optString("content"))
+                            if (candidate != null) return candidate
+                        }
+                    } else {
+                        conn.disconnect()
+                    }
+                } catch (_: Exception) {
+                    // try next model
                 }
-                conn.outputStream.use { os ->
-                    os.write(body.toString().toByteArray(Charsets.UTF_8))
-                }
-                val code = conn.responseCode
-                if (code in 200..299) {
-                    val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                    conn.disconnect()
-                    val text = JSONObject(raw)
-                        .optJSONArray("candidates")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("content")
-                        ?.optJSONArray("parts")
-                        ?.optJSONObject(0)
-                        ?.optString("text")
-                        .orEmpty()
-                        .trim()
-                        .replace(Regex("^[\"'“”]+|[\"'“”]+$"), "")
-                        .trim()
-                    if (text.isNotEmpty()) return text
-                } else {
-                    conn.disconnect()
-                }
-            } catch (_: Exception) {
-                // fall through to offline fallback
             }
         }
 
-        return offlineFallback
+        // 2. Fallback: Direct Gemini API (gemini-3.5-flash-lite -> gemini-2.5-flash)
+        if (geminiKey.isNotEmpty()) {
+            for (modelId in GEMINI_AUTO_REPLY_MODELS) {
+                try {
+                    val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent?key=$geminiKey")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = AUTO_REPLY_CONNECT_TIMEOUT_MS
+                        readTimeout = AUTO_REPLY_READ_TIMEOUT_MS
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                    }
+                    val body = JSONObject().apply {
+                        put("contents", JSONArray().apply {
+                            put(JSONObject().apply {
+                                put("parts", JSONArray().apply {
+                                    put(JSONObject().apply { put("text", prompt) })
+                                })
+                            })
+                        })
+                        put("generationConfig", JSONObject().apply {
+                            put("maxOutputTokens", 300)
+                            put("temperature", 0.6)
+                        })
+                    }
+                    conn.outputStream.use { os ->
+                        os.write(body.toString().toByteArray(Charsets.UTF_8))
+                    }
+                    val code = conn.responseCode
+                    if (code in 200..299) {
+                        val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                        conn.disconnect()
+                        val partObj = try {
+                            JSONObject(raw)
+                                .optJSONArray("candidates")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("content")
+                                ?.optJSONArray("parts")
+                                ?.optJSONObject(0)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (partObj != null && !partObj.isNull("text")) {
+                            val candidate = sanitizeAutoReplyText(partObj.optString("text"))
+                            if (candidate != null) return candidate
+                        }
+                    } else {
+                        conn.disconnect()
+                    }
+                } catch (_: Exception) {
+                    // try next fallback model
+                }
+            }
+        }
+
+        return fallback
     }
 
     private fun maybeAutoReplyWhatsAppPersonal(sbn: StatusBarNotification) {
@@ -1538,9 +1622,13 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") return
         if (!isMasterPowerOn()) return
 
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val enabled = prefs.getBoolean(AndroidBridge.KEY_WHATSAPP_AUTO_REPLY_ENABLED, false)
         if (!enabled) return
+
+        // Always read both API keys fresh inside onNotificationPosted
+        val freshOpenRouterKey = prefs.getString(AndroidBridge.KEY_OPENROUTER_API_KEY, "").orEmpty().trim()
+        val freshGeminiKey = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim()
 
         val whitelistSet = loadWhatsAppWhitelistSet()
         if (whitelistSet.isEmpty()) return
@@ -1595,30 +1683,65 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             whitelistSet = whitelistSet
         ) ?: return
 
-        val now = System.currentTimeMillis()
-        val cooldownKey = "$pkg:$matchedNumber"
-        val lastSent = whatsAppAutoReplyCooldowns[cooldownKey] ?: 0L
-        if (now - lastSent < WHATSAPP_AUTO_REPLY_COOLDOWN_MS) return
-        whatsAppAutoReplyCooldowns[cooldownKey] = now
+        val historyKey = "$pkg:$matchedNumber"
+        val senderLowerKey = cleanedSender.lowercase(Locale.ROOT)
 
+        // Anti-loop check: ignore notifications matching our last sent reply to this sender
+        val lastByKey = lastSentReply[historyKey]
+        val lastBySender = lastSentReply[senderLowerKey]
+        if ((lastByKey != null && messageText.equals(lastByKey, ignoreCase = true)) ||
+            (lastBySender != null && messageText.equals(lastBySender, ignoreCase = true))
+        ) {
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val lastSentAt = whatsAppAutoReplyCooldowns[historyKey] ?: 0L
+        if (now - lastSentAt < WHATSAPP_AUTO_REPLY_COOLDOWN_MS) return
+        whatsAppAutoReplyCooldowns[historyKey] = now
+
+        val firstName = extractFirstName(cleanedSender)
         val honorificLabel = getHonorificLabel()
-        Thread {
-            val replyText = generateWhatsAppAutoReplyText(
-                senderName = cleanedSender,
-                incomingMessage = messageText,
-                honorificLabel = honorificLabel
-            )
-            if (replyText.isBlank() || !isMasterPowerOn()) return@Thread
+
+        autoReplyExecutor.execute {
+            if (!isMasterPowerOn()) return@execute
+            val isVoiceNote = isVoiceNoteNotification(messageText)
+            val rawReply = if (isVoiceNote) {
+                "Hey $firstName, I'm on text-only reply right now so I couldn't hear the voice note—can you type it out?"
+            } else {
+                appendConversationHistory(historyKey, "$firstName: ${messageText.take(280)}")
+                generateWhatsAppAutoReplyText(
+                    historyKey = historyKey,
+                    senderName = cleanedSender,
+                    firstName = firstName,
+                    incomingMessage = messageText,
+                    honorificLabel = honorificLabel,
+                    openRouterKey = freshOpenRouterKey,
+                    geminiKey = freshGeminiKey
+                )
+            }
+
+            val finalReply = sanitizeAutoReplyText(rawReply)
+                ?: buildNaturalHumanFallback(firstName, honorificLabel)
+
+            if (isVoiceNote) {
+                appendConversationHistory(historyKey, "$firstName: [Voice message]")
+            }
+            appendConversationHistory(historyKey, "Sachu AI: $finalReply")
+            lastSentReply[historyKey] = finalReply
+            lastSentReply[senderLowerKey] = finalReply
+
             try {
                 val fillInIntent = Intent()
-                val bundle = Bundle()
-                bundle.putCharSequence(remoteInput.resultKey, replyText)
+                val bundle = Bundle().apply {
+                    putCharSequence(remoteInput.resultKey, finalReply)
+                }
                 RemoteInput.addResultsToIntent(arrayOf(remoteInput), fillInIntent, bundle)
-                actionIntent.send(applicationContext, 0, fillInIntent)
+                actionIntent.send(this@SachuNotificationListenerService, 0, fillInIntent)
             } catch (_: Exception) {
                 // ignore expired/cancelled PendingIntent
             }
-        }.start()
+        }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {

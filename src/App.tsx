@@ -339,6 +339,14 @@ export default function App() {
       voiceLanguage: settings.voiceLanguage,
     });
     syncCurrentVoiceConfig(settings);
+    try {
+      window.AndroidBridge?.syncApiKeys?.(
+        (settings.openRouterKey || '').trim(),
+        (settings.geminiKey || import.meta.env?.VITE_GEMINI_API_KEY || '').trim()
+      );
+    } catch {
+      // ignore outside APK
+    }
   }, [settings]);
 
   useEffect(() => {

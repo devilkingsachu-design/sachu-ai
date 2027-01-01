@@ -862,7 +862,65 @@ export function EvoHomeSettings({
                 </p>
               </div>
 
+              {/* Independent Dual API Key Status Badges */}
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                {(() => {
+                  const hasGemini = Boolean(
+                    (settings.geminiKey || import.meta.env?.VITE_GEMINI_API_KEY || '').trim()
+                  );
+                  const hasOpenRouter = Boolean((settings.openRouterKey || '').trim());
+                  return (
+                    <>
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold tracking-[0.04em] ${
+                          hasGemini
+                            ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                            : 'border-white/10 bg-black/40 text-slate-500'
+                        }`}
+                      >
+                        <span>{hasGemini ? '✅ Gemini Key Active' : 'Gemini Key Not Set'}</span>
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold tracking-[0.04em] ${
+                          hasOpenRouter
+                            ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                            : 'border-white/10 bg-black/40 text-slate-500'
+                        }`}
+                      >
+                        <span>{hasOpenRouter ? '✅ OpenRouter Key Active' : 'OpenRouter Key Not Set'}</span>
+                      </span>
+                    </>
+                  );
+                })()}
+              </div>
+
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cleanOpenRouter = (settings.openRouterKey || '').trim();
+                    const cleanGemini = (
+                      settings.geminiKey ||
+                      import.meta.env?.VITE_GEMINI_API_KEY ||
+                      ''
+                    ).trim();
+                    onUpdateSettings({
+                      openRouterKey: cleanOpenRouter,
+                      geminiKey: (settings.geminiKey || '').trim(),
+                    });
+                    try {
+                      window.AndroidBridge?.syncApiKeys?.(cleanOpenRouter, cleanGemini);
+                    } catch {
+                      // ignore outside APK
+                    }
+                    onNotice('API keys saved and synced.');
+                  }}
+                  className="inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-4 text-xs font-semibold tracking-[0.12em] text-emerald-200 transition-colors hover:bg-emerald-500/25"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span>SAVE KEYS</span>
+                </button>
+
                 <button
                   type="button"
                   onClick={handleTestConnection}

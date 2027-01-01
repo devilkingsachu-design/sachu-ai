@@ -622,6 +622,7 @@ export interface AndroidBridgeAPI {
   syncVoiceConfig?: (apiKey: string, voiceId: string, honorific: string) => void;
   syncGeminiApiKey?: (apiKey: string) => void;
   syncOpenRouterApiKey?: (apiKey: string) => void;
+  syncApiKeys?: (openRouterKey: string, geminiKey: string) => void;
   setWhatsAppAutoReplyConfig?: (enabled: boolean, numbersJson: string) => void;
   getWhatsAppAutoReplyConfigJson?: () => string;
   openExternalUrl?: (url: string) => void;

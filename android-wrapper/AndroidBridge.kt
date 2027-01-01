@@ -2050,6 +2050,14 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    fun syncApiKeys(openRouterKey: String, geminiKey: String) {
+        prefs.edit()
+            .putString(KEY_OPENROUTER_API_KEY, openRouterKey.trim())
+            .putString(SachuNotificationListenerService.KEY_GEMINI_API_KEY, geminiKey.trim())
+            .commit()
+    }
+
+    @JavascriptInterface
     fun setWhatsAppAutoReplyConfig(enabled: Boolean, numbersJson: String) {
         val cleanJson = numbersJson.trim().ifEmpty { "[]" }
         prefs.edit()

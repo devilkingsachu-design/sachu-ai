@@ -153,6 +153,7 @@ export function syncWhatsAppAutoReplyConfig(
 export function syncCurrentVoiceConfig(
   settings: Pick<StoredSettings, 'elevenLabsApiKey' | 'honorific'> & {
     voiceLanguage?: VoiceLanguage;
+    geminiKey?: string;
     openRouterKey?: string;
     whatsappAutoReplyEnabled?: boolean;
     whatsappAutoReplyWhitelist?: WhatsAppWhitelistEntry[];
@@ -173,9 +174,12 @@ export function syncCurrentVoiceConfig(
     window.AndroidBridge?.setVoiceLanguage?.(voiceLanguage);
     window.AndroidBridge?.syncElevenLabsApiKey?.(apiKey);
     window.AndroidBridge?.syncVoiceConfig?.(apiKey, voiceId, label);
-    const geminiKey =
+    const geminiKey = (
+      settings.geminiKey ||
       getEnvGeminiApiKey() ||
-      (localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ?? '').trim();
+      localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ||
+      ''
+    ).trim();
     window.AndroidBridge?.syncGeminiApiKey?.(geminiKey);
     const openRouterKey = (
       settings.openRouterKey ??
@@ -184,6 +188,7 @@ export function syncCurrentVoiceConfig(
       ''
     ).trim();
     window.AndroidBridge?.syncOpenRouterApiKey?.(openRouterKey);
+    window.AndroidBridge?.syncApiKeys?.(openRouterKey, geminiKey);
     const autoReplyEnabled =
       settings.whatsappAutoReplyEnabled !== undefined
         ? settings.whatsappAutoReplyEnabled
@@ -287,7 +292,14 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
     if (val) localStorage.setItem(STORAGE_KEYS.GEMINI_API_KEY, val);
     else localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
     try {
-      window.AndroidBridge?.syncGeminiApiKey?.(val || getEnvGeminiApiKey());
+      const orKey = (
+        localStorage.getItem(STORAGE_KEYS.OPENROUTER_API_KEY) ||
+        localStorage.getItem('sachu_openrouter_api_key') ||
+        ''
+      ).trim();
+      const gmKey = (val || getEnvGeminiApiKey()).trim();
+      window.AndroidBridge?.syncGeminiApiKey?.(gmKey);
+      window.AndroidBridge?.syncApiKeys?.(orKey, gmKey);
     } catch {
       // ignore outside APK
     }
@@ -302,7 +314,12 @@ export function saveStoredSettings(next: Partial<StoredSettings>): void {
       localStorage.removeItem('sachu_openrouter_api_key');
     }
     try {
+      const gmKey = (
+        localStorage.getItem(STORAGE_KEYS.GEMINI_API_KEY) ||
+        getEnvGeminiApiKey()
+      ).trim();
       window.AndroidBridge?.syncOpenRouterApiKey?.(val);
+      window.AndroidBridge?.syncApiKeys?.(val, gmKey);
     } catch {
       // ignore outside APK
     }
