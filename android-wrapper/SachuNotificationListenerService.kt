@@ -153,12 +153,15 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         private val whisperCooldowns = ConcurrentHashMap<String, Long>()
         private val whatsAppAutoReplyCooldowns = ConcurrentHashMap<String, Long>()
         private val lastSentReply = ConcurrentHashMap<String, String>()
+        private val lastMessageTimestamp = ConcurrentHashMap<String, Long>()
         private val conversationHistory = ConcurrentHashMap<String, ArrayDeque<String>>()
         private val autoReplyExecutor = Executors.newSingleThreadExecutor()
         private val fallbackVariantCounter = java.util.concurrent.atomic.AtomicInteger(0)
 
         private const val WHATSAPP_AUTO_REPLY_COOLDOWN_MS = 15_000L
+        private const val FRESH_CHAT_WINDOW_MS = 30 * 60 * 1000L
         private const val MAX_CONVERSATION_HISTORY = 6
+        private val FRESH_GREETING_REGEX = Regex("^(de+i+|mach+a+n?|bro+|hi+|hello+)[!.?\\s]*$", RegexOption.IGNORE_CASE)
         private const val OPENROUTER_AUTO_REPLY_URL = "https://openrouter.ai/api/v1/chat/completions"
         private val OPENROUTER_AUTO_REPLY_MODELS = listOf(
             "meta-llama/llama-3.3-70b-instruct:free",
@@ -1464,9 +1467,9 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
     private fun buildNaturalHumanFallback(firstName: String, honorificLabel: String): String {
         val variants = listOf(
-            "Oru 5 mins da, ippo msg panren 👍",
-            "Ok da, 2 mins-la call panren 😅",
-            "Give me 5 mins bro, just saw this! 👌"
+            "Varren da, 5 mins",
+            "Ok da, ippo call panren",
+            "Oru 5 mins da, ippo msg panren"
         )
         val idx = kotlin.math.abs(fallbackVariantCounter.getAndIncrement()) % variants.size
         return variants[idx]
@@ -1477,6 +1480,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         senderName: String,
         firstName: String,
         incomingMessage: String,
+        prevReply: String,
         honorificLabel: String,
         openRouterKey: String,
         geminiKey: String
@@ -1492,15 +1496,19 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         val recentContext = getConversationHistorySnapshot(historyKey)
 
         val systemPrompt = """
-            Reply directly as the phone owner in first person ("I" / "naan") inside a 1-on-1 personal WhatsApp chat with $senderName.
-            Match the sender's exact language and casual vibe:
-            - If they text in Tanglish (like "da", "machan", "bro", "sapuda variya", "epdi iruka", "enge iruka"), reply in natural casual Chennai Tanglish.
-            - If they text in English, reply in casual short English.
-            Keep every reply to 4-14 words on 1 line with exactly 1 natural expressive emoji (😄, 👍, 😅, 👌, 🔥, 🙏).
-            Remember context from earlier messages so the reply flows naturally like a real human texting back.
-            NEVER refer to the owner in third person ("Sir", "Ma'am", "he", "him", "she", "her").
-            NEVER mention "Sachu AI" or say you are an AI/assistant UNLESS the sender explicitly asks "who are you", "yaar nee", "who is this", or "are you AI/bot".
-            ONLY if they explicitly ask who you are or whether you are an AI/bot, reply exactly:
+            Text strictly like a real Chennai friend in first person ("I" / "naan") inside a 1-on-1 personal WhatsApp chat with $senderName.
+            Match the sender's exact language and casual vibe (natural Chennai Tanglish if they text in Tanglish like "da", "machan", "bro", "sapuda variya", or casual short English if they text in English).
+            Keep replies short, natural, creative, and never repetitive (1 line, 3-14 words).
+            NEVER say "owner", "naan dhaan owner", "Sir", "Ma'am", "he", or "him".
+            If teased (like "AI mandaiya", "dabba AI"), clap back playfully like a real friend (e.g., "Mooditu poda 😂", "Unakku vera vela illaya da 🤣", "Konjam velaiya iruken da, apram pesalam").
+            STRICT DYNAMIC EMOJI RULE (0 to 5 emojis):
+            - Default to 0 emojis on most normal, plain, or serious replies (e.g., "Varren da, 5 mins", "Ok da, ippo call panren").
+            - ONLY add emojis when the sender uses emojis first or cracks a clear joke:
+              * 1-2 varied emojis (😂, 🤣, 🔥, 👍, 👌, 😎, 🙏, 💀) for light banter.
+              * 3-5 emojis (😂😂😂🙌, 🔥🔥🔥💯, 🤣🤣💀) ONLY when the sender sends multiple emojis or a big joke.
+            - NEVER reuse any emoji that appeared in your previous reply ("$prevReply").
+            IDENTITY REVEAL EXCEPTION:
+            - ONLY if the sender explicitly asks "who are you", "yaar nee", "who is this", or "are you AI/bot", reply exactly:
             I am Sachu AI, $honorific's personal AI assistant—handling texts right now, I have already alerted $pronoun! 🤖
             Return ONLY the exact 1-line message text to send, with no quotes, labels, or explanations.
         """.trimIndent()
@@ -1513,6 +1521,9 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                 append(recentContext)
                 append("\n\n")
             }
+            append("Previous reply sent by me: \"")
+            append(prevReply)
+            append("\"\n")
             append("Latest message from $firstName: \"")
             append(incomingMessage.take(350))
             append("\"")
@@ -1536,7 +1547,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                     val body = JSONObject().apply {
                         put("model", modelId)
                         put("max_tokens", 600)
-                        put("temperature", 0.6)
+                        put("temperature", 0.85)
                         put("messages", JSONArray().apply {
                             put(JSONObject().apply {
                                 put("role", "user")
@@ -1594,7 +1605,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                         })
                         put("generationConfig", JSONObject().apply {
                             put("maxOutputTokens", 300)
-                            put("temperature", 0.6)
+                            put("temperature", 0.85)
                         })
                     }
                     conn.outputStream.use { os ->
@@ -1713,11 +1724,37 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         if (now - lastSentAt < WHATSAPP_AUTO_REPLY_COOLDOWN_MS) return
         whatsAppAutoReplyCooldowns[historyKey] = now
 
+        val prevTime = lastMessageTimestamp[senderLowerKey]
+        val isFreshChat = (prevTime == null) || (now - prevTime > FRESH_CHAT_WINDOW_MS)
+        lastMessageTimestamp[senderLowerKey] = now
+        val prevReply = lastSentReply[senderLowerKey] ?: lastSentReply[historyKey] ?: ""
+
         val firstName = extractFirstName(cleanedSender)
         val honorificLabel = getHonorificLabel()
 
         autoReplyExecutor.execute {
             if (!isMasterPowerOn()) return@execute
+
+            // Exact regex fresh greeting shortcut (e.g., "Deiii" / "Deiiiiii" -> "Sollunga thalaivaaaaa 🔥🙌")
+            if (isFreshChat && FRESH_GREETING_REGEX.matches(messageText.trim())) {
+                val greetingReply = "Sollunga thalaivaaaaa 🔥🙌"
+                appendConversationHistory(historyKey, "$firstName: ${messageText.take(280)}")
+                appendConversationHistory(historyKey, "Me: $greetingReply")
+                lastSentReply[historyKey] = greetingReply
+                lastSentReply[senderLowerKey] = greetingReply
+                try {
+                    val fillInIntent = Intent()
+                    val bundle = Bundle().apply {
+                        putCharSequence(remoteInput.resultKey, greetingReply)
+                    }
+                    RemoteInput.addResultsToIntent(arrayOf(remoteInput), fillInIntent, bundle)
+                    actionIntent.send(this@SachuNotificationListenerService, 0, fillInIntent)
+                } catch (_: Exception) {
+                    // ignore expired/cancelled PendingIntent
+                }
+                return@execute
+            }
+
             val isVoiceNote = isVoiceNoteNotification(messageText)
             val rawReply = if (isVoiceNote) {
                 "Hey $firstName, I'm on text-only reply right now so I couldn't hear the voice note—can you type it out?"
@@ -1728,6 +1765,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                     senderName = cleanedSender,
                     firstName = firstName,
                     incomingMessage = messageText,
+                    prevReply = prevReply,
                     honorificLabel = honorificLabel,
                     openRouterKey = freshOpenRouterKey,
                     geminiKey = freshGeminiKey
