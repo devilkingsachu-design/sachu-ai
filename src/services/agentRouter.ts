@@ -1783,6 +1783,15 @@ export async function routeAutonomousCommand(
     return { handled: true, repeatLastResponse: true };
   }
 
+  // -0.5. Never hijack universal 60fps HTML5 Canvas animation or simulation requests with local device handlers
+  if (
+    /\b(?:animate|generate\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|create\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|make\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|build\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|show\s+(?:me\s+)?(?:an?\s+)?animation|with\s+animation|interactive\s+animation|canvas\s+animation|simulate|simulation\s+(?:of|for))\b/i.test(
+      input
+    )
+  ) {
+    return { handled: false };
+  }
+
   // 0. Automatic Honorific & Linked ElevenLabs Voice Switch ("Sir" <-> "Ma'am")
   const normalizedConfirm = lower.replace(/[.,!?]/g, '').trim();
   if (

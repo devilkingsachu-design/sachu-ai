@@ -1463,12 +1463,10 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     }
 
     private fun buildNaturalHumanFallback(firstName: String, honorificLabel: String): String {
-        val objPronoun = if (honorificLabel == "Ma'am") "her" else "him"
-        val subjPronoun = if (honorificLabel == "Ma'am") "she'll" else "he'll"
         val variants = listOf(
-            "Got it $firstName, passing this straight to $objPronoun right now!",
-            "Noted $firstName, $subjPronoun get back to you soon!",
-            "Thanks $firstName, flagged this for $objPronoun to check as soon as possible!"
+            "Oru 5 mins da, ippo msg panren 👍",
+            "Ok da, 2 mins-la call panren 😅",
+            "Give me 5 mins bro, just saw this! 👌"
         )
         val idx = kotlin.math.abs(fallbackVariantCounter.getAndIncrement()) % variants.size
         return variants[idx]
@@ -1488,21 +1486,36 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             return fallback
         }
 
-        val possessive = if (honorificLabel == "Ma'am") "Ma'am's" else "Sir's"
-        val subjPronoun = if (honorificLabel == "Ma'am") "she" else "he"
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val honorific = prefs.getString("user_honorific", "Sir") ?: "Sir"
+        val pronoun = if (honorific == "Ma'am") "her" else "him"
         val recentContext = getConversationHistorySnapshot(historyKey)
 
+        val systemPrompt = """
+            Reply directly as the phone owner in first person ("I" / "naan") inside a 1-on-1 personal WhatsApp chat with $senderName.
+            Match the sender's exact language and casual vibe:
+            - If they text in Tanglish (like "da", "machan", "bro", "sapuda variya", "epdi iruka", "enge iruka"), reply in natural casual Chennai Tanglish.
+            - If they text in English, reply in casual short English.
+            Keep every reply to 4-14 words on 1 line with exactly 1 natural expressive emoji (😄, 👍, 😅, 👌, 🔥, 🙏).
+            Remember context from earlier messages so the reply flows naturally like a real human texting back.
+            NEVER refer to the owner in third person ("Sir", "Ma'am", "he", "him", "she", "her").
+            NEVER mention "Sachu AI" or say you are an AI/assistant UNLESS the sender explicitly asks "who are you", "yaar nee", "who is this", or "are you AI/bot".
+            ONLY if they explicitly ask who you are or whether you are an AI/bot, reply exactly:
+            I am Sachu AI, $honorific's personal AI assistant—handling texts right now, I have already alerted $pronoun! 🤖
+            Return ONLY the exact 1-line message text to send, with no quotes, labels, or explanations.
+        """.trimIndent()
+
         val prompt = buildString {
-            append("You are replying warmly and naturally on behalf of $honorificLabel (you are $possessive personal assistant Sachu AI) in a 1-on-1 personal WhatsApp chat with $senderName.\n")
+            append(systemPrompt)
+            append("\n\n")
             if (recentContext.isNotEmpty()) {
-                append("Recent conversation context (oldest to newest):\n")
+                append("Recent chat (oldest to newest):\n")
                 append(recentContext)
-                append("\n")
+                append("\n\n")
             }
             append("Latest message from $firstName: \"")
             append(incomingMessage.take(350))
-            append("\"\n")
-            append("Reply naturally like a helpful, attentive human assistant in 1-2 short warm sentences. Remember context from earlier messages (like urgent calls, dinner plans, or 'Code blue'). Do NOT repeat a robotic busy template. Say $subjPronoun when referring to $honorificLabel. Return ONLY the exact message text to send, with no quotes or labels.")
+            append("\"")
         }
 
         // 1. Primary: OpenRouter (meta-llama/llama-3.3-70b-instruct:free -> amazon/ergo-1.0), max_tokens: 600
@@ -1727,7 +1740,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             if (isVoiceNote) {
                 appendConversationHistory(historyKey, "$firstName: [Voice message]")
             }
-            appendConversationHistory(historyKey, "Sachu AI: $finalReply")
+            appendConversationHistory(historyKey, "Me: $finalReply")
             lastSentReply[historyKey] = finalReply
             lastSentReply[senderLowerKey] = finalReply
 

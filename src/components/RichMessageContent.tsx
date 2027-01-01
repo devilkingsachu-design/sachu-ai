@@ -211,15 +211,19 @@ const ANIMATION_CONTROL_SHIM = `<script>
     }
     return _origRAF(cb);
   };
-  window.addEventListener('message', function(ev){
-    var d = ev && ev.data;
+  window.addEventListener('message', function(e){
+    if (e && e.data === 'REPLAY') {
+      location.reload();
+      return;
+    }
+    var d = e && e.data;
     if (!d || d.type !== 'sachu_anim_toggle') return;
     var nextPaused = Boolean(d.paused);
     if (_paused && !nextPaused) {
       _paused = false;
       var batch = _queued.splice(0, _queued.length);
       for (var i = 0; i < batch.length; i++) {
-        try { _origRAF(batch[i]); } catch (e) {}
+        try { _origRAF(batch[i]); } catch (err) {}
       }
     } else {
       _paused = nextPaused;
@@ -228,12 +232,16 @@ const ANIMATION_CONTROL_SHIM = `<script>
 })();
 </script>`;
 
-function injectAnimationControlShim(rawHtml: string): string {
-  const cleaned = rawHtml
+function stripMarkdownFences(raw: string): string {
+  return raw
     .trim()
-    .replace(/^```(?:html)?\s*/i, '')
+    .replace(/^```(?:html|htm|xml|svg)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
+}
+
+function injectAnimationControlShim(rawHtml: string): string {
+  const cleaned = stripMarkdownFences(rawHtml);
 
   const hasDoc = /<!doctype\s+html|<html[\s>]/i.test(cleaned);
   const fullDoc = hasDoc
@@ -260,7 +268,7 @@ export function extractInteractiveAnimations(text: string): {
     const title =
       attrs.match(/title\s*=\s*["']([^"']*)["']/i)?.[1]?.trim() ||
       `Interactive Simulation ${animations.length + 1}`;
-    const html = (body ?? '').trim();
+    const html = stripMarkdownFences(body ?? '');
     if (html) {
       animations.push({
         id: `anim-${animations.length + 1}`,
@@ -278,7 +286,7 @@ export function extractInteractiveAnimations(text: string): {
     const title =
       attrs.match(/title\s*=\s*["']([^"']*)["']/i)?.[1]?.trim() ||
       `Interactive Simulation ${animations.length + 1}`;
-    const body = (unclosedMatch[2] ?? '').trim();
+    const body = stripMarkdownFences(unclosedMatch[2] ?? '');
     if (body && /<canvas\b/i.test(body)) {
       const closedBody = /<\/script>/i.test(body)
         ? `${body}\n</body></html>`
@@ -300,7 +308,6 @@ export function extractInteractiveAnimations(text: string): {
 
 function InteractiveAnimationCard({ animation }: { animation: InteractiveAnimationBlock }) {
   const [paused, setPaused] = useState(false);
-  const [replayKey, setReplayKey] = useState(0);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   const animationHtml = useMemo(
@@ -323,7 +330,11 @@ function InteractiveAnimationCard({ animation }: { animation: InteractiveAnimati
 
   const handleReplay = () => {
     setPaused(false);
-    setReplayKey((k) => k + 1);
+    try {
+      iframeRef.current?.contentWindow?.postMessage('REPLAY', '*');
+    } catch {
+      // ignore sandbox postMessage errors
+    }
   };
 
   return (
@@ -344,13 +355,13 @@ function InteractiveAnimationCard({ animation }: { animation: InteractiveAnimati
           <button
             type="button"
             onClick={handleTogglePlayPause}
-            aria-label={paused ? 'Play animation' : 'Pause animation'}
+            aria-label={paused ? 'Resume animation' : 'Pause animation'}
             className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-300/35 bg-cyan-400/12 px-2.5 py-1 text-[10.5px] font-semibold text-cyan-100 transition-colors hover:bg-cyan-400/22"
           >
             {paused ? (
               <>
                 <Play className="h-3 w-3" aria-hidden="true" />
-                <span>Play</span>
+                <span>Resume</span>
               </>
             ) : (
               <>
@@ -372,12 +383,11 @@ function InteractiveAnimationCard({ animation }: { animation: InteractiveAnimati
       </div>
 
       <iframe
-        key={replayKey}
         ref={iframeRef}
         title={animation.title}
         sandbox="allow-scripts"
         srcDoc={animationHtml}
-        className="w-full h-64 rounded-xl border border-cyan-500/30 bg-slate-950"
+        className="w-full h-72 rounded-xl border border-cyan-500/30 bg-slate-950"
       />
     </div>
   );

@@ -753,7 +753,8 @@ export async function callOpenRouter(
   imageBase64OrNull?: string | null,
   expectJson = false,
   settings?: StoredSettings,
-  imageMimeType = 'image/jpeg'
+  imageMimeType = 'image/jpeg',
+  preferErgo = false
 ): Promise<string> {
   const currentSettings = settings ?? loadStoredSettings();
   const openRouterKey = (currentSettings.openRouterKey ?? '').trim();
@@ -767,11 +768,14 @@ export async function callOpenRouter(
 
   // CRITICAL: NEVER send images/video frames to text-only amazon/ergo-1.0.
   // Route multimodal media through verified frontier vision models first, then Gemini fallback.
+  // Route explicit animation/simulation requests straight to amazon/ergo-1.0 first (max_tokens: 8192).
   const models: readonly string[] = hasImage
     ? OPENROUTER_VISION_MODELS
-    : engineMode.includes('100% Free Models Only')
-      ? OPENROUTER_FREE_TEXT_MODELS
-      : OPENROUTER_ERGO_MODELS;
+    : preferErgo
+      ? OPENROUTER_ERGO_MODELS
+      : engineMode.includes('100% Free Models Only')
+        ? OPENROUTER_FREE_TEXT_MODELS
+        : OPENROUTER_ERGO_MODELS;
 
   const fullContent = systemInstruction
     ? `${systemInstruction}\n\n---\n\n${prompt}`
@@ -880,6 +884,7 @@ export async function sendAssistantMessage({
   const userOnlyPrompt = prompt.split('\n\n[Live device context]')[0] ?? prompt;
   const examSpec = !activeAttachment ? detectExamAnswerSpec(userOnlyPrompt) : null;
   const examInstruction = examSpec ? buildExamAnswerInstruction(examSpec) : '';
+  const explicitAnimRequested = !activeAttachment && isExplicitAnimationRequest(userOnlyPrompt);
   const scienceAnimTopic =
     !activeAttachment ? detectScienceOrAnimationIntent(userOnlyPrompt) : null;
   const animationInstruction = scienceAnimTopic
@@ -941,7 +946,8 @@ export async function sendAssistantMessage({
         isVisualAttachment ? activeAttachment!.dataUrl : null,
         false,
         settings,
-        activeAttachment?.kind === 'video' ? 'image/jpeg' : activeAttachment?.mimeType || 'image/jpeg'
+        activeAttachment?.kind === 'video' ? 'image/jpeg' : activeAttachment?.mimeType || 'image/jpeg',
+        explicitAnimRequested
       );
       if (text) return text;
     } catch (orErr) {
@@ -1219,7 +1225,17 @@ const SCIENCE_MEDICAL_REGEX =
   /\b(?:mbbs|anatomy|physiology|biochemistry|pathology|pharmacology|microbiology|histology|embryology|surgery|medicine|neuroanatomy|cardiology|pulmonology|nephrology|brachial\s+plexus|circle\s+of\s+willis|cranial\s+nerves?|heart|cardiac\s+cycle|nephron|ecg|ekg|action\s+potential|krebs\s+cycle|glycolysis|atp|mitochondria|dna|rna|transcription|translation|cell\s+cycle|mitosis|meiosis|synapse|neuron|respiration|pulmonary|glomerular|coagulation|immune|antibody|insulin|thyroid|pituitary|adrenal|liver|kidney|lung|brain|spinal\s+cord|femoral|sciatic|median\s+nerve|ulnar\s+nerve|radial\s+nerve|facial\s+nerve|vagus|sarcomere|muscle\s+contraction|photosynthesis|quantum|doppler|relativity|electromagnetic|thermodynamics|circuit|transistor|osmosis|diffusion|enzyme|catalyst|reaction\s+mechanism|fluid\s+dynamics|bernoulli|pendulum|wave\s+motion|orbit|gravity)\b/i;
 
 const EXPLICIT_ANIMATION_REGEX =
-  /\b(?:explain\s+with\s+(?:image\s+and\s+)?animation|with\s+animation|interactive\s+animation|animate|canvas\s+animation|show\s+animation|animated\s+(?:diagram|explanation)|60\s*fps\s+animation)\b/i;
+  /\b(?:explain\s+with\s+(?:image\s+and\s+)?animation|with\s+animation|interactive\s+animation|generate\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|create\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|make\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|build\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|show\s+(?:me\s+)?(?:an?\s+)?animation|animate|simulate|simulation\s+(?:of|for)|canvas\s+animation|animated\s+(?:diagram|explanation|simulation)|60\s*fps\s+animation)\b/i;
+
+export function isExplicitAnimationRequest(rawInput: string): boolean {
+  const cleaned = rawInput.trim();
+  return Boolean(cleaned && EXPLICIT_ANIMATION_REGEX.test(cleaned));
+}
+
+export function isMedicalDiagramTopic(rawInput: string): boolean {
+  const cleaned = rawInput.trim();
+  return Boolean(cleaned && SCIENCE_MEDICAL_REGEX.test(cleaned));
+}
 
 export function detectScienceOrAnimationIntent(rawInput: string): string | null {
   const cleaned = rawInput.trim();
@@ -1235,7 +1251,7 @@ export function detectScienceOrAnimationIntent(rawInput: string): string | null 
 
   const topic = cleanAcademicTopic(cleaned)
     .replace(
-      /\b(?:explain\s+with\s+image\s+and\s+animation|with\s+image\s+and\s+animation|with\s+animation|and\s+animation|interactive\s+animation|animate|show\s+animation|animated|image\s+and|with\s+image|please)\b/gi,
+      /\b(?:explain\s+with\s+image\s+and\s+animation|with\s+image\s+and\s+animation|with\s+animation|and\s+animation|interactive\s+animation|generate\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|create\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|make\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|build\s+(?:an?\s+|me\s+an?\s+)?(?:60\s*fps\s+|interactive\s+)?animation|show\s+(?:me\s+)?(?:an?\s+)?animation|animate|simulate|simulation\s+(?:of|for)|animated|image\s+and|with\s+image|please)\b/gi,
       ' '
     )
     .replace(/\s+/g, ' ')
@@ -1247,19 +1263,15 @@ export function detectScienceOrAnimationIntent(rawInput: string): string | null 
 export function buildAnimationInstruction(topic: string): string {
   return `
 
-### 60fps Interactive HTML5 Canvas Animation (REQUIRED)
-In addition to your detailed structured Markdown explanation about "${topic}", append ONE complete, self-contained, smooth 60fps interactive HTML5 Canvas animation wrapped strictly inside:
-\`<SACHU_ANIMATION title="Short Title of ${topic} Simulation">\`
-\`<!DOCTYPE html>\`
-...complete HTML document with \`<canvas>\` and \`<script>\` using \`requestAnimationFrame\`...
-\`</SACHU_ANIMATION>\`
+### Universal 60fps Interactive HTML5 Canvas Animation (MANDATORY)
+You MUST generate a complete, self-contained, 60fps interactive HTML5 <canvas> animation wrapped inside <SACHU_ANIMATION title="${topic}"> <!DOCTYPE html><html><body style="margin:0;overflow:hidden;background:#030712;"><canvas id="c"></canvas><script>...</script></body></html> </SACHU_ANIMATION>. Use rich particle physics, glowing trails, smooth requestAnimationFrame motion, and responsive window.innerWidth/innerHeight sizing. NEVER say you cannot generate animations.
 
-Animation Rules:
-- Keep the canvas responsive (\`width:100%; height:100%; display:block;\` on a dark \`#020617\` background with zero scrollbars and \`margin:0; overflow:hidden;\`).
-- Draw crisp, visually clear, anatomically/scientifically accurate animated vector elements, flowing particles/signals/blood/impulses, smooth curved pathways, and clean glowing high-contrast labels in cyan (\`#22d3ee\`), sky (\`#38bdf8\`), emerald (\`#34d399\`), amber (\`#fbbf24\`), and rose (\`#fb7185\`).
-- Handle \`window.devicePixelRatio\` and resize cleanly so it looks razor-sharp at 60fps.
-- Zero external CDN dependencies—pure vanilla HTML5 Canvas + JavaScript only.
-- NEVER truncate the \`<script>\` or forget \`</SACHU_ANIMATION>\`.`;
+Additional Rules:
+- Keep the canvas full-bleed inside the iframe (\`margin:0; overflow:hidden; background:#030712;\`) with crisp high-contrast neon accents (cyan \`#22d3ee\`, sky \`#38bdf8\`, emerald \`#34d399\`, amber \`#fbbf24\`, rose \`#fb7185\`).
+- Handle \`window.devicePixelRatio\` and window resize smoothly at 60fps.
+- Zero external CDN links or markdown fences inside \`<SACHU_ANIMATION>\`—pure vanilla HTML5 Canvas + JavaScript only.
+- NEVER truncate the \`<script>\` or forget the closing \`</SACHU_ANIMATION>\` tag.
+- Write a brief clear explanation of "${topic}" above the animation block.`;
 }
 
 const IMAGE_GEN_REGEX =
@@ -1271,8 +1283,8 @@ const DRAW_SHORT_REGEX =
 export function parseImageGenerationPrompt(rawInput: string): string | null {
   const cleaned = rawInput.trim();
   if (!cleaned) return null;
-  // Avoid hijacking "draw a flowchart" or "diagram with animation" requests
-  if (/\b(?:flowchart|mermaid|animation|canvas|animate|essay|long\s+answer|short\s+answer|quiz)\b/i.test(cleaned)) {
+  // Avoid hijacking "draw a flowchart", "simulate ...", or "diagram with animation" requests
+  if (/\b(?:flowchart|mermaid|animation|canvas|animate|simulate|simulation|essay|long\s+answer|short\s+answer|quiz)\b/i.test(cleaned)) {
     return null;
   }
   const match = cleaned.match(IMAGE_GEN_REGEX) || cleaned.match(DRAW_SHORT_REGEX);

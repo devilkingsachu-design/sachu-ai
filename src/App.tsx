@@ -47,6 +47,7 @@ import {
   generateQuizFromContent,
   isAllGeminiModelsBusyError,
   isCloudBusyOrUnavailableError,
+  isMedicalDiagramTopic,
   loadStoredSettings,
   parseImageGenerationPrompt,
   parseImageSearchQuery,
@@ -2714,7 +2715,9 @@ export default function App() {
         const examSpec = !fileAttachment ? detectExamAnswerSpec(rawText) : null;
         const scienceAnimTopic = !fileAttachment ? detectScienceOrAnimationIntent(rawText) : null;
         const imageTopic = !fileAttachment ? parseImageSearchQuery(rawText) : null;
-        const diagramQueryTopic = examSpec?.cleanTopic || scienceAnimTopic || null;
+        const diagramQueryTopic =
+          examSpec?.cleanTopic ||
+          (scienceAnimTopic && isMedicalDiagramTopic(rawText) ? scienceAnimTopic : null);
         const [replyText, referenceImages] = await Promise.all([
           sendAssistantMessage({
             settings: currentSettings,
