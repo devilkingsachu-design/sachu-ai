@@ -1770,7 +1770,9 @@ class AndroidBridge(
     private fun initTtsOnce() {
         if (tts != null) return
         try {
-            tts = TextToSpeech(context.applicationContext, this)
+            tts = TextToSpeech(context.applicationContext) { status ->
+                onInit(status)
+            }
         } catch (e: Exception) {
             Log.e("SachuTTS", "Failed to initialize TextToSpeech: ${e.message}")
         }

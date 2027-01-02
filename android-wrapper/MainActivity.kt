@@ -70,9 +70,9 @@ class MainActivity : Activity() {
     private val urgentAlertReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != ACTION_URGENT_ALERT) return
-            val json = intent.getStringExtra("alert_json")
+            val json = (intent.getStringExtra("alert_json")
                 ?: context?.getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
-                    ?.getString(AndroidBridge.KEY_LATEST_URGENT_ALERT_JSON, "")
+                    ?.getString(AndroidBridge.KEY_LATEST_URGENT_ALERT_JSON, ""))
                 .orEmpty()
                 .trim()
             if (json.isEmpty()) return

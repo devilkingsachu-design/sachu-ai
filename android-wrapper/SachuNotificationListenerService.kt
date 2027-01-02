@@ -2454,12 +2454,13 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             val w = bitmap.width
             val h = bitmap.height
             if (w <= 0 || h <= 0) return null
-            val targetBitmap = if (w > maxDim || h > maxDim) {
+            val targetBitmap: Bitmap = if (w > maxDim || h > maxDim) {
                 val scale = minOf(maxDim / w.toFloat(), maxDim / h.toFloat())
                 val newW = maxOf(1, (w * scale).toInt())
                 val newH = maxOf(1, (h * scale).toInt())
-                scaled = Bitmap.createScaledBitmap(bitmap, newW, newH, true)
-                scaled
+                val resized = Bitmap.createScaledBitmap(bitmap, newW, newH, true)
+                scaled = resized
+                resized
             } else {
                 bitmap
             }
@@ -2472,9 +2473,10 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         } catch (_: Exception) {
             null
         } finally {
-            if (scaled != null && scaled !== bitmap) {
+            val toRecycle = scaled
+            if (toRecycle != null && toRecycle !== bitmap) {
                 try {
-                    scaled.recycle()
+                    toRecycle.recycle()
                 } catch (_: Exception) {}
             }
         }
