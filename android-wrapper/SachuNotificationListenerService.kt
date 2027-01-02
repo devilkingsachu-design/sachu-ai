@@ -1,5 +1,6 @@
 package com.sachu.assistant
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.RemoteInput
@@ -2022,18 +2023,51 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         return AutoReplyResult(fallback, isStudyMode = false, imageQuery = "")
     }
 
-    private fun downloadValidImageFile(imageUrl: String, userAgent: String): File? {
+    private fun fetchHttpJsonText(urlString: String): String {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 6000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", "SachuAI/1.0")
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode in 200..299) {
+                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            } else {
+                ""
+            }
+        } catch (_: Exception) {
+            ""
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun downloadVerifiedBitmapFile(imageUrl: String, idx: Int): File? {
         val cleanUrl = imageUrl.trim()
         if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) return null
+        val lower = cleanUrl.lowercase(Locale.ROOT)
+        val pathPart = lower.substringBefore("?")
+        if (pathPart.endsWith(".svg") || pathPart.endsWith(".tif") || pathPart.endsWith(".tiff") ||
+            lower.contains(".svg") || lower.contains(".tif")
+        ) {
+            return null
+        }
+
         var conn: HttpURLConnection? = null
-        val outFile = File(cacheDir, "wa_diag_${System.currentTimeMillis()}.jpg")
+        val outFile = File(cacheDir, "wa_diag_${System.currentTimeMillis()}_${idx}.jpg")
         return try {
             conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = true
                 connectTimeout = 6000
                 readTimeout = 8000
-                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("User-Agent", "SachuAI/1.0")
                 setRequestProperty("Accept", "image/jpeg,image/png,image/*,*/*;q=0.8")
             }
             if (conn.responseCode != HttpURLConnection.HTTP_OK) {
@@ -2054,13 +2088,20 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                     }
                 }
             }
-            if (!outFile.exists() || outFile.length() <= 5 * 1024) {
+            if (!outFile.exists() || outFile.length() < 4 * 1024L) {
                 outFile.delete()
                 return null
             }
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(outFile.absolutePath, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            val testBmp = BitmapFactory.decodeFile(outFile.absolutePath)
+            if (testBmp == null) {
+                outFile.delete()
+                return null
+            }
+            val validSize = testBmp.width >= 150 && testBmp.height >= 150
+            try {
+                testBmp.recycle()
+            } catch (_: Exception) {}
+            if (!validSize) {
                 outFile.delete()
                 return null
             }
@@ -2075,155 +2116,186 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         }
     }
 
-    private fun fetchWebDiagramImage(query: String): File? {
-        val cleanQuery = query.trim()
-            .replace(Regex("[^a-zA-Z0-9\\s-]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(60)
-        if (cleanQuery.isEmpty()) return null
+    private fun collectDiagramUrlsForQuery(searchQuery: String): List<String> {
+        val candidates = ArrayList<String>()
 
-        // Tier 1: DuckDuckGo Web Images
+        // Source 1 — Wikimedia Commons Search API
         try {
-            val pageUri = Uri.Builder()
-                .scheme("https")
-                .authority("duckduckgo.com")
-                .appendQueryParameter("q", "$cleanQuery labeled diagram")
-                .build()
-                .toString()
-            val pageConn = (URL(pageUri).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = true
-                connectTimeout = 6000
-                readTimeout = 8000
-                setRequestProperty("User-Agent", DESKTOP_CHROME_UA)
-            }
-            val pageHtml = if (pageConn.responseCode in 200..299) {
-                BufferedReader(InputStreamReader(pageConn.inputStream, Charsets.UTF_8)).use { it.readText() }
-            } else {
-                ""
-            }
-            pageConn.disconnect()
-
-            val vqd = DDG_VQD_REGEX.find(pageHtml)?.groupValues?.getOrNull(1).orEmpty()
-            if (vqd.isNotEmpty()) {
-                val apiUri = Uri.Builder()
-                    .scheme("https")
-                    .authority("duckduckgo.com")
-                    .path("i.js")
-                    .appendQueryParameter("l", "us-en")
-                    .appendQueryParameter("o", "json")
-                    .appendQueryParameter("q", "$cleanQuery labeled diagram")
-                    .appendQueryParameter("vqd", vqd)
-                    .appendQueryParameter("f", ",,,")
-                    .appendQueryParameter("p", "1")
-                    .build()
-                    .toString()
-                val apiConn = (URL(apiUri).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    instanceFollowRedirects = true
-                    connectTimeout = 6000
-                    readTimeout = 8000
-                    setRequestProperty("User-Agent", DESKTOP_CHROME_UA)
-                    setRequestProperty("Referer", "https://duckduckgo.com/")
-                }
-                val jsonText = if (apiConn.responseCode in 200..299) {
-                    BufferedReader(InputStreamReader(apiConn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                } else {
-                    ""
-                }
-                apiConn.disconnect()
-
-                if (jsonText.isNotEmpty()) {
-                    val results = JSONObject(jsonText).optJSONArray("results")
-                    if (results != null) {
-                        for (i in 0 until minOf(results.length(), 8)) {
-                            val item = results.optJSONObject(i) ?: continue
-                            val candidateUrl = item.optString("image").trim()
-                            val lowerUrl = candidateUrl.lowercase(Locale.ROOT)
-                            if (lowerUrl.contains(".jpg") || lowerUrl.contains(".jpeg") || lowerUrl.contains(".png")) {
-                                val file = downloadValidImageFile(candidateUrl, DESKTOP_CHROME_UA)
-                                if (file != null) return file
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (_: Exception) {
-            // Fall through to Tier 2 Wikimedia Commons
-        }
-
-        // Tier 2: Wikimedia Commons Backup
-        try {
-            val wikiUri = Uri.Builder()
+            val wikiCommonsUri = Uri.Builder()
                 .scheme("https")
                 .authority("commons.wikimedia.org")
                 .path("w/api.php")
                 .appendQueryParameter("action", "query")
                 .appendQueryParameter("generator", "search")
-                .appendQueryParameter("gsrsearch", "filetype:bitmap $cleanQuery")
-                .appendQueryParameter("gsrlimit", "4")
+                .appendQueryParameter("gsrsearch", "filetype:bitmap $searchQuery")
+                .appendQueryParameter("gsrlimit", "10")
                 .appendQueryParameter("prop", "imageinfo")
                 .appendQueryParameter("iiprop", "url|mime")
                 .appendQueryParameter("iiurlwidth", "800")
                 .appendQueryParameter("format", "json")
                 .build()
                 .toString()
-            val wikiConn = (URL(wikiUri).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = true
-                connectTimeout = 6000
-                readTimeout = 8000
-                setRequestProperty("User-Agent", "SachuAI/1.0")
-            }
-            val wikiJson = if (wikiConn.responseCode in 200..299) {
-                BufferedReader(InputStreamReader(wikiConn.inputStream, Charsets.UTF_8)).use { it.readText() }
-            } else {
-                ""
-            }
-            wikiConn.disconnect()
-
-            if (wikiJson.isNotEmpty()) {
-                val pages = JSONObject(wikiJson).optJSONObject("query")?.optJSONObject("pages")
+            val json = fetchHttpJsonText(wikiCommonsUri)
+            if (json.isNotEmpty()) {
+                val pages = JSONObject(json).optJSONObject("query")?.optJSONObject("pages")
                 if (pages != null) {
                     val keys = pages.keys()
                     while (keys.hasNext()) {
                         val key = keys.next()
                         val pageObj = pages.optJSONObject(key) ?: continue
-                        val info = pageObj.optJSONArray("imageinfo")?.optJSONObject(0) ?: continue
-                        val mime = info.optString("mime").lowercase(Locale.ROOT)
-                        if (mime == "image/jpeg" || mime == "image/png" || mime == "image/jpg") {
-                            val url = info.optString("thumburl").ifBlank { info.optString("url") }.trim()
-                            if (url.isNotEmpty()) {
-                                val file = downloadValidImageFile(url, "SachuAI/1.0")
-                                if (file != null) return file
-                            }
+                        val ii = pageObj.optJSONArray("imageinfo")?.optJSONObject(0) ?: continue
+                        val url = ii.optString("thumburl").ifEmpty { ii.optString("url") }.trim()
+                        if (url.isNotEmpty()) {
+                            candidates.add(url)
                         }
                     }
                 }
             }
         } catch (_: Exception) {
-            // ignore
+            // Continue to Source 2
         }
 
-        return null
+        // Source 2 — Wikipedia Search PageImages API
+        try {
+            val wikipediaUri = Uri.Builder()
+                .scheme("https")
+                .authority("en.wikipedia.org")
+                .path("w/api.php")
+                .appendQueryParameter("action", "query")
+                .appendQueryParameter("generator", "search")
+                .appendQueryParameter("gsrsearch", searchQuery)
+                .appendQueryParameter("gsrlimit", "8")
+                .appendQueryParameter("prop", "pageimages")
+                .appendQueryParameter("pithumbsize", "800")
+                .appendQueryParameter("format", "json")
+                .build()
+                .toString()
+            val json = fetchHttpJsonText(wikipediaUri)
+            if (json.isNotEmpty()) {
+                val pages = JSONObject(json).optJSONObject("query")?.optJSONObject("pages")
+                if (pages != null) {
+                    val keys = pages.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val pageObj = pages.optJSONObject(key) ?: continue
+                        val url = pageObj.optJSONObject("thumbnail")?.optString("source")?.trim().orEmpty()
+                        if (url.isNotEmpty()) {
+                            candidates.add(url)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Continue to Source 3
+        }
+
+        // Source 3 — Openverse Free Image API
+        try {
+            val openverseUri = Uri.Builder()
+                .scheme("https")
+                .authority("api.openverse.org")
+                .path("v1/images/")
+                .appendQueryParameter("q", searchQuery)
+                .appendQueryParameter("page_size", "8")
+                .build()
+                .toString()
+            val json = fetchHttpJsonText(openverseUri)
+            if (json.isNotEmpty()) {
+                val results = JSONObject(json).optJSONArray("results")
+                if (results != null) {
+                    for (i in 0 until results.length()) {
+                        val item = results.optJSONObject(i) ?: continue
+                        val url = item.optString("thumbnail").ifEmpty { item.optString("url") }.trim()
+                        if (url.isNotEmpty()) {
+                            candidates.add(url)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Done collecting candidates
+        }
+
+        return candidates
+    }
+
+    private fun fetchStudyDiagrams(query: String, minCount: Int = 3): List<File> {
+        val cleanQuery = query.trim()
+            .replace(Regex("[^a-zA-Z0-9\\s-]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(60)
+        if (cleanQuery.isEmpty()) return emptyList()
+
+        val validFiles = ArrayList<File>()
+        val seenUrls = HashSet<String>()
+        var downloadIdx = 0
+
+        fun runPass(searchQuery: String) {
+            if (searchQuery.isBlank() || validFiles.size >= minCount) return
+            val urls = collectDiagramUrlsForQuery(searchQuery)
+            for (url in urls) {
+                if (validFiles.size >= minCount) break
+                val normKey = url.trim().lowercase(Locale.ROOT)
+                if (!seenUrls.add(normKey)) continue
+                val file = downloadVerifiedBitmapFile(url, downloadIdx++)
+                if (file != null) {
+                    validFiles.add(file)
+                }
+            }
+        }
+
+        // Pass 1: full query
+        runPass(cleanQuery)
+
+        // Pass 2: 2-word core subject if fewer than minCount verified images were collected
+        if (validFiles.size < minCount) {
+            val coreTwoWords = cleanQuery.split(Regex("\\s+")).take(2).joinToString(" ").trim()
+            if (coreTwoWords.isNotEmpty() && !coreTwoWords.equals(cleanQuery, ignoreCase = true)) {
+                runPass(coreTwoWords)
+            }
+        }
+
+        return validFiles
+    }
+
+    private fun cleanStudyLineForPdf(rawLine: String): Pair<Boolean, String> {
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty()) return Pair(false, "")
+        val isHeading = (trimmed.startsWith("*") && trimmed.endsWith("*") && trimmed.length > 2 && !trimmed.startsWith("* ")) ||
+            trimmed.startsWith("#") ||
+            Regex("^\\*?\\d+\\.\\s+").containsMatchIn(trimmed)
+        if (isHeading) {
+            val headingText = trimmed
+                .replace(Regex("^#+\\s*"), "")
+                .replace("*", "")
+                .trim()
+            return Pair(true, headingText)
+        }
+        val bulletFixed = trimmed.replace(Regex("^[-*•]\\s+"), "• ")
+        val stripped = bulletFixed
+            .replace("*", "")
+            .replace(Regex("^#+\\s*"), "")
+            .replace("`", "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return Pair(false, stripped)
     }
 
     private fun buildStudyPdfDocument(
         topicTitle: String,
         studyNotes: String,
-        diagramFile: File?
+        diagramFiles: List<File>
     ): File? {
         val pageWidth = 595
         val pageHeight = 842
-        val marginX = 48f
-        val marginTop = 52f
-        val marginBottom = 50f
+        val marginX = 44f
+        val maxContentBottomY = 780f
         val contentWidth = (pageWidth - marginX * 2).toInt()
+        val cleanTitle = topicTitle.trim().ifBlank { "Study Notes" }.take(52)
 
         val pdfFile = File(cacheDir, "SachuAI_Notes_${System.currentTimeMillis()}.pdf")
         val pdfDocument = PdfDocument()
-        var diagramBitmap: Bitmap? = null
 
         val headerBgPaint = Paint().apply {
             color = Color.rgb(12, 24, 42)
@@ -2235,27 +2307,36 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         }
         val headerTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 15f
+            textSize = 14.5f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
         val headerSubPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(186, 230, 253)
-            textSize = 9.5f
+            textSize = 9.2f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
         }
         val headingPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(15, 23, 42)
-            textSize = 12.5f
+            textSize = 12.2f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
         val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(30, 41, 59)
-            textSize = 10.5f
+            textSize = 10.2f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        }
+        val captionPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(71, 85, 105)
+            textSize = 8.8f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.ITALIC)
         }
         val footerPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(100, 116, 139)
-            textSize = 8.5f
+            textSize = 8.4f
+        }
+        val cardFillPaint = Paint().apply {
+            color = Color.rgb(248, 250, 252)
+            style = Paint.Style.FILL
         }
         val borderPaint = Paint().apply {
             color = Color.rgb(203, 213, 225)
@@ -2269,12 +2350,12 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             var canvas: Canvas = page.canvas
 
             fun drawHeader(pCanvas: Canvas) {
-                pCanvas.drawRect(0f, 0f, pageWidth.toFloat(), 66f, headerBgPaint)
-                pCanvas.drawRect(0f, 66f, pageWidth.toFloat(), 69f, accentPaint)
-                val cleanTitle = topicTitle.trim().ifBlank { "Study Notes" }.take(56)
-                pCanvas.drawText("SACHU AI · $cleanTitle", marginX, 34f, headerTitlePaint)
+                pCanvas.drawColor(Color.WHITE)
+                pCanvas.drawRect(0f, 0f, pageWidth.toFloat(), 62f, headerBgPaint)
+                pCanvas.drawRect(0f, 62f, pageWidth.toFloat(), 65f, accentPaint)
+                pCanvas.drawText("SACHU AI · $cleanTitle", marginX, 32f, headerTitlePaint)
                 val dateLabel = SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.getDefault()).format(Date())
-                pCanvas.drawText("Adaptive Study Revision Notes · $dateLabel", marginX, 52f, headerSubPaint)
+                pCanvas.drawText("Illustrated Study Notes & Diagrams · $dateLabel", marginX, 49f, headerSubPaint)
             }
 
             fun drawFooter(pCanvas: Canvas, num: Int) {
@@ -2288,75 +2369,162 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                 page = pdfDocument.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
                 canvas = page.canvas
                 drawHeader(canvas)
-                return 88f
+                return 82f
             }
 
             drawHeader(canvas)
-            var cursorY = 88f
+            var currentY = 82f
+            var nextDiagramIndex = 0
+            val figureLabels = listOf(
+                "Fig. 1 — Core Concept Diagram: $cleanTitle",
+                "Fig. 2 — Detailed Visual Reference: $cleanTitle",
+                "Fig. 3 — Summary & Review Diagram: $cleanTitle"
+            )
 
-            // Draw proportionally scaled diagram bitmap (maxWidth = 480f)
-            if (diagramFile != null && diagramFile.exists()) {
+            fun drawInlineDiagram(file: File, caption: String) {
+                if (!file.exists()) return
+                var bmp: Bitmap? = null
                 try {
-                    val decoded = BitmapFactory.decodeFile(diagramFile.absolutePath)
-                    if (decoded != null && decoded.width > 0 && decoded.height > 0) {
-                        diagramBitmap = decoded
-                        val maxWidth = 480f
-                        val maxHeight = 260f
-                        val scale = minOf(maxWidth / decoded.width.toFloat(), maxHeight / decoded.height.toFloat(), 1f)
-                        val drawW = decoded.width * scale
-                        val drawH = decoded.height * scale
-                        val drawX = (pageWidth - drawW) / 2f
-                        val frame = RectF(drawX - 4f, cursorY - 4f, drawX + drawW + 4f, cursorY + drawH + 4f)
-                        canvas.drawColor(Color.WHITE)
-                        drawHeader(canvas)
-                        canvas.drawRoundRect(frame, 6f, 6f, borderPaint)
-                        val dst = RectF(drawX, cursorY, drawX + drawW, cursorY + drawH)
-                        canvas.drawBitmap(decoded, null, dst, null)
-                        cursorY += drawH + 22f
+                    bmp = BitmapFactory.decodeFile(file.absolutePath)
+                    val decoded = bmp ?: return
+                    if (decoded.width <= 0 || decoded.height <= 0) return
+
+                    val maxImgW = contentWidth.toFloat() - 24f
+                    val maxImgH = 220f
+                    val scale = minOf(maxImgW / decoded.width.toFloat(), maxImgH / decoded.height.toFloat(), 1f)
+                    val drawW = decoded.width * scale
+                    val drawH = decoded.height * scale
+                    val captionHeight = 18f
+                    val blockHeight = drawH + captionHeight + 22f
+
+                    if (currentY + blockHeight > maxContentBottomY) {
+                        currentY = startNewPage()
                     }
+
+                    val cardLeft = marginX
+                    val cardRight = marginX + contentWidth.toFloat()
+                    val cardTop = currentY + 4f
+                    val cardBottom = cardTop + drawH + captionHeight + 14f
+                    val cardRect = RectF(cardLeft, cardTop, cardRight, cardBottom)
+                    canvas.drawRoundRect(cardRect, 8f, 8f, cardFillPaint)
+                    canvas.drawRoundRect(cardRect, 8f, 8f, borderPaint)
+
+                    val imgLeft = marginX + (contentWidth.toFloat() - drawW) / 2f
+                    val imgTop = cardTop + 8f
+                    val dstRect = RectF(imgLeft, imgTop, imgLeft + drawW, imgTop + drawH)
+                    canvas.drawBitmap(decoded, null, dstRect, null)
+
+                    val capLayout = StaticLayout.Builder
+                        .obtain(caption, 0, caption.length, captionPaint, contentWidth - 20)
+                        .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                        .setIncludePad(false)
+                        .build()
+                    canvas.save()
+                    canvas.translate(marginX + 10f, imgTop + drawH + 5f)
+                    capLayout.draw(canvas)
+                    canvas.restore()
+
+                    currentY = cardBottom + 12f
                 } catch (_: Exception) {
-                    // Continue PDF generation even if bitmap decode fails
+                    // Skip broken image gracefully
+                } finally {
+                    val toRecycle = bmp
+                    if (toRecycle != null) {
+                        try {
+                            toRecycle.recycle()
+                        } catch (_: Exception) {}
+                    }
                 }
             }
 
-            val lines = studyNotes.replace("\r\n", "\n").split("\n")
-            for (rawLine in lines) {
-                val trimmed = rawLine.trim()
-                if (trimmed.isEmpty()) {
-                    cursorY += 8f
-                    continue
-                }
-                val isHeading = trimmed.startsWith("*") && trimmed.endsWith("*") && trimmed.length > 2 && !trimmed.startsWith("* ")
-                val printable = trimmed
-                    .replace(Regex("^\\*+|\\*+$"), "")
-                    .replace("**", "")
-                    .replace(Regex("^#+\\s*"), "")
-                    .trim()
-                if (printable.isEmpty()) continue
-
+            fun drawParagraph(text: String, isHeading: Boolean) {
                 val paintToUse = if (isHeading) headingPaint else bodyPaint
                 val spacingExtra = if (isHeading) 4f else 3f
                 val layout = StaticLayout.Builder
-                    .obtain(printable, 0, printable.length, paintToUse, contentWidth)
+                    .obtain(text, 0, text.length, paintToUse, contentWidth)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL)
                     .setLineSpacing(spacingExtra, 1.0f)
                     .setIncludePad(false)
                     .build()
-
-                val neededHeight = layout.height.toFloat() + if (isHeading) 10f else 5f
-                if (cursorY + neededHeight > pageHeight - marginBottom) {
-                    cursorY = startNewPage()
+                val blockHeight = layout.height.toFloat() + if (isHeading) 10f else 6f
+                if (currentY + blockHeight > maxContentBottomY) {
+                    currentY = startNewPage()
                 }
-
                 if (isHeading) {
-                    cursorY += 4f
+                    currentY += 4f
                 }
                 canvas.save()
-                canvas.translate(marginX, cursorY)
+                canvas.translate(marginX, currentY)
                 layout.draw(canvas)
                 canvas.restore()
-                cursorY += layout.height.toFloat() + if (isHeading) 6f else 5f
+                currentY += layout.height.toFloat() + if (isHeading) 6f else 5f
             }
+
+            val rawLines = studyNotes.replace("\r\n", "\n").split("\n")
+            var drewFig1 = false
+            var drewFig2 = false
+            var drewFig3 = false
+            var sectionCount = 0
+
+            for (rawLine in rawLines) {
+                val (isHeading, printable) = cleanStudyLineForPdf(rawLine)
+                if (printable.isEmpty()) {
+                    currentY += 6f
+                    continue
+                }
+
+                // Weave Fig. 2 before Section 3 heading, or Fig. 1 after Section 1 header, etc.
+                if (isHeading) {
+                    sectionCount++
+                    val lower = printable.lowercase(Locale.ROOT)
+                    if ((lower.startsWith("2.") || lower.contains("breakdown") || sectionCount == 2) &&
+                        !drewFig1 && nextDiagramIndex < diagramFiles.size
+                    ) {
+                        drawInlineDiagram(
+                            diagramFiles[nextDiagramIndex],
+                            figureLabels.getOrElse(nextDiagramIndex) { "Fig. ${nextDiagramIndex + 1} — $cleanTitle" }
+                        )
+                        nextDiagramIndex++
+                        drewFig1 = true
+                    } else if ((lower.startsWith("3.") || lower.contains("summary") || sectionCount == 3) &&
+                        !drewFig2 && nextDiagramIndex < diagramFiles.size
+                    ) {
+                        drawInlineDiagram(
+                            diagramFiles[nextDiagramIndex],
+                            figureLabels.getOrElse(nextDiagramIndex) { "Fig. ${nextDiagramIndex + 1} — $cleanTitle" }
+                        )
+                        nextDiagramIndex++
+                        drewFig2 = true
+                    }
+                }
+
+                drawParagraph(printable, isHeading)
+
+                // Draw Fig. 1 right below the "1. Core Concept" heading line if not drawn yet
+                if (isHeading && !drewFig1 && nextDiagramIndex < diagramFiles.size) {
+                    val lower = printable.lowercase(Locale.ROOT)
+                    if (lower.startsWith("1.") || lower.contains("core concept")) {
+                        drawInlineDiagram(
+                            diagramFiles[nextDiagramIndex],
+                            figureLabels.getOrElse(nextDiagramIndex) { "Fig. ${nextDiagramIndex + 1} — $cleanTitle" }
+                        )
+                        nextDiagramIndex++
+                        drewFig1 = true
+                    }
+                }
+            }
+
+            // Draw any remaining verified diagrams (e.g., Fig. 2 & Fig. 3) inline after the summary
+            while (nextDiagramIndex < diagramFiles.size) {
+                val cap = figureLabels.getOrElse(nextDiagramIndex) {
+                    "Fig. ${nextDiagramIndex + 1} — $cleanTitle Reference Diagram"
+                }
+                drawInlineDiagram(diagramFiles[nextDiagramIndex], cap)
+                nextDiagramIndex++
+                if (nextDiagramIndex == 3) drewFig3 = true
+            }
+            @Suppress("UNUSED_VARIABLE")
+            val _unusedFig3 = drewFig3
 
             drawFooter(canvas, pageNum)
             pdfDocument.finishPage(page)
@@ -2370,80 +2538,69 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             null
         } finally {
             try {
-                diagramBitmap?.recycle()
-            } catch (_: Exception) {}
-            try {
                 pdfDocument.close()
             } catch (_: Exception) {}
         }
     }
 
-    private fun dispatchStudyMediaSequentially(
+    private fun dispatchStudyPdfOnly(
         last10Digits: String,
-        diagramFile: File?,
-        pdfFile: File?
+        topicQuery: String,
+        pdfFile: File
     ) {
         val cleanDigits = normalizeLast10Digits(last10Digits)
-        if (cleanDigits.length < 10) return
+        if (cleanDigits.length < 10 || !pdfFile.exists()) return
         if (AndroidBridge.isTelephonyOrAudioCallActive(applicationContext)) return
         val jid = "91${cleanDigits}@s.whatsapp.net"
         val authority = "${packageName}.fileprovider"
 
-        // 1. Send diagram image first (if downloaded), then wait 3000ms after Accessibility clicks Send
-        if (diagramFile != null && diagramFile.exists()) {
-            try {
-                val imgUri = FileProvider.getUriForFile(this@SachuNotificationListenerService, authority, diagramFile)
-                grantUriPermission("com.whatsapp", imgUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                val clickBaseline = SachuAccessibilityService.lastWhatsAppSendClickedAt
-                SachuAccessibilityService.pendingAutoSendWhatsApp = true
-                val imgIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "image/*"
-                    setPackage("com.whatsapp")
-                    putExtra(Intent.EXTRA_STREAM, imgUri)
-                    putExtra("jid", jid)
-                    clipData = ClipData.newRawUri("", imgUri)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                startActivity(imgIntent)
+        try {
+            val pdfUri = FileProvider.getUriForFile(this@SachuNotificationListenerService, authority, pdfFile)
+            grantUriPermission("com.whatsapp", pdfUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
-                // Wait for Accessibility to click Send (up to 8s), then pause 3000ms before sending the PDF
-                val waitStart = System.currentTimeMillis()
-                while (System.currentTimeMillis() - waitStart < 8_000L) {
-                    if (SachuAccessibilityService.lastWhatsAppSendClickedAt > clickBaseline) {
-                        break
-                    }
-                    try {
-                        Thread.sleep(250L)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
+            SachuAccessibilityService.pendingAutoSendWhatsApp = true
+            mainHandler.postDelayed({
+                SachuAccessibilityService.pendingAutoSendWhatsApp = false
+            }, 12_000L)
+
+            val caption = "📄 ${topicQuery.trim().ifBlank { "Study Topic" }} — Study Notes & Diagrams"
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                setPackage("com.whatsapp")
+                putExtra(Intent.EXTRA_STREAM, pdfUri)
+                putExtra("jid", jid)
+                putExtra(Intent.EXTRA_TEXT, caption)
+                clipData = ClipData.newRawUri("", pdfUri)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+
+            try {
+                val requestCode = (System.currentTimeMillis() % 10000L).toInt()
+                val pendingIntent = PendingIntent.getActivity(
+                    this@SachuNotificationListenerService,
+                    requestCode,
+                    sendIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                if (Build.VERSION.SDK_INT >= 34) {
+                    val options = ActivityOptions.makeBasic().apply {
+                        setPendingIntentCreatorBackgroundActivityStartMode(
+                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                        )
+                    }.toBundle()
+                    pendingIntent.send(this@SachuNotificationListenerService, 0, null, null, null, null, options)
+                } else {
+                    pendingIntent.send()
                 }
+            } catch (_: Exception) {
                 try {
-                    Thread.sleep(3_000L)
-                } catch (_: InterruptedException) {}
-            } catch (_: Exception) {
-                // Continue to attempt PDF send even if diagram intent fails
-            }
-        }
-
-        // 2. Send complete A4 study PDF
-        if (pdfFile != null && pdfFile.exists()) {
-            try {
-                val pdfUri = FileProvider.getUriForFile(this@SachuNotificationListenerService, authority, pdfFile)
-                grantUriPermission("com.whatsapp", pdfUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                SachuAccessibilityService.pendingAutoSendWhatsApp = true
-                val pdfIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "application/pdf"
-                    setPackage("com.whatsapp")
-                    putExtra(Intent.EXTRA_STREAM, pdfUri)
-                    putExtra("jid", jid)
-                    clipData = ClipData.newRawUri("", pdfUri)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    startActivity(sendIntent)
+                } catch (_: Exception) {
+                    // ignore if system blocks background activity start
                 }
-                startActivity(pdfIntent)
-            } catch (_: Exception) {
-                // ignore if WhatsApp rejects intent
             }
+        } catch (_: Exception) {
+            // ignore if FileProvider/WhatsApp rejects intent
         }
     }
 
@@ -2886,32 +3043,33 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             if (isVoiceNote && attachedPhotoDataUrl == null) {
                 appendConversationHistory(historyKey, "$firstName: [Voice message]")
             }
-            appendConversationHistory(historyKey, "Me: $finalReply")
-            lastSentReply[historyKey] = finalReply
-            lastSentReply[senderLowerKey] = finalReply
-
-            try {
-                val fillInIntent = Intent()
-                val bundle = Bundle().apply {
-                    putCharSequence(remoteInput.resultKey, finalReply)
-                }
-                RemoteInput.addResultsToIntent(arrayOf(remoteInput), fillInIntent, bundle)
-                actionIntent.send(this@SachuNotificationListenerService, 0, fillInIntent)
-            } catch (_: Exception) {
-                // ignore expired/cancelled PendingIntent
-            }
-
-            // Adaptive Study Mode: fetch web diagram (DDG -> Wikimedia) + build A4 PDF + send sequentially to WhatsApp
-            if (result.isStudyMode && !isVoiceNote && attachedPhotoDataUrl == null) {
+            val isStudyPdfOnly = result.isStudyMode && !isVoiceNote && attachedPhotoDataUrl == null
+            if (isStudyPdfOnly) {
+                // [MODE:STUDY]: Send ONLY the 3-diagram illustrated A4 PDF (no text clutter, no loose images)
                 val query = result.imageQuery.ifBlank { deriveFallbackImageQuery(messageText) }
-                val diagramFile = if (query.isNotBlank()) fetchWebDiagramImage(query) else null
                 val pdfTopic = query.ifBlank { messageText.take(40) }
-                val pdfFile = buildStudyPdfDocument(pdfTopic, finalReply, diagramFile)
-                if (diagramFile != null || pdfFile != null) {
-                    try {
-                        Thread.sleep(1_200L)
-                    } catch (_: InterruptedException) {}
-                    dispatchStudyMediaSequentially(matchedNumber, diagramFile, pdfFile)
+                val diagramFiles = if (query.isNotBlank()) fetchStudyDiagrams(query, 3) else emptyList()
+                val pdfFile = buildStudyPdfDocument(pdfTopic, finalReply, diagramFiles)
+                appendConversationHistory(historyKey, "Me: [Sent illustrated Study PDF: $pdfTopic]")
+                lastSentReply[historyKey] = "Sent illustrated Study PDF: $pdfTopic"
+                lastSentReply[senderLowerKey] = "Sent illustrated Study PDF: $pdfTopic"
+                if (pdfFile != null) {
+                    dispatchStudyPdfOnly(matchedNumber, pdfTopic, pdfFile)
+                }
+            } else {
+                appendConversationHistory(historyKey, "Me: $finalReply")
+                lastSentReply[historyKey] = finalReply
+                lastSentReply[senderLowerKey] = finalReply
+
+                try {
+                    val fillInIntent = Intent()
+                    val bundle = Bundle().apply {
+                        putCharSequence(remoteInput.resultKey, finalReply)
+                    }
+                    RemoteInput.addResultsToIntent(arrayOf(remoteInput), fillInIntent, bundle)
+                    actionIntent.send(this@SachuNotificationListenerService, 0, fillInIntent)
+                } catch (_: Exception) {
+                    // ignore expired/cancelled PendingIntent
                 }
             }
         }
