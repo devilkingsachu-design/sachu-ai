@@ -2263,7 +2263,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             strokeWidth = 1f
         }
 
-        try {
+        return try {
             var pageNum = 1
             var page = pdfDocument.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
             var canvas: Canvas = page.canvas
