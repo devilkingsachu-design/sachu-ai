@@ -207,6 +207,13 @@ export interface WhatsAppWhitelistEntry {
   label?: string;
 }
 
+export interface UrgentAlertPayload {
+  sender: string;
+  phone: string;
+  text: string;
+  timestamp: number;
+}
+
 export interface StoredSettings {
   geminiKey: string;
   openRouterKey: string;
@@ -623,13 +630,18 @@ export interface AndroidBridgeAPI {
   syncGeminiApiKey?: (apiKey: string) => void;
   syncOpenRouterApiKey?: (apiKey: string) => void;
   syncApiKeys?: (openRouterKey: string, geminiKey: string) => void;
+  syncMemoryVault?: (memoriesJson: string) => void;
+  consumeLatestUrgentAlert?: () => string;
   setWhatsAppAutoReplyConfig?: (enabled: boolean, numbersJson: string) => void;
   getWhatsAppAutoReplyConfigJson?: () => string;
   openExternalUrl?: (url: string) => void;
   saveAndSharePdf?: (fileName: string, base64Data: string) => string;
   speak?: (text: string) => void;
+  speakNativeTts?: (text: string, voiceMode: string) => void;
+  stopNativeTts?: () => void;
   stopSpeaking?: () => void;
   isSpeaking?: () => boolean;
+  setMasterPowerState?: (isOn: boolean) => void;
 
   // Secret "77777" private earpiece voice-call mode
   setPrivateEarpieceCallMode?: (enabled: boolean) => void;
@@ -666,5 +678,6 @@ declare global {
     onMasterPowerChanged?: (enabled: boolean) => void;
     onStartEarpieceAiCall?: () => void;
     onEarpieceCallEnded?: () => void;
+    onSachuUrgentAlert?: (json: string) => void;
   }
 }

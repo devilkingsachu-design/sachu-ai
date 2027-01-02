@@ -315,7 +315,12 @@ class WakeWordService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP || !isMasterPowerOn(this)) {
+        if (!getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE).getBoolean("master_power_on", true)) {
+            performHardShutdown()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_STOP) {
             performHardShutdown()
             return START_NOT_STICKY
         }

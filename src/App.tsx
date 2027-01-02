@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUp,
   Camera,
   Download,
@@ -114,6 +115,7 @@ import {
   saveSessionEntities,
 } from './services/sessionMemory';
 import { executeRoutineMacro } from './services/routines';
+import { syncMemoryVaultToNative } from './services/memoryVault';
 import { buildOfflineCatchUpBriefing } from './services/reminders';
 import { ScreenWakeLockManager } from './audio/wakeLock';
 import type {
@@ -133,6 +135,7 @@ import type {
   SelectedUnreadTarget,
   StoredSettings,
   TrainCardItem,
+  UrgentAlertPayload,
   UserHonorific,
   VisionScanMode,
   VoiceLanguage,
@@ -218,6 +221,7 @@ export default function App() {
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const pendingConfirmationRef = useRef<PendingConfirmation | null>(null);
   const [pendingMessageApproval, setPendingMessageApproval] = useState<PendingMessageApproval | null>(null);
+  const [urgentAlert, setUrgentAlert] = useState<UrgentAlertPayload | null>(null);
   const [expandedUnreadApp, setExpandedUnreadApp] = useState<Record<string, string | null>>({});
   const [selectedUnreadTarget, setSelectedUnreadTarget] = useState<SelectedUnreadTarget | null>(null);
   const selectedUnreadTargetRef = useRef<SelectedUnreadTarget | null>(null);
@@ -294,7 +298,32 @@ export default function App() {
   useEffect(() => {
     masterPowerRef.current = masterPowerOn;
     sceneControllerRef.current?.setMasterPower(masterPowerOn);
+    try {
+      window.AndroidBridge?.setMasterPowerState?.(masterPowerOn);
+    } catch {
+      // ignore outside APK
+    }
     if (!masterPowerOn) {
+      try {
+        window.AndroidBridge?.stopNativeTts?.();
+      } catch {
+        // ignore outside APK
+      }
+      try {
+        document.querySelectorAll('audio').forEach((audio) => {
+          audio.pause();
+          audio.currentTime = 0;
+        });
+      } catch {
+        // ignore
+      }
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+      }
       if (liveCallTimerRef.current) {
         window.clearTimeout(liveCallTimerRef.current);
         liveCallTimerRef.current = null;
@@ -345,6 +374,7 @@ export default function App() {
         (settings.openRouterKey || '').trim(),
         (settings.geminiKey || import.meta.env?.VITE_GEMINI_API_KEY || '').trim()
       );
+      syncMemoryVaultToNative();
     } catch {
       // ignore outside APK
     }
@@ -799,11 +829,54 @@ export default function App() {
       }
     };
 
+    const parseAndShowUrgentAlert = (rawJson?: string | null) => {
+      const raw = (rawJson ?? '').trim();
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw) as Partial<UrgentAlertPayload>;
+        if (parsed && (parsed.sender || parsed.text)) {
+          setUrgentAlert({
+            sender: (parsed.sender || 'Unknown sender').trim(),
+            phone: (parsed.phone || '').trim(),
+            text: (parsed.text || '').trim(),
+            timestamp: typeof parsed.timestamp === 'number' ? parsed.timestamp : Date.now(),
+          });
+        }
+      } catch {
+        // ignore malformed alert json
+      }
+    };
+
+    const consumePendingUrgentAlert = () => {
+      try {
+        const raw = window.AndroidBridge?.consumeLatestUrgentAlert?.();
+        if (raw) parseAndShowUrgentAlert(raw);
+      } catch {
+        // ignore outside APK
+      }
+    };
+
+    window.onSachuUrgentAlert = (json) => {
+      parseAndShowUrgentAlert(json);
+    };
+
+    consumePendingUrgentAlert();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        consumePendingUrgentAlert();
+      }
+    };
+    window.addEventListener('focus', consumePendingUrgentAlert);
+    document.addEventListener('visibilitychange', handleVisibility);
+
     return () => {
       delete window.onWakeTriggered;
       delete window.onDeviceUnlocked;
       delete window.onDeviceLockBlocked;
       delete window.onMasterPowerChanged;
+      delete window.onSachuUrgentAlert;
+      window.removeEventListener('focus', consumePendingUrgentAlert);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [isWallpaperMode, showNotice]);
 
@@ -3288,7 +3361,10 @@ export default function App() {
       // ignore
     }
     try {
-      window.AndroidBridge?.setMasterPower?.(nextPower);
+      window.AndroidBridge?.setMasterPowerState?.(nextPower);
+      if (!nextPower) {
+        window.AndroidBridge?.stopNativeTts?.();
+      }
     } catch {
       // ignore
     }
@@ -3302,6 +3378,21 @@ export default function App() {
     const engine = voiceEngineRef.current;
     engine?.stopListening();
     engine?.stopSpeaking();
+    try {
+      document.querySelectorAll('audio').forEach((audio) => {
+        audio.pause();
+        audio.currentTime = 0;
+      });
+    } catch {
+      // ignore
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
     wakeWordRef.current?.stop();
     void wakeLockRef.current?.disable();
     setAttachMenuOpen(false);
@@ -3508,6 +3599,8 @@ export default function App() {
         fontFamily: "'Outfit', system-ui, -apple-system, sans-serif",
       }}
     >
+      {/* Reusable TTS audio player for ElevenLabs Tanglish (Rajan) playback */}
+      <audio id="sachu-tts-player" preload="auto" playsInline className="hidden" />
       {/* Unified full-screen starfield + 3D Harmonic Particle Core canvas (shaders untouched; routine glow applied via CSS layer only) */}
       <div
         ref={canvasHostRef}
@@ -3577,46 +3670,6 @@ export default function App() {
         </div>
 
         <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {/* Compact EN | Tanglish (Rajan) header toggle pill */}
-          <div
-            role="group"
-            aria-label="Voice language toggle"
-            className="flex h-9 items-center rounded-full border border-white/12 bg-[#0B0F16]/80 p-0.5 backdrop-blur-md"
-          >
-            {(['en', 'ta'] as VoiceLanguage[]).map((lang) => {
-              const active = settings.voiceLanguage === lang;
-              return (
-                <button
-                  key={lang}
-                  type="button"
-                  disabled={!masterPowerOn}
-                  aria-pressed={active}
-                  onClick={() => {
-                    if (active) return;
-                    handleUpdateSettings({ voiceLanguage: lang });
-                    showNotice(
-                      lang === 'ta'
-                        ? 'Tanglish (Rajan) voice active.'
-                        : 'English (EN) voice active.'
-                    );
-                  }}
-                  title={
-                    lang === 'ta'
-                      ? 'Natural Chennai Tanglish (Rajan voice)'
-                      : 'English voice (Sir / Ma\'am)'
-                  }
-                  className={`cursor-pointer whitespace-nowrap rounded-full px-2 py-1 text-[10px] font-semibold tracking-[0.04em] transition-colors disabled:cursor-not-allowed disabled:opacity-40 sm:px-2.5 sm:text-[11px] ${
-                    active
-                      ? 'bg-cyan-400 text-black shadow-[0_0_12px_rgba(34,211,238,0.45)]'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  {lang === 'en' ? 'EN' : 'Tanglish (Rajan)'}
-                </button>
-              );
-            })}
-          </div>
-
           {/* Compact 1-tap WhatsApp Auto-Reply status pill */}
           <button
             type="button"
@@ -4229,6 +4282,69 @@ export default function App() {
               </div>
             )}
 
+            {/* Proactive Priority Emergency Alert Card */}
+            {urgentAlert && (
+              <div
+                role="alert"
+                aria-label="Priority Emergency Alert"
+                className="pointer-events-auto rounded-2xl border-2 border-rose-500/80 bg-gradient-to-br from-[#2a090d]/95 via-[#1c0c08]/95 to-[#120709]/95 p-4 shadow-[0_14px_42px_rgba(0,0,0,0.92),0_0_28px_rgba(244,63,94,0.38)] backdrop-blur-md"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+                    <span className="text-[11px] font-bold tracking-[0.2em] text-rose-200 uppercase">
+                      PRIORITY EMERGENCY ALERT
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setUrgentAlert(null)}
+                    aria-label="Dismiss emergency alert"
+                    className="cursor-pointer rounded-md p-0.5 text-rose-200/80 hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+                <p className="mt-2 text-xs font-semibold text-amber-200">
+                  From: <span className="text-white">{urgentAlert.sender}</span>
+                  {urgentAlert.phone ? (
+                    <span className="ml-1.5 font-mono text-[11px] text-rose-200/80">
+                      ({urgentAlert.phone})
+                    </span>
+                  ) : null}
+                </p>
+                <p className="mt-1.5 rounded-xl border border-rose-400/25 bg-black/45 px-3 py-2 text-xs leading-relaxed text-rose-50">
+                  {urgentAlert.text}
+                </p>
+                <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setUrgentAlert(null)}
+                    className="h-9 cursor-pointer rounded-xl border border-white/15 bg-white/5 px-3.5 text-[11px] font-medium text-slate-200 hover:bg-white/10"
+                  >
+                    Dismiss
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = urgentAlert.phone || urgentAlert.sender;
+                      try {
+                        window.AndroidBridge?.callContact?.(target);
+                      } catch {
+                        // ignore outside APK
+                      }
+                      showNotice(`Calling ${urgentAlert.sender}…`);
+                      setUrgentAlert(null);
+                    }}
+                    className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-xl bg-gradient-to-r from-rose-500 to-amber-500 px-4 text-[11px] font-bold tracking-[0.12em] text-black uppercase shadow-[0_0_18px_rgba(244,63,94,0.4)] hover:brightness-110"
+                  >
+                    <PhoneCall className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>1-Tap Call Back</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Mandatory "Grant & Send" Holographic Approval Card for ALL outgoing messages */}
             {selectedUnreadTarget && !pendingMessageApproval && (
               <div className="pointer-events-auto flex items-center justify-between gap-3 rounded-xl border border-cyan-300/45 bg-[#07131A]/92 px-3.5 py-2 text-xs shadow-[0_8px_24px_rgba(0,0,0,0.65),0_0_16px_rgba(34,211,238,0.16)] backdrop-blur-md">
@@ -4566,6 +4682,37 @@ export default function App() {
                 disabled={!masterPowerOn || sending}
                 className="h-10 min-w-0 flex-1 bg-transparent px-1 text-sm text-white placeholder:text-slate-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
               />
+
+              <button
+                type="button"
+                disabled={!masterPowerOn}
+                onClick={() => {
+                  const nextLang: VoiceLanguage = settings.voiceLanguage === 'ta' ? 'en' : 'ta';
+                  handleUpdateSettings({ voiceLanguage: nextLang });
+                  showNotice(
+                    nextLang === 'ta'
+                      ? 'Tanglish (Rajan) voice active.'
+                      : 'English (Villain) voice active.'
+                  );
+                }}
+                aria-label={
+                  settings.voiceLanguage === 'ta'
+                    ? 'Switch voice to English (Villain)'
+                    : 'Switch voice to Tanglish (Rajan)'
+                }
+                title={
+                  settings.voiceLanguage === 'ta'
+                    ? 'Voice: Tanglish (Rajan) — tap to switch to English (Villain)'
+                    : 'Voice: English (Villain) — tap to switch to Tanglish (Rajan)'
+                }
+                className={`flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full border text-[10px] font-bold tracking-[0.04em] transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
+                  settings.voiceLanguage === 'ta'
+                    ? 'border-cyan-300/70 bg-cyan-400/20 text-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.3)]'
+                    : 'border-white/12 bg-white/[0.06] text-slate-300 hover:border-white/25 hover:text-white'
+                }`}
+              >
+                {settings.voiceLanguage === 'ta' ? 'TA' : 'EN'}
+              </button>
 
               <button
                 type="button"

@@ -74,6 +74,8 @@ export class SachuVoiceEngine {
   private speakBins: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(128));
   private speakAbortController: AbortController | null = null;
   private speakRunId = 0;
+  private activeAudioEl: HTMLAudioElement | null = null;
+  private activeBlobUrl: string | null = null;
 
   private elevenLabsApiKey = '';
   private honorific: UserHonorific = getStoredHonorific();
@@ -418,6 +420,25 @@ export class SachuVoiceEngine {
 
   private cleanupSpeakAudio(): void {
     this.usingElevenLabsAudio = false;
+    if (this.activeAudioEl) {
+      try {
+        this.activeAudioEl.onended = null;
+        this.activeAudioEl.onerror = null;
+        this.activeAudioEl.pause();
+        this.activeAudioEl.currentTime = 0;
+      } catch {
+        // ignore audio pause race
+      }
+      this.activeAudioEl = null;
+    }
+    if (this.activeBlobUrl) {
+      try {
+        URL.revokeObjectURL(this.activeBlobUrl);
+      } catch {
+        // ignore revoke error
+      }
+      this.activeBlobUrl = null;
+    }
     if (this.speakSource) {
       try {
         this.speakSource.onended = null;
@@ -446,6 +467,35 @@ export class SachuVoiceEngine {
     }
   }
 
+  private getOrCreateAudioPlayer(): HTMLAudioElement | null {
+    if (typeof document === 'undefined') return null;
+    let el = document.getElementById('sachu-tts-player') as HTMLAudioElement | null;
+    if (!el) {
+      el = document.createElement('audio');
+      el.id = 'sachu-tts-player';
+      el.preload = 'auto';
+      el.className = 'hidden';
+      el.setAttribute('playsinline', 'true');
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  private sanitizeSpeechText(text: string): string {
+    return text
+      .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*?<\/SACHU_ANIMATION>/gi, ' An interactive animation is displayed on your screen. ')
+      .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*$/gi, ' An interactive animation is displayed on your screen. ')
+      .replace(/<\/?EXAM_PAGE\b[^>]*>/gi, ' ')
+      .replace(/```mermaid[\s\S]*?```/gi, ' A visual flowchart is displayed on your screen. ')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/`[^`]*`/g, ' ')
+      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE00}-\u{FE0F}\u{200D}]/gu, '')
+      .replace(/\|/g, ' ')
+      .replace(/[*_`#>~[\]]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   private canUseNetwork(): boolean {
     if (typeof navigator !== 'undefined' && navigator.onLine === true) return true;
     try {
@@ -463,49 +513,67 @@ export class SachuVoiceEngine {
     const apiKey = this.elevenLabsApiKey.trim();
     if (!apiKey || !this.canUseNetwork()) return false;
 
-    const voiceId = this.activeVoiceId || getActiveVoiceId(this.honorific, this.voiceLanguage);
+    const isRajanMode = this.voiceLanguage === 'ta';
+    const voiceCandidates = isRajanMode
+      ? ['TX3LPaxmHKxFdv7VOQHJ', 'pNInz6obpgDQGcFmaJgB']
+      : [this.activeVoiceId || getActiveVoiceId(this.honorific, this.voiceLanguage)];
+    const modelCandidates = isRajanMode ? ['eleven_multilingual_v2'] : ELEVENLABS_MODELS;
+
     const controller = new AbortController();
     this.speakAbortController = controller;
+    const timeoutId = window.setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {
+        // ignore
+      }
+    }, 9000);
 
     let audioBytes: ArrayBuffer | null = null;
 
-    for (const modelId of ELEVENLABS_MODELS) {
-      if (runId !== this.speakRunId || this.muted) return true;
-      try {
-        const res = await fetch(
-          `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
-          {
-            method: 'POST',
-            headers: {
-              'xi-api-key': apiKey,
-              Accept: 'audio/mpeg',
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              text: cleaned,
-              model_id: modelId,
-              voice_settings: {
-                stability: 0.45,
-                similarity_boost: 0.8,
-              },
-            }),
-            signal: controller.signal,
-          }
-        );
+    try {
+      outer: for (const voiceId of voiceCandidates) {
+        for (const modelId of modelCandidates) {
+          if (runId !== this.speakRunId || this.muted) return true;
+          try {
+            const res = await fetch(
+              `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+              {
+                method: 'POST',
+                headers: {
+                  'xi-api-key': apiKey,
+                  Accept: 'audio/mpeg',
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  text: cleaned,
+                  model_id: modelId,
+                  voice_settings: {
+                    stability: 0.45,
+                    similarity_boost: 0.8,
+                  },
+                }),
+                signal: controller.signal,
+              }
+            );
 
-        if (res.ok) {
-          audioBytes = await res.arrayBuffer();
-          break;
-        }
-        // Auth/quota errors won't succeed on fallback model
-        if (res.status === 401 || res.status === 402 || res.status === 429) {
-          break;
-        }
-      } catch {
-        if (controller.signal.aborted || runId !== this.speakRunId) {
-          return true;
+            if (res.ok) {
+              audioBytes = await res.arrayBuffer();
+              break outer;
+            }
+            // Auth/quota errors won't succeed on fallback voice/model
+            if (res.status === 401 || res.status === 402 || res.status === 429) {
+              break outer;
+            }
+          } catch {
+            if (controller.signal.aborted || runId !== this.speakRunId) {
+              return false;
+            }
+          }
         }
       }
+    } finally {
+      window.clearTimeout(timeoutId);
     }
 
     if (this.speakAbortController === controller) {
@@ -514,6 +582,48 @@ export class SachuVoiceEngine {
 
     if (runId !== this.speakRunId || this.muted) return true;
     if (!audioBytes || audioBytes.byteLength === 0) return false;
+
+    // For Tanglish (Rajan), play directly via reusable <audio id="sachu-tts-player"> element
+    if (isRajanMode) {
+      const audioEl = this.getOrCreateAudioPlayer();
+      if (audioEl) {
+        try {
+          const blob = new Blob([audioBytes], { type: 'audio/mpeg' });
+          const objectUrl = URL.createObjectURL(blob);
+          this.activeBlobUrl = objectUrl;
+          this.activeAudioEl = audioEl;
+          this.usingElevenLabsAudio = false;
+          this.isSpeaking = true;
+          this.speakStartMs = performance.now();
+          this.speakWordPulse = 0.85;
+
+          audioEl.pause();
+          audioEl.currentTime = 0;
+          audioEl.src = objectUrl;
+
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (runId !== this.speakRunId) return;
+            this.isSpeaking = false;
+            this.speakWordPulse = 0;
+            this.cleanupSpeakAudio();
+            callbacks.onEnd?.();
+          };
+
+          audioEl.onended = finish;
+          audioEl.onerror = finish;
+
+          callbacks.onStart?.();
+          await audioEl.play();
+          return true;
+        } catch {
+          this.cleanupSpeakAudio();
+          return false;
+        }
+      }
+    }
 
     try {
       const AudioCtx =
@@ -571,15 +681,27 @@ export class SachuVoiceEngine {
     cleaned: string,
     callbacks: { onStart?: () => void; onEnd?: () => void }
   ): void {
+    const isRajanMode = this.voiceLanguage === 'ta';
+    const hasNativeSpeakTts =
+      typeof window.AndroidBridge?.speakNativeTts === 'function' ||
+      typeof window.AndroidBridge?.speak === 'function';
+
     // Prefer native Android TextToSpeech inside the compiled APK
-    if (typeof window.AndroidBridge?.speak === 'function') {
+    if (hasNativeSpeakTts) {
       this.usingElevenLabsAudio = false;
       this.isSpeaking = true;
       this.speakStartMs = performance.now();
       this.speakWordPulse = 0.8;
       callbacks.onStart?.();
       try {
-        window.AndroidBridge.speak(cleaned);
+        if (typeof window.AndroidBridge?.speakNativeTts === 'function') {
+          window.AndroidBridge.speakNativeTts(
+            cleaned,
+            isRajanMode ? 'rajan' : this.honorific === "ma'am" ? 'female' : 'villain'
+          );
+        } else {
+          window.AndroidBridge?.speak?.(cleaned);
+        }
       } catch {
         this.isSpeaking = false;
         this.speakWordPulse = 0;
@@ -629,17 +751,26 @@ export class SachuVoiceEngine {
       return;
     }
 
-    const isFemale = this.honorific === "ma'am";
+    const isFemale = !isRajanMode && this.honorific === "ma'am";
     const utterance = new SpeechSynthesisUtterance(cleaned);
-    utterance.rate = isFemale ? 1.0 : 0.92;
-    utterance.pitch = isFemale ? 1.08 : 0.72;
+    utterance.rate = isRajanMode ? 0.96 : isFemale ? 1.0 : 0.92;
+    utterance.pitch = isRajanMode ? 0.85 : isFemale ? 1.08 : 0.72;
     utterance.volume = 1.0;
 
-    const isTamilScript = this.voiceLanguage === 'ta' || /[\u0B80-\u0BFF]/.test(cleaned);
     const voices = window.speechSynthesis.getVoices();
-    const preferred = isTamilScript
-      ? voices.find((v) => v.lang.toLowerCase().startsWith('ta-in')) ||
-        voices.find((v) => v.lang.toLowerCase().startsWith('ta'))
+    const preferred = isRajanMode
+      ? voices.find((v) => {
+          const lower = v.name.toLowerCase();
+          return (
+            v.lang.toLowerCase().startsWith('en-in') &&
+            !lower.includes('female') &&
+            !lower.includes('woman') &&
+            /end|ene|\bmale\b|\bman\b/.test(lower)
+          );
+        }) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('en-in')) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('ta-in')) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('en'))
       : isFemale
         ? voices.find((v) =>
             /en-in-x-ena|en-in-x-enc|en-gb-x-gba|en-gb-x-gbc|en-us-x-iog|en-us-x-sfg|Google UK English Female|Samantha|Victoria|Karen|Moira|Zira|Aria|Jenny|female|woman/i.test(
@@ -663,8 +794,8 @@ export class SachuVoiceEngine {
     if (preferred) {
       utterance.voice = preferred;
       utterance.lang = preferred.lang;
-    } else if (isTamilScript) {
-      utterance.lang = 'ta-IN';
+    } else if (isRajanMode) {
+      utterance.lang = 'en-IN';
     }
 
     utterance.onstart = () => {
@@ -702,16 +833,7 @@ export class SachuVoiceEngine {
 
     this.stopSpeaking();
 
-    const cleaned = text
-      .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*?<\/SACHU_ANIMATION>/gi, ' An interactive animation is displayed on your screen. ')
-      .replace(/<SACHU_ANIMATION\b[^>]*>[\s\S]*$/gi, ' An interactive animation is displayed on your screen. ')
-      .replace(/<\/?EXAM_PAGE\b[^>]*>/gi, ' ')
-      .replace(/```mermaid[\s\S]*?```/gi, ' A visual flowchart is displayed on your screen. ')
-      .replace(/```[\s\S]*?```/g, ' ')
-      .replace(/\|/g, ' ')
-      .replace(/[*_`#>\[\]]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const cleaned = this.sanitizeSpeechText(text);
     if (!cleaned) {
       callbacks.onEnd?.();
       return;
@@ -744,12 +866,24 @@ export class SachuVoiceEngine {
       this.speakAbortController = null;
     }
     this.cleanupSpeakAudio();
+    if (typeof document !== 'undefined') {
+      try {
+        const el = document.getElementById('sachu-tts-player') as HTMLAudioElement | null;
+        if (el) {
+          el.pause();
+          el.currentTime = 0;
+        }
+      } catch {
+        // ignore
+      }
+    }
     if (this.nativeTtsPollTimer !== null) {
       window.clearInterval(this.nativeTtsPollTimer);
       this.nativeTtsPollTimer = null;
     }
     if (typeof window !== 'undefined') {
       try {
+        window.AndroidBridge?.stopNativeTts?.();
         window.AndroidBridge?.stopSpeaking?.();
       } catch {
         // ignore native stop race

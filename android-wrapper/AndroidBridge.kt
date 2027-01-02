@@ -110,6 +110,8 @@ class AndroidBridge(
         const val KEY_USER_HONORIFIC = "user_honorific"
         const val KEY_VOICE_LANGUAGE = "voice_language"
         const val KEY_OPENROUTER_API_KEY = "openrouter_api_key"
+        const val KEY_MEMORY_VAULT_JSON = "memory_vault_json"
+        const val KEY_LATEST_URGENT_ALERT_JSON = "latest_urgent_alert_json"
         const val KEY_WHATSAPP_AUTO_REPLY_ENABLED = "whatsapp_auto_reply_enabled"
         const val KEY_WHATSAPP_AUTO_REPLY_WHITELIST_JSON = "whatsapp_auto_reply_whitelist_json"
         const val CALL_EVENT_DEBOUNCE_MS = 10_000L
@@ -1703,6 +1705,10 @@ class AndroidBridge(
     @Volatile
     private var isTtsReady = false
     @Volatile
+    private var pendingSpeech: String? = null
+    @Volatile
+    private var pendingSpeechVoiceMode: String = ""
+    @Volatile
     private var cachedMaleVoice: Voice? = null
     @Volatile
     private var cachedFemaleVoice: Voice? = null
@@ -1772,11 +1778,14 @@ class AndroidBridge(
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            isTtsReady = true
             tts?.apply {
                 setAudioAttributes(buildTtsAudioAttributes())
                 cacheOfflineEnglishVoices(this)
-                applyHonorificVoiceSettings(this)
+                if (isTamilTanglishMode(context) || pendingSpeechVoiceMode.equals("rajan", ignoreCase = true)) {
+                    applyRajanIndianMaleVoice(this)
+                } else {
+                    applyHonorificVoiceSettings(this)
+                }
                 setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         if (utteranceId != UTTERANCE_WA_VOICE_NOTE) {
@@ -1863,6 +1872,28 @@ class AndroidBridge(
                     }
                 })
             }
+            isTtsReady = true
+            val queuedDirect = pendingSpeech
+            val queuedMode = pendingSpeechVoiceMode
+            pendingSpeech = null
+            pendingSpeechVoiceMode = ""
+            if (!queuedDirect.isNullOrBlank() && isMasterPowerOn(context)) {
+                val engine = tts
+                if (engine != null) {
+                    try {
+                        if (queuedMode.equals("rajan", ignoreCase = true) || isTamilTanglishMode(context)) {
+                            applyRajanIndianMaleVoice(engine)
+                        } else {
+                            applyHonorificVoiceSettings(engine)
+                        }
+                        ttsSpeaking = true
+                        engine.speak(queuedDirect, TextToSpeech.QUEUE_FLUSH, null, "sachu_${System.currentTimeMillis()}")
+                    } catch (e: Exception) {
+                        ttsSpeaking = false
+                        Log.e("SachuTTS", "Failed to flush pendingSpeech: ${e.message}")
+                    }
+                }
+            }
             val waText = pendingWaVoiceQueuedText
             val waFile = pendingWaVoiceFile
             val waJid = pendingWaVoiceJid.orEmpty()
@@ -1935,9 +1966,34 @@ class AndroidBridge(
         }
     }
 
+    private fun applyRajanIndianMaleVoice(engine: TextToSpeech) {
+        try {
+            engine.language = Locale("en", "IN")
+            val voices = engine.voices.orEmpty()
+            val indianVoices = voices.filter { v ->
+                v.locale?.country.equals("IN", ignoreCase = true)
+            }
+            val preferredMale = indianVoices.firstOrNull { v ->
+                val lower = v.name.lowercase(Locale.ROOT)
+                !lower.contains("female") && !lower.contains("woman") &&
+                    (lower.contains("end") || lower.contains("ene") || lower.contains("male"))
+            } ?: indianVoices.firstOrNull { v ->
+                val lower = v.name.lowercase(Locale.ROOT)
+                !lower.contains("female") && !lower.contains("woman")
+            } ?: indianVoices.firstOrNull()
+            if (preferredMale != null) {
+                engine.voice = preferredMale
+            }
+        } catch (e: Exception) {
+            Log.w("SachuTTS", "Failed to apply Rajan en-IN male voice: ${e.message}")
+        }
+        engine.setPitch(0.85f)
+        engine.setSpeechRate(0.96f)
+    }
+
     private fun applyHonorificVoiceSettings(engine: TextToSpeech) {
         if (isTamilTanglishMode(context)) {
-            applyOfflineTamilMaleVoice(engine)
+            applyRajanIndianMaleVoice(engine)
             return
         }
         val isFemale = currentHonorific == "Ma'am" || isFemaleHonorific()
@@ -2055,6 +2111,23 @@ class AndroidBridge(
             .putString(KEY_OPENROUTER_API_KEY, openRouterKey.trim())
             .putString(SachuNotificationListenerService.KEY_GEMINI_API_KEY, geminiKey.trim())
             .commit()
+    }
+
+    @JavascriptInterface
+    fun syncMemoryVault(memoriesJson: String) {
+        val cleanJson = memoriesJson.trim().ifEmpty { "[]" }
+        prefs.edit()
+            .putString(KEY_MEMORY_VAULT_JSON, cleanJson)
+            .commit()
+    }
+
+    @JavascriptInterface
+    fun consumeLatestUrgentAlert(): String {
+        val raw = prefs.getString(KEY_LATEST_URGENT_ALERT_JSON, "").orEmpty().trim()
+        if (raw.isNotEmpty()) {
+            prefs.edit().remove(KEY_LATEST_URGENT_ALERT_JSON).commit()
+        }
+        return raw
     }
 
     @JavascriptInterface
@@ -2447,6 +2520,50 @@ class AndroidBridge(
     @JavascriptInterface
     fun speak(text: String) {
         speakTextInternal(text, maxVolume = false)
+    }
+
+    @JavascriptInterface
+    fun speakNativeTts(text: String, voiceMode: String) {
+        if (!isMasterPowerOn(context)) return
+        val cleanText = text
+            .replace(Regex("<SACHU_ANIMATION\\b[^>]*>[\\s\\S]*?</SACHU_ANIMATION>", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("```[\\s\\S]*?```"), " ")
+            .replace(Regex("[*_`#>~\\[\\]|]"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleanText.isEmpty()) return
+        val mode = voiceMode.trim().lowercase(Locale.ROOT)
+        mainHandler.post {
+            if (!isMasterPowerOn(context)) return@post
+            if (!isTtsReady || tts == null || waVoiceSynthesizing) {
+                pendingSpeech = cleanText
+                pendingSpeechVoiceMode = mode
+                if (!isTtsReady || tts == null) {
+                    initTtsOnce()
+                }
+                return@post
+            }
+            try {
+                val engine = tts ?: return@post
+                if (mode == "rajan" || isTamilTanglishMode(context)) {
+                    applyRajanIndianMaleVoice(engine)
+                } else {
+                    applyHonorificVoiceSettings(engine)
+                }
+                ttsSpeaking = true
+                engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, "sachu_${System.currentTimeMillis()}")
+            } catch (e: Exception) {
+                ttsSpeaking = false
+                Log.e("SachuTTS", "speakNativeTts error: ${e.message}")
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun stopNativeTts() {
+        pendingSpeech = null
+        pendingSpeechVoiceMode = ""
+        stopSpeaking()
     }
 
     @JavascriptInterface
@@ -3862,6 +3979,11 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    fun setMasterPowerState(isOn: Boolean) {
+        setMasterPower(isOn)
+    }
+
+    @JavascriptInterface
     fun setMasterPower(enabled: Boolean): Boolean {
         prefs.edit().putBoolean(KEY_MASTER_POWER_ON, enabled).commit()
         if (!enabled) {
@@ -3876,7 +3998,7 @@ class AndroidBridge(
             }
             awaitingOrderVoiceConfirmation = false
             FloatingHologramService.hide(context)
-            stopSpeaking()
+            stopNativeTts()
             WakeWordService.hardShutdown(context)
             return false
         }

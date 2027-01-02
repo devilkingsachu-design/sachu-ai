@@ -41,6 +41,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.IOException
 
@@ -64,6 +65,28 @@ class MainActivity : Activity() {
     private var unlockReceiverRegistered = false
     private val batteryStatusReceiver = BatteryStatusReceiver()
     private var batteryStatusReceiverRegistered = false
+    private var urgentAlertReceiverRegistered = false
+
+    private val urgentAlertReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_URGENT_ALERT) return
+            val json = intent.getStringExtra("alert_json")
+                ?: context?.getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE)
+                    ?.getString(AndroidBridge.KEY_LATEST_URGENT_ALERT_JSON, "")
+                .orEmpty()
+                .trim()
+            if (json.isEmpty()) return
+            if (this@MainActivity::webView.isInitialized && webPageLoaded) {
+                val quoted = JSONObject.quote(json)
+                runOnUiThread {
+                    webView.evaluateJavascript(
+                        "window.onSachuUrgentAlert && window.onSachuUrgentAlert($quoted);",
+                        null
+                    )
+                }
+            }
+        }
+    }
 
     private val userPresentReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -105,6 +128,7 @@ class MainActivity : Activity() {
         private const val REQ_PERMISSIONS = 1001
         private const val REQ_FILE_CHOOSER = 1002
         const val REQ_CALL_REDIRECTION_ROLE = 1003
+        const val ACTION_URGENT_ALERT = "com.sachu.assistant.URGENT_ALERT"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -118,6 +142,7 @@ class MainActivity : Activity() {
 
         requestCorePermissions()
         registerUnlockReceiver()
+        registerUrgentAlertReceiver()
         BatteryStatusReceiver.warmUpTts(this)
         registerBatteryStatusReceiver()
         captureWakeIntent(intent)
@@ -569,6 +594,22 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun registerUrgentAlertReceiver() {
+        if (urgentAlertReceiverRegistered) return
+        try {
+            val filter = IntentFilter(ACTION_URGENT_ALERT)
+            ContextCompat.registerReceiver(
+                this,
+                urgentAlertReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            urgentAlertReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register URGENT_ALERT receiver: ${e.message}")
+        }
+    }
+
     private fun loadAppEntryPoint() {
         errorLog.clear()
         errorOverlay.visibility = View.GONE
@@ -930,6 +971,14 @@ class MainActivity : Activity() {
                 // ignore
             }
             batteryStatusReceiverRegistered = false
+        }
+        if (urgentAlertReceiverRegistered) {
+            try {
+                unregisterReceiver(urgentAlertReceiver)
+            } catch (_: Exception) {
+                // ignore
+            }
+            urgentAlertReceiverRegistered = false
         }
         if (!WakeWordService.isRunning) {
             BatteryStatusReceiver.releaseTts()

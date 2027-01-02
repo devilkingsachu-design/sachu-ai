@@ -1868,7 +1868,7 @@ export async function routeAutonomousCommand(
       addMemoryFact(memoryCmd.fact);
       return {
         handled: true,
-        reply: buildMemoryLoggedReply(honorific),
+        reply: buildMemoryLoggedReply(honorific, memoryCmd.fact),
       };
     }
     if (memoryCmd.kind === 'recall') {

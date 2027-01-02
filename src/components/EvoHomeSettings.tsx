@@ -1,7 +1,10 @@
 import { useState } from 'react';
 import {
   ArrowLeft,
+  Brain,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   Headphones,
@@ -16,6 +19,12 @@ import {
 } from 'lucide-react';
 import { BRANDING, GEMINI_MODELS, getActiveVoiceId } from '../config/branding';
 import { normalizePhoneKey, validateApiKey } from '../services/aiClient';
+import {
+  addMemoryFact,
+  deleteMemoryById,
+  loadMemoryVault,
+  type MemoryVaultEntry,
+} from '../services/memoryVault';
 import type {
   AIProvider,
   GeminiModelId,
@@ -54,11 +63,32 @@ export function EvoHomeSettings({
   const [waNumberInput, setWaNumberInput] = useState('');
   const [waLabelInput, setWaLabelInput] = useState('');
   const [waBulkInput, setWaBulkInput] = useState('');
+  const [memoryVaultOpen, setMemoryVaultOpen] = useState(false);
+  const [memoryInput, setMemoryInput] = useState('');
+  const [memoryItems, setMemoryItems] = useState<MemoryVaultEntry[]>(() => loadMemoryVault());
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     message: string;
     savedInPreview?: boolean;
   } | null>(null);
+
+  const handleAddMemoryItem = () => {
+    const clean = memoryInput.trim();
+    if (clean.length < 2) {
+      onNotice('Enter a fact or note to save.');
+      return;
+    }
+    addMemoryFact(clean);
+    setMemoryItems(loadMemoryVault());
+    setMemoryInput('');
+    onNotice(`Saved to Memory Vault 🧠: ${clean}`);
+  };
+
+  const handleDeleteMemoryItem = (id: string) => {
+    const next = deleteMemoryById(id);
+    setMemoryItems(next);
+    onNotice('Memory deleted and synced.');
+  };
 
   const handleAddSingleWhitelistNumber = () => {
     const rawNum = waNumberInput.trim();
@@ -619,14 +649,14 @@ export function EvoHomeSettings({
                             : 'text-slate-300 hover:text-white'
                         }`}
                       >
-                        {lang === 'en' ? 'EN' : 'Tanglish (Rajan)'}
+                        {lang === 'en' ? 'English (Villain)' : 'Tanglish (Rajan)'}
                       </button>
                     );
                   })}
                 </div>
               </div>
               <p className="mt-1.5 text-xs text-slate-400">
-                Choose how {BRANDING.ASSISTANT_FULL_NAME} addresses you and switch between crisp English or natural Chennai Tanglish (Rajan). Incoming call rejection always stays strictly in English.
+                Choose how {BRANDING.ASSISTANT_FULL_NAME} addresses you and switch between English (Villain) or natural Chennai Tanglish (Rajan). Incoming call rejection always stays strictly in English.
               </p>
               <div className="mt-3.5 grid grid-cols-2 gap-3">
                 {(['sir', "ma'am"] as UserHonorific[]).map((option) => {
@@ -1045,6 +1075,90 @@ export function EvoHomeSettings({
               <p className="mt-2 text-[10px] leading-relaxed text-slate-500">
                 Sets Sachu AI as your Call Redirecting App on Android 10–15. Accessibility dialer-screen backup is also active.
               </p>
+            </section>
+
+            {/* h) LONG-TERM MEMORY VAULT (COLLAPSIBLE) */}
+            <section className="rounded-2xl border border-cyan-400/25 bg-[#0E1218] p-5">
+              <button
+                type="button"
+                onClick={() => {
+                  if (!memoryVaultOpen) {
+                    setMemoryItems(loadMemoryVault());
+                  }
+                  setMemoryVaultOpen((v) => !v);
+                }}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
+              >
+                <span className="flex items-center gap-2 text-xs font-semibold tracking-[0.18em] text-cyan-200">
+                  <Brain className="h-4 w-4 text-cyan-300" aria-hidden="true" />
+                  <span>LONG-TERM MEMORY VAULT ({memoryItems.length})</span>
+                </span>
+                {memoryVaultOpen ? (
+                  <ChevronUp className="h-4 w-4 text-slate-400" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 text-slate-400" aria-hidden="true" />
+                )}
+              </button>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+                Synced across Sachu AI chats and WhatsApp auto-replies. Say &ldquo;remember ...&rdquo; anytime or add facts below.
+              </p>
+
+              {memoryVaultOpen && (
+                <div className="mt-4 space-y-3">
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="text"
+                      value={memoryInput}
+                      onChange={(e) => setMemoryInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddMemoryItem();
+                        }
+                      }}
+                      placeholder="Add a fact (e.g., My blood group is O+, exam on Friday)…"
+                      className="h-10 flex-1 rounded-xl border border-white/15 bg-black/60 px-3.5 text-xs text-white placeholder:text-slate-500 focus:border-cyan-300/60 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddMemoryItem}
+                      className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-cyan-300/40 bg-cyan-500/15 px-3.5 text-xs font-semibold text-cyan-100 transition hover:bg-cyan-500/25"
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Add Memory</span>
+                    </button>
+                  </div>
+
+                  {memoryItems.length === 0 ? (
+                    <div className="rounded-xl border border-white/10 bg-black/40 px-3.5 py-3 text-center text-xs text-slate-500">
+                      No saved memories yet.
+                    </div>
+                  ) : (
+                    <ul className="max-h-60 space-y-2 overflow-y-auto pr-1">
+                      {memoryItems.map((entry) => (
+                        <li
+                          key={entry.id}
+                          className="flex items-start justify-between gap-2.5 rounded-xl border border-white/10 bg-black/45 px-3 py-2.5"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs leading-relaxed text-slate-100 break-words">
+                              {entry.text || entry.fact}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteMemoryItem(entry.id)}
+                            aria-label={`Delete memory ${entry.fact}`}
+                            className="shrink-0 cursor-pointer rounded-lg border border-rose-400/25 bg-rose-500/10 p-1.5 text-rose-200 transition hover:bg-rose-500/25"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
             </section>
           </div>
         )}

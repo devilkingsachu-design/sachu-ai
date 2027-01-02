@@ -6,6 +6,8 @@ export const MEMORY_VAULT_STORAGE_KEY = 'sachu_memory_vault';
 export interface MemoryVaultEntry {
   id: string;
   fact: string;
+  text?: string;
+  category?: string;
   tags: string[];
   createdAt: number;
   updatedAt: number;
@@ -82,6 +84,29 @@ function getStorage(): Storage | null {
   return null;
 }
 
+function serializeMemoryForSync(entries: MemoryVaultEntry[]): string {
+  return JSON.stringify(
+    entries.slice(0, 200).map((entry) => ({
+      id: entry.id,
+      text: entry.text || entry.fact,
+      fact: entry.fact,
+      category: entry.category || 'general',
+      tags: entry.tags,
+      createdAt: entry.createdAt,
+      updatedAt: entry.updatedAt,
+    }))
+  );
+}
+
+export function syncMemoryVaultToNative(entries?: MemoryVaultEntry[]): void {
+  try {
+    const list = entries ?? loadMemoryVault();
+    window.AndroidBridge?.syncMemoryVault?.(serializeMemoryForSync(list));
+  } catch {
+    // ignore outside APK
+  }
+}
+
 export function loadMemoryVault(): MemoryVaultEntry[] {
   const store = getStorage();
   if (!store) return [];
@@ -91,22 +116,39 @@ export function loadMemoryVault(): MemoryVaultEntry[] {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed
-      .filter(
-        (item): item is MemoryVaultEntry =>
-          Boolean(item) &&
-          typeof item === 'object' &&
-          typeof item.fact === 'string' &&
-          item.fact.trim().length > 0
-      )
-      .map((item) => ({
-        id: typeof item.id === 'string' ? item.id : `mem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        fact: item.fact.trim(),
-        tags: Array.isArray(item.tags)
-          ? item.tags.filter((t): t is string => typeof t === 'string')
-          : extractTags(item.fact),
-        createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
-        updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : Date.now(),
-      }));
+      .filter((item): item is Record<string, unknown> => {
+        if (!item || typeof item !== 'object') return false;
+        const rec = item as Record<string, unknown>;
+        const content =
+          typeof rec.fact === 'string' && rec.fact.trim().length > 0
+            ? rec.fact
+            : typeof rec.text === 'string' && rec.text.trim().length > 0
+              ? rec.text
+              : '';
+        return content.trim().length > 0;
+      })
+      .map((item) => {
+        const fact = (
+          (typeof item.fact === 'string' && item.fact.trim()) ||
+          (typeof item.text === 'string' && item.text.trim()) ||
+          ''
+        ).trim();
+        const now = Date.now();
+        return {
+          id:
+            typeof item.id === 'string'
+              ? item.id
+              : `mem-${now}-${Math.random().toString(36).slice(2, 6)}`,
+          fact,
+          text: fact,
+          category: typeof item.category === 'string' && item.category.trim() ? item.category.trim() : 'general',
+          tags: Array.isArray(item.tags)
+            ? item.tags.filter((t): t is string => typeof t === 'string')
+            : extractTags(fact),
+          createdAt: typeof item.createdAt === 'number' ? item.createdAt : now,
+          updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : now,
+        };
+      });
   } catch {
     return [];
   }
@@ -114,15 +156,28 @@ export function loadMemoryVault(): MemoryVaultEntry[] {
 
 export function saveMemoryVault(entries: MemoryVaultEntry[]): void {
   const store = getStorage();
-  if (!store) return;
-  try {
-    store.setItem(MEMORY_VAULT_STORAGE_KEY, JSON.stringify(entries.slice(0, 200)));
-  } catch {
-    // ignore storage quota errors
+  const normalized = entries.slice(0, 200).map((entry) => ({
+    ...entry,
+    text: entry.fact,
+    category: entry.category || 'general',
+  }));
+  if (store) {
+    try {
+      store.setItem(MEMORY_VAULT_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      // ignore storage quota errors
+    }
   }
+  syncMemoryVaultToNative(normalized);
 }
 
-export function addMemoryFact(rawFact: string): MemoryVaultEntry {
+export function deleteMemoryById(id: string): MemoryVaultEntry[] {
+  const remaining = loadMemoryVault().filter((entry) => entry.id !== id);
+  saveMemoryVault(remaining);
+  return remaining;
+}
+
+export function addMemoryFact(rawFact: string, category = 'general'): MemoryVaultEntry {
   const fact = rawFact.trim().replace(/^["'`]+|["'`]+$/g, '').replace(/\s+/g, ' ');
   const now = Date.now();
   const entries = loadMemoryVault();
@@ -133,6 +188,8 @@ export function addMemoryFact(rawFact: string): MemoryVaultEntry {
     const updated: MemoryVaultEntry = {
       ...entries[existingIdx],
       fact,
+      text: fact,
+      category: category || entries[existingIdx].category || 'general',
       tags: extractTags(fact),
       updatedAt: now,
     };
@@ -144,6 +201,8 @@ export function addMemoryFact(rawFact: string): MemoryVaultEntry {
   const entry: MemoryVaultEntry = {
     id: `mem-${now}-${Math.random().toString(36).slice(2, 7)}`,
     fact,
+    text: fact,
+    category: category || 'general',
     tags: extractTags(fact),
     createdAt: now,
     updatedAt: now,
@@ -268,9 +327,10 @@ export function parseMemoryVaultCommand(rawInput: string): MemoryCommand | null 
     return { kind: 'recall', topic: topic || 'everything' };
   }
 
-  // 3. Remember / note that
+  // 3. Remember / save this / note that / don't forget
   const rememberMatch =
     input.match(/^(?:please\s+)?(?:sachu[, ]+)?remember\s+(?:this[: ,]+|that\s+)?(.+)$/i) ||
+    input.match(/^(?:please\s+)?(?:sachu[, ]+)?save\s+this(?:\s+to\s+(?:permanent\s+)?memory)?[: ,]+(.+)$/i) ||
     input.match(/^(?:please\s+)?(?:sachu[, ]+)?note\s+that\s+(.+)$/i) ||
     input.match(/^(?:please\s+)?(?:sachu[, ]+)?don'?t\s+forget\s+(?:that\s+)?(.+)$/i) ||
     input.match(/^(?:please\s+)?save\s+(?:this\s+)?to\s+(?:permanent\s+)?memory[: ,]+(.+)$/i) ||
@@ -285,7 +345,13 @@ export function parseMemoryVaultCommand(rawInput: string): MemoryCommand | null 
   return null;
 }
 
-export function buildMemoryLoggedReply(honorific: UserHonorific = getStoredHonorific()): string {
+export function buildMemoryLoggedReply(
+  honorific: UserHonorific = getStoredHonorific(),
+  fact?: string
+): string {
+  if (fact && fact.trim()) {
+    return `Saved to Memory Vault 🧠: ${fact.trim()}`;
+  }
   return `Logged into permanent memory, ${formatHonorificLabel(honorific)}.`;
 }
 

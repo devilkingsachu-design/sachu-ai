@@ -3,4 +3,5 @@
     <cache-path name="shared_audio" path="sachu_audio/" />
     <cache-path name="shared_pdfs" path="sachu_pdfs/" />
     <cache-path name="shared_captures" path="sachu_captures/" />
+    <cache-path name="shared_images" path="." />
 </paths>

@@ -3,13 +3,24 @@ package com.sachu.assistant
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.RemoteInput
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -25,11 +36,20 @@ import android.speech.tts.Voice
 import android.Manifest
 import android.provider.CallLog
 import android.provider.ContactsContract
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.os.BundleCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -164,15 +184,43 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         private val FRESH_GREETING_REGEX = Regex("^(de+i+|mach+a+n?|bro+|hi+|hello+)[!.?\\s]*$", RegexOption.IGNORE_CASE)
         private const val OPENROUTER_AUTO_REPLY_URL = "https://openrouter.ai/api/v1/chat/completions"
         private val OPENROUTER_AUTO_REPLY_MODELS = listOf(
+            "openai/gpt-oss-120b:free",
             "meta-llama/llama-3.3-70b-instruct:free",
             "amazon/ergo-1.0"
         )
         private val GEMINI_AUTO_REPLY_MODELS = listOf(
+            "gemini-3.5-flash-lite"
+        )
+        private val OPENROUTER_VISION_MODELS = listOf(
+            "openai/gpt-6.3-astra",
+            "openai/gpt-4o",
+            "google/gemini-2.5-flash",
+            "google/gemma-3-27b-it:free"
+        )
+        private val GEMINI_VISION_MODELS = listOf(
             "gemini-3.5-flash-lite",
             "gemini-2.5-flash"
         )
-        private const val AUTO_REPLY_CONNECT_TIMEOUT_MS = 4000
-        private const val AUTO_REPLY_READ_TIMEOUT_MS = 6500
+        private val urgentAlertCooldowns = ConcurrentHashMap<String, Long>()
+        private val lastReceivedPhotoBySender = ConcurrentHashMap<String, Pair<Long, String>>()
+        private const val URGENT_ALERT_COOLDOWN_MS = 30_000L
+        private const val PHOTO_CACHE_TTL_MS = 3 * 60 * 1000L
+        private val URGENT_KEYWORDS_REGEX = Regex(
+            "\\b(urgent|emergency|code blue|vfib|cardiac arrest|call asap|call immediately|hospital|accident|viva)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val PHOTO_FOLLOWUP_REGEX = Regex(
+            "(answer|solve|scan|explain|what is this|check|\\?)",
+            RegexOption.IGNORE_CASE
+        )
+        private val IMAGE_QUERY_TAG_REGEX = Regex("\\[IMAGE_QUERY:\\s*([^\\]]+)\\]", RegexOption.IGNORE_CASE)
+        private val MODE_TAG_REGEX = Regex("\\[MODE:\\s*(STUDY|CHAT)\\]", RegexOption.IGNORE_CASE)
+        private val DDG_VQD_REGEX = Regex("vqd=['\"]?([0-9-]+)['\"]?")
+        private const val DESKTOP_CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        private const val AUTO_REPLY_CONNECT_TIMEOUT_MS = 5000
+        private const val AUTO_REPLY_READ_TIMEOUT_MS = 10000
+        private const val VISION_READ_TIMEOUT_MS = 18000
 
         fun pauseForPhoneCall() {
             val svc = instance ?: return
@@ -615,6 +663,115 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     private var pendingWhisperText: String? = null
     private var pendingWhisperUtterancePrefix: String = UTTERANCE_WHISPER_ALERT_PREFIX
     private var pendingWhisperFlush: Boolean = false
+
+    // Dedicated async TTS queue for Priority Emergency Alerts
+    private var tts: TextToSpeech? = null
+    private var isTtsReady = false
+    private var pendingSpeech: String? = null
+    private var urgentAudioFocusRequest: AudioFocusRequest? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        initUrgentTts()
+    }
+
+    private fun initUrgentTts() {
+        if (tts != null) return
+        try {
+            tts = TextToSpeech(applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    try {
+                        val langResult = tts?.setLanguage(Locale.US)
+                        if (langResult == TextToSpeech.LANG_MISSING_DATA ||
+                            langResult == TextToSpeech.LANG_NOT_SUPPORTED
+                        ) {
+                            tts?.setLanguage(Locale.getDefault())
+                        }
+                        tts?.setSpeechRate(0.98f)
+                        tts?.setPitch(1.0f)
+                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {}
+                            override fun onDone(utteranceId: String?) {
+                                abandonUrgentAudioFocus()
+                            }
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(utteranceId: String?) {
+                                abandonUrgentAudioFocus()
+                            }
+                        })
+                    } catch (_: Exception) {
+                        // ignore voice config error
+                    }
+                    isTtsReady = true
+                    val queued = pendingSpeech
+                    pendingSpeech = null
+                    if (!queued.isNullOrBlank()) {
+                        speakUrgentText(queued)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            isTtsReady = false
+        }
+    }
+
+    private fun requestUrgentAudioFocus() {
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener { }
+                    .build()
+                urgentAudioFocusRequest = req
+                audioManager.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                )
+            }
+        } catch (_: Exception) {
+            // ignore audio focus failure
+        }
+    }
+
+    private fun abandonUrgentAudioFocus() {
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                urgentAudioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+                urgentAudioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(null)
+            }
+        } catch (_: Exception) {
+            // ignore
+        }
+    }
+
+    private fun speakUrgentText(msg: String) {
+        if (msg.isBlank()) return
+        if (!isTtsReady || tts == null) {
+            pendingSpeech = msg
+            if (tts == null) initUrgentTts()
+            return
+        }
+        try {
+            requestUrgentAudioFocus()
+            tts?.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "urgent_${System.currentTimeMillis()}")
+        } catch (_: Exception) {
+            abandonUrgentAudioFocus()
+        }
+    }
 
     private var headphoneRecognizer: SpeechRecognizer? = null
     private var headphoneRecognizerActive = false
@@ -1302,6 +1459,16 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             // ignore
         }
         whisperTts = null
+        pendingSpeech = null
+        isTtsReady = false
+        abandonUrgentAudioFocus()
+        try {
+            tts?.stop()
+            tts?.shutdown()
+        } catch (_: Exception) {
+            // ignore
+        }
+        tts = null
         super.onDestroy()
     }
 
@@ -1324,7 +1491,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        if (!isMasterPowerOn()) return
+        if (!getSharedPreferences("sachu_prefs", Context.MODE_PRIVATE).getBoolean("master_power_on", true)) return
         sbn ?: return
         val notif = sbn.notification ?: return
         if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
@@ -1332,7 +1499,156 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         if (entry != null) {
             maybeWhisperNotification(entry)
         }
+        // Proactive Priority Emergency Alerting runs BEFORE whitelist auto-reply check
+        maybeHandleUrgentAlert(sbn)
         maybeAutoReplyWhatsAppPersonal(sbn)
+    }
+
+    private fun resolveSenderPhoneNumber(
+        rawTitle: String,
+        cleanedSender: String,
+        messagingStyle: NotificationCompat.MessagingStyle?
+    ): String {
+        val candidates = LinkedHashSet<String>()
+        candidates.add(rawTitle)
+        candidates.add(cleanedSender)
+        messagingStyle?.messages?.lastOrNull()?.person?.let { person ->
+            person.name?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+            val uriStr = person.uri.orEmpty()
+            if (uriStr.startsWith("tel:", ignoreCase = true)) {
+                candidates.add(uriStr.removePrefix("tel:"))
+            }
+        }
+        for (candidate in candidates) {
+            val digits = candidate.replace(Regex("[^0-9+]"), "")
+            val onlyDigits = digits.replace(Regex("[^0-9]"), "")
+            if (onlyDigits.length >= 10) {
+                return digits
+            }
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return ""
+        }
+        val namesToLookup = candidates
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.any { ch -> ch.isLetter() } }
+            .distinct()
+        for (displayName in namesToLookup) {
+            try {
+                contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} = ? COLLATE NOCASE",
+                    arrayOf(displayName),
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val number = cursor.getString(0).orEmpty().trim()
+                        if (number.isNotEmpty()) return number
+                    }
+                }
+            } catch (_: Exception) {
+                // ignore contact lookup failure
+            }
+        }
+        return ""
+    }
+
+    private fun maybeHandleUrgentAlert(sbn: StatusBarNotification) {
+        val pkg = sbn.packageName ?: return
+        if (pkg == applicationContext.packageName || pkg in IGNORED_PACKAGES) return
+        val notif = sbn.notification ?: return
+        if (sbn.isOngoing) return
+        if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        if ((notif.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
+        if ((notif.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) return
+        val category = notif.category.orEmpty()
+        if (category in IGNORED_CATEGORIES && category != Notification.CATEGORY_CALL) return
+
+        val extras = notif.extras ?: return
+        val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val rawConvTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
+        val plainText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+        val messageText = (if (bigText.isNotEmpty()) bigText else plainText)
+        if (messageText.isEmpty() ||
+            NOISE_TEXT_REGEX.containsMatchIn(messageText) ||
+            STATUS_LINE_NOISE_REGEX.containsMatchIn(messageText)
+        ) {
+            return
+        }
+
+        if (!URGENT_KEYWORDS_REGEX.containsMatchIn(messageText)) return
+
+        val cleanedSender = cleanSenderTitle(rawTitle.ifBlank { rawConvTitle }).ifBlank { "Unknown" }
+        val senderKey = "${pkg.lowercase(Locale.ROOT)}:${cleanedSender.lowercase(Locale.ROOT)}"
+        val now = System.currentTimeMillis()
+        val lastAlertAt = urgentAlertCooldowns[senderKey] ?: 0L
+        if (now - lastAlertAt < URGENT_ALERT_COOLDOWN_MS) return
+        urgentAlertCooldowns[senderKey] = now
+
+        val messagingStyle = try {
+            NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notif)
+        } catch (_: Exception) {
+            null
+        }
+        val phone = resolveSenderPhoneNumber(rawTitle, cleanedSender, messagingStyle)
+        val snippet = messageText.replace(Regex("\\s+"), " ").trim().take(120)
+        val spokenText = "Alert! Urgent message from $cleanedSender: $snippet"
+
+        mainHandler.post {
+            speakUrgentText(spokenText)
+        }
+
+        val payloadJson = JSONObject().apply {
+            put("sender", cleanedSender)
+            put("phone", phone)
+            put("text", messageText.take(400))
+            put("timestamp", now)
+        }.toString()
+
+        try {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(AndroidBridge.KEY_LATEST_URGENT_ALERT_JSON, payloadJson)
+                .commit()
+        } catch (_: Exception) {
+            // ignore prefs write error
+        }
+
+        try {
+            val alertIntent = Intent(MainActivity.ACTION_URGENT_ALERT)
+                .setPackage(packageName)
+                .putExtra("alert_json", payloadJson)
+            sendBroadcast(alertIntent)
+        } catch (_: Exception) {
+            // ignore broadcast error
+        }
+    }
+
+    private fun loadMemoryVaultContext(): String {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(AndroidBridge.KEY_MEMORY_VAULT_JSON, "[]").orEmpty().trim()
+        if (raw.isEmpty() || raw == "[]") return ""
+        return try {
+            val arr = JSONArray(raw)
+            val lines = ArrayList<String>()
+            for (i in 0 until minOf(arr.length(), 40)) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val text = obj.optString("text").ifBlank { obj.optString("fact") }.trim()
+                val category = obj.optString("category").trim()
+                if (text.isNotEmpty()) {
+                    if (category.isNotEmpty()) {
+                        lines.add("- [$category] $text")
+                    } else {
+                        lines.add("- $text")
+                    }
+                }
+            }
+            if (lines.isEmpty()) "" else "SAVED LONG-TERM MEMORY VAULT (always recall when relevant):\n" + lines.joinToString("\n")
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     private fun loadWhatsAppWhitelistSet(): HashSet<String> {
@@ -1475,7 +1791,55 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         return variants[idx]
     }
 
-    private fun generateWhatsAppAutoReplyText(
+    private data class AutoReplyResult(
+        val replyText: String,
+        val isStudyMode: Boolean,
+        val imageQuery: String
+    )
+
+    private fun deriveFallbackImageQuery(incomingMessage: String): String {
+        val cleaned = incomingMessage
+            .replace(Regex("[^a-zA-Z0-9\\s-]"), " ")
+            .replace(
+                Regex(
+                    "\\b(explain|teach|me|from|scratch|notes|note|diagram|diagrams|labeled|labelled|complete|within|mins|minutes|dont|don't|know|anything|please|about|for|exam|cheat|sheet|pdf|send|give|what|is|are|how|does|work|the|and|with|in|of|to|a|an)\\b",
+                    RegexOption.IGNORE_CASE
+                ),
+                " "
+            )
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned.split(" ").filter { it.length >= 2 }.take(4).joinToString(" ")
+    }
+
+    private fun parseClassifiedAutoReply(raw: String, incomingMessage: String, fallback: String): AutoReplyResult {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            return AutoReplyResult(fallback, isStudyMode = false, imageQuery = "")
+        }
+        val modeMatch = MODE_TAG_REGEX.find(trimmed)
+        val isStudyMode = modeMatch?.groupValues?.getOrNull(1)?.equals("STUDY", ignoreCase = true) == true
+        val queryMatch = IMAGE_QUERY_TAG_REGEX.find(trimmed)
+        val extractedQuery = queryMatch?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val stripped = trimmed
+            .replace(MODE_TAG_REGEX, "")
+            .replace(IMAGE_QUERY_TAG_REGEX, "")
+            .replace(Regex("^\\s*[\\r\\n]+"), "")
+            .trim()
+        val cleanText = sanitizeAutoReplyText(stripped) ?: fallback
+        val finalQuery = if (isStudyMode) {
+            extractedQuery.ifBlank { deriveFallbackImageQuery(incomingMessage) }
+        } else {
+            ""
+        }
+        return AutoReplyResult(
+            replyText = cleanText,
+            isStudyMode = isStudyMode,
+            imageQuery = finalQuery
+        )
+    }
+
+    private fun generateWhatsAppAutoReplyResult(
         historyKey: String,
         senderName: String,
         firstName: String,
@@ -1484,38 +1848,51 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         honorificLabel: String,
         openRouterKey: String,
         geminiKey: String
-    ): String {
+    ): AutoReplyResult {
         val fallback = buildNaturalHumanFallback(firstName, honorificLabel)
         if (!AndroidBridge.checkNetworkAvailable(applicationContext)) {
-            return fallback
+            return AutoReplyResult(fallback, isStudyMode = false, imageQuery = "")
         }
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val honorific = prefs.getString("user_honorific", "Sir") ?: "Sir"
         val pronoun = if (honorific == "Ma'am") "her" else "him"
         val recentContext = getConversationHistorySnapshot(historyKey)
+        val memoryVaultContext = loadMemoryVaultContext()
 
         val systemPrompt = """
-            Text strictly like a real Chennai friend in first person ("I" / "naan") inside a 1-on-1 personal WhatsApp chat with $senderName.
-            Match the sender's exact language and casual vibe (natural Chennai Tanglish if they text in Tanglish like "da", "machan", "bro", "sapuda variya", or casual short English if they text in English).
-            Keep replies short, natural, creative, and never repetitive (1 line, 3-14 words).
-            NEVER say "owner", "naan dhaan owner", "Sir", "Ma'am", "he", or "him".
-            If teased (like "AI mandaiya", "dabba AI"), clap back playfully like a real friend (e.g., "Mooditu poda 😂", "Unakku vera vela illaya da 🤣", "Konjam velaiya iruken da, apram pesalam").
-            STRICT DYNAMIC EMOJI RULE (0 to 5 emojis):
-            - Default to 0 emojis on most normal, plain, or serious replies (e.g., "Varren da, 5 mins", "Ok da, ippo call panren").
-            - ONLY add emojis when the sender uses emojis first or cracks a clear joke:
-              * 1-2 varied emojis (😂, 🤣, 🔥, 👍, 👌, 😎, 🙏, 💀) for light banter.
-              * 3-5 emojis (😂😂😂🙌, 🔥🔥🔥💯, 🤣🤣💀) ONLY when the sender sends multiple emojis or a big joke.
-            - NEVER reuse any emoji that appeared in your previous reply ("$prevReply").
-            IDENTITY REVEAL EXCEPTION:
-            - ONLY if the sender explicitly asks "who are you", "yaar nee", "who is this", or "are you AI/bot", reply exactly:
-            I am Sachu AI, $honorific's personal AI assistant—handling texts right now, I have already alerted $pronoun! 🤖
-            Return ONLY the exact 1-line message text to send, with no quotes, labels, or explanations.
+            You are handling 1-on-1 personal WhatsApp messages with $senderName.
+            FIRST, classify the sender's intent and start your VERY FIRST line with EXACTLY one tag: [MODE:STUDY] or [MODE:CHAT].
+
+            USE [MODE:STUDY] for ANY question, academic/exam prep, time-bound request (like "complete within 10 mins"), beginner request (like "teach me from scratch, I don't know anything"), or request for notes/diagrams:
+            - Drop ALL Tanglish slang ("da", "machan") and ALL emojis completely.
+            - Reply EXACTLY like ChatGPT adapted to their exact need (e.g., a *10-Minute Rapid Revision Cheat Sheet* if they mentioned 10 mins, or a *Zero-to-Hero Beginner Guide* starting from simple analogies if they said from scratch).
+            - Format cleanly with WhatsApp bold headings: *1. Core Concept*, *2. Step-by-Step Breakdown*, *3. Key Exam Summary* (plus concise bullet points).
+            - End the response on the final line with: [IMAGE_QUERY: <2-4 word clean search term>]
+
+            USE [MODE:CHAT] for everyday casual chat, dinner invites, teasing, greetings, or calls:
+            - Text strictly like a real Chennai friend in first person ("I" / "naan").
+            - Match their exact language and casual vibe (natural Chennai Tanglish if they text in Tanglish like "da", "machan", "bro", "sapuda variya", or casual short English if they text in English).
+            - Keep replies short, natural, creative, and never repetitive (1 line, 3-14 words).
+            - NEVER say "owner", "naan dhaan owner", "Sir", "Ma'am", "he", or "him".
+            - If teased (like "AI mandaiya", "dabba AI"), clap back playfully like a real friend (e.g., "Mooditu poda 😂", "Unakku vera vela illaya da 🤣", "Konjam velaiya iruken da, apram pesalam").
+            - STRICT DYNAMIC EMOJI RULE (0 to 5 emojis):
+              * Default to 0 emojis on most normal, plain, or serious replies (e.g., "Varren da, 5 mins", "Ok da, ippo call panren").
+              * ONLY add emojis when the sender uses emojis first or cracks a clear joke (1-2 varied emojis for light banter, 3-5 only if they sent multiple emojis or a big joke).
+              * NEVER repeat 😅 and NEVER reuse any emoji that appeared in your previous reply ("$prevReply").
+            - IDENTITY REVEAL EXCEPTION: ONLY if the sender explicitly asks "who are you", "yaar nee", "who is this", or "are you AI/bot", reply:
+              I am Sachu AI, $honorific's personal AI assistant—handling texts right now, I have already alerted $pronoun! 🤖
+
+            Return ONLY the mode tag followed by the exact message text (and [IMAGE_QUERY: ...] only for [MODE:STUDY]). No extra commentary or quotes.
         """.trimIndent()
 
         val prompt = buildString {
             append(systemPrompt)
             append("\n\n")
+            if (memoryVaultContext.isNotEmpty()) {
+                append(memoryVaultContext)
+                append("\n\n")
+            }
             if (recentContext.isNotEmpty()) {
                 append("Recent chat (oldest to newest):\n")
                 append(recentContext)
@@ -1525,11 +1902,11 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             append(prevReply)
             append("\"\n")
             append("Latest message from $firstName: \"")
-            append(incomingMessage.take(350))
+            append(incomingMessage.take(600))
             append("\"")
         }
 
-        // 1. Primary: OpenRouter (meta-llama/llama-3.3-70b-instruct:free -> amazon/ergo-1.0), max_tokens: 600
+        // 1. Primary: OpenRouter (openai/gpt-oss-120b:free -> meta-llama/llama-3.3-70b-instruct:free -> amazon/ergo-1.0)
         if (openRouterKey.isNotEmpty()) {
             for (modelId in OPENROUTER_AUTO_REPLY_MODELS) {
                 try {
@@ -1546,12 +1923,692 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                     }
                     val body = JSONObject().apply {
                         put("model", modelId)
-                        put("max_tokens", 600)
+                        put("max_tokens", 1500)
                         put("temperature", 0.85)
                         put("messages", JSONArray().apply {
                             put(JSONObject().apply {
                                 put("role", "user")
                                 put("content", prompt)
+                            })
+                        })
+                    }
+                    conn.outputStream.use { os ->
+                        os.write(body.toString().toByteArray(Charsets.UTF_8))
+                    }
+                    val code = conn.responseCode
+                    if (code in 200..299) {
+                        val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                        conn.disconnect()
+                        val msgObj = try {
+                            JSONObject(raw)
+                                .optJSONArray("choices")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("message")
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (msgObj != null && !msgObj.isNull("content")) {
+                            val candidate = sanitizeAutoReplyText(msgObj.optString("content"))
+                            if (candidate != null) {
+                                return parseClassifiedAutoReply(candidate, incomingMessage, fallback)
+                            }
+                        }
+                    } else {
+                        conn.disconnect()
+                    }
+                } catch (_: Exception) {
+                    // try next model
+                }
+            }
+        }
+
+        // 2. Fallback: Direct Gemini API (gemini-3.5-flash-lite)
+        if (geminiKey.isNotEmpty()) {
+            for (modelId in GEMINI_AUTO_REPLY_MODELS) {
+                try {
+                    val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent?key=$geminiKey")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = AUTO_REPLY_CONNECT_TIMEOUT_MS
+                        readTimeout = AUTO_REPLY_READ_TIMEOUT_MS
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                    }
+                    val body = JSONObject().apply {
+                        put("contents", JSONArray().apply {
+                            put(JSONObject().apply {
+                                put("parts", JSONArray().apply {
+                                    put(JSONObject().apply { put("text", prompt) })
+                                })
+                            })
+                        })
+                        put("generationConfig", JSONObject().apply {
+                            put("maxOutputTokens", 1500)
+                            put("temperature", 0.85)
+                        })
+                    }
+                    conn.outputStream.use { os ->
+                        os.write(body.toString().toByteArray(Charsets.UTF_8))
+                    }
+                    val code = conn.responseCode
+                    if (code in 200..299) {
+                        val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                        conn.disconnect()
+                        val partObj = try {
+                            JSONObject(raw)
+                                .optJSONArray("candidates")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("content")
+                                ?.optJSONArray("parts")
+                                ?.optJSONObject(0)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (partObj != null && !partObj.isNull("text")) {
+                            val candidate = sanitizeAutoReplyText(partObj.optString("text"))
+                            if (candidate != null) {
+                                return parseClassifiedAutoReply(candidate, incomingMessage, fallback)
+                            }
+                        }
+                    } else {
+                        conn.disconnect()
+                    }
+                } catch (_: Exception) {
+                    // try next fallback model
+                }
+            }
+        }
+
+        return AutoReplyResult(fallback, isStudyMode = false, imageQuery = "")
+    }
+
+    private fun downloadValidImageFile(imageUrl: String, userAgent: String): File? {
+        val cleanUrl = imageUrl.trim()
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) return null
+        var conn: HttpURLConnection? = null
+        val outFile = File(cacheDir, "wa_diag_${System.currentTimeMillis()}.jpg")
+        return try {
+            conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 6000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Accept", "image/jpeg,image/png,image/*,*/*;q=0.8")
+            }
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) {
+                return null
+            }
+            conn.inputStream.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    val buffer = ByteArray(8192)
+                    var read: Int
+                    var total = 0L
+                    while (input.read(buffer).also { read = it } != -1) {
+                        total += read
+                        if (total > 8L * 1024L * 1024L) {
+                            outFile.delete()
+                            return null
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                }
+            }
+            if (!outFile.exists() || outFile.length() <= 5 * 1024) {
+                outFile.delete()
+                return null
+            }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(outFile.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                outFile.delete()
+                return null
+            }
+            outFile
+        } catch (_: Exception) {
+            if (outFile.exists()) outFile.delete()
+            null
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun fetchWebDiagramImage(query: String): File? {
+        val cleanQuery = query.trim()
+            .replace(Regex("[^a-zA-Z0-9\\s-]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(60)
+        if (cleanQuery.isEmpty()) return null
+
+        // Tier 1: DuckDuckGo Web Images
+        try {
+            val pageUri = Uri.Builder()
+                .scheme("https")
+                .authority("duckduckgo.com")
+                .appendQueryParameter("q", "$cleanQuery labeled diagram")
+                .build()
+                .toString()
+            val pageConn = (URL(pageUri).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 6000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", DESKTOP_CHROME_UA)
+            }
+            val pageHtml = if (pageConn.responseCode in 200..299) {
+                BufferedReader(InputStreamReader(pageConn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            } else {
+                ""
+            }
+            pageConn.disconnect()
+
+            val vqd = DDG_VQD_REGEX.find(pageHtml)?.groupValues?.getOrNull(1).orEmpty()
+            if (vqd.isNotEmpty()) {
+                val apiUri = Uri.Builder()
+                    .scheme("https")
+                    .authority("duckduckgo.com")
+                    .path("i.js")
+                    .appendQueryParameter("l", "us-en")
+                    .appendQueryParameter("o", "json")
+                    .appendQueryParameter("q", "$cleanQuery labeled diagram")
+                    .appendQueryParameter("vqd", vqd)
+                    .appendQueryParameter("f", ",,,")
+                    .appendQueryParameter("p", "1")
+                    .build()
+                    .toString()
+                val apiConn = (URL(apiUri).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    setRequestProperty("User-Agent", DESKTOP_CHROME_UA)
+                    setRequestProperty("Referer", "https://duckduckgo.com/")
+                }
+                val jsonText = if (apiConn.responseCode in 200..299) {
+                    BufferedReader(InputStreamReader(apiConn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                } else {
+                    ""
+                }
+                apiConn.disconnect()
+
+                if (jsonText.isNotEmpty()) {
+                    val results = JSONObject(jsonText).optJSONArray("results")
+                    if (results != null) {
+                        for (i in 0 until minOf(results.length(), 8)) {
+                            val item = results.optJSONObject(i) ?: continue
+                            val candidateUrl = item.optString("image").trim()
+                            val lowerUrl = candidateUrl.lowercase(Locale.ROOT)
+                            if (lowerUrl.contains(".jpg") || lowerUrl.contains(".jpeg") || lowerUrl.contains(".png")) {
+                                val file = downloadValidImageFile(candidateUrl, DESKTOP_CHROME_UA)
+                                if (file != null) return file
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Fall through to Tier 2 Wikimedia Commons
+        }
+
+        // Tier 2: Wikimedia Commons Backup
+        try {
+            val wikiUri = Uri.Builder()
+                .scheme("https")
+                .authority("commons.wikimedia.org")
+                .path("w/api.php")
+                .appendQueryParameter("action", "query")
+                .appendQueryParameter("generator", "search")
+                .appendQueryParameter("gsrsearch", "filetype:bitmap $cleanQuery")
+                .appendQueryParameter("gsrlimit", "4")
+                .appendQueryParameter("prop", "imageinfo")
+                .appendQueryParameter("iiprop", "url|mime")
+                .appendQueryParameter("iiurlwidth", "800")
+                .appendQueryParameter("format", "json")
+                .build()
+                .toString()
+            val wikiConn = (URL(wikiUri).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 6000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", "SachuAI/1.0")
+            }
+            val wikiJson = if (wikiConn.responseCode in 200..299) {
+                BufferedReader(InputStreamReader(wikiConn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            } else {
+                ""
+            }
+            wikiConn.disconnect()
+
+            if (wikiJson.isNotEmpty()) {
+                val pages = JSONObject(wikiJson).optJSONObject("query")?.optJSONObject("pages")
+                if (pages != null) {
+                    val keys = pages.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val pageObj = pages.optJSONObject(key) ?: continue
+                        val info = pageObj.optJSONArray("imageinfo")?.optJSONObject(0) ?: continue
+                        val mime = info.optString("mime").lowercase(Locale.ROOT)
+                        if (mime == "image/jpeg" || mime == "image/png" || mime == "image/jpg") {
+                            val url = info.optString("thumburl").ifBlank { info.optString("url") }.trim()
+                            if (url.isNotEmpty()) {
+                                val file = downloadValidImageFile(url, "SachuAI/1.0")
+                                if (file != null) return file
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // ignore
+        }
+
+        return null
+    }
+
+    private fun buildStudyPdfDocument(
+        topicTitle: String,
+        studyNotes: String,
+        diagramFile: File?
+    ): File? {
+        val pageWidth = 595
+        val pageHeight = 842
+        val marginX = 48f
+        val marginTop = 52f
+        val marginBottom = 50f
+        val contentWidth = (pageWidth - marginX * 2).toInt()
+
+        val pdfFile = File(cacheDir, "SachuAI_Notes_${System.currentTimeMillis()}.pdf")
+        val pdfDocument = PdfDocument()
+        var diagramBitmap: Bitmap? = null
+
+        val headerBgPaint = Paint().apply {
+            color = Color.rgb(12, 24, 42)
+            style = Paint.Style.FILL
+        }
+        val accentPaint = Paint().apply {
+            color = Color.rgb(34, 211, 238)
+            style = Paint.Style.FILL
+        }
+        val headerTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 15f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
+        val headerSubPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(186, 230, 253)
+            textSize = 9.5f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        }
+        val headingPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(15, 23, 42)
+            textSize = 12.5f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
+        val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(30, 41, 59)
+            textSize = 10.5f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        }
+        val footerPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(100, 116, 139)
+            textSize = 8.5f
+        }
+        val borderPaint = Paint().apply {
+            color = Color.rgb(203, 213, 225)
+            style = Paint.Style.STROKE
+            strokeWidth = 1f
+        }
+
+        try {
+            var pageNum = 1
+            var page = pdfDocument.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
+            var canvas: Canvas = page.canvas
+
+            fun drawHeader(pCanvas: Canvas) {
+                pCanvas.drawRect(0f, 0f, pageWidth.toFloat(), 66f, headerBgPaint)
+                pCanvas.drawRect(0f, 66f, pageWidth.toFloat(), 69f, accentPaint)
+                val cleanTitle = topicTitle.trim().ifBlank { "Study Notes" }.take(56)
+                pCanvas.drawText("SACHU AI · $cleanTitle", marginX, 34f, headerTitlePaint)
+                val dateLabel = SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.getDefault()).format(Date())
+                pCanvas.drawText("Adaptive Study Revision Notes · $dateLabel", marginX, 52f, headerSubPaint)
+            }
+
+            fun drawFooter(pCanvas: Canvas, num: Int) {
+                pCanvas.drawText("Generated by Sachu AI Study Coach · Page $num", marginX, pageHeight - 24f, footerPaint)
+            }
+
+            fun startNewPage(): Float {
+                drawFooter(canvas, pageNum)
+                pdfDocument.finishPage(page)
+                pageNum++
+                page = pdfDocument.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
+                canvas = page.canvas
+                drawHeader(canvas)
+                return 88f
+            }
+
+            drawHeader(canvas)
+            var cursorY = 88f
+
+            // Draw proportionally scaled diagram bitmap (maxWidth = 480f)
+            if (diagramFile != null && diagramFile.exists()) {
+                try {
+                    val decoded = BitmapFactory.decodeFile(diagramFile.absolutePath)
+                    if (decoded != null && decoded.width > 0 && decoded.height > 0) {
+                        diagramBitmap = decoded
+                        val maxWidth = 480f
+                        val maxHeight = 260f
+                        val scale = minOf(maxWidth / decoded.width.toFloat(), maxHeight / decoded.height.toFloat(), 1f)
+                        val drawW = decoded.width * scale
+                        val drawH = decoded.height * scale
+                        val drawX = (pageWidth - drawW) / 2f
+                        val frame = RectF(drawX - 4f, cursorY - 4f, drawX + drawW + 4f, cursorY + drawH + 4f)
+                        canvas.drawColor(Color.WHITE)
+                        drawHeader(canvas)
+                        canvas.drawRoundRect(frame, 6f, 6f, borderPaint)
+                        val dst = RectF(drawX, cursorY, drawX + drawW, cursorY + drawH)
+                        canvas.drawBitmap(decoded, null, dst, null)
+                        cursorY += drawH + 22f
+                    }
+                } catch (_: Exception) {
+                    // Continue PDF generation even if bitmap decode fails
+                }
+            }
+
+            val lines = studyNotes.replace("\r\n", "\n").split("\n")
+            for (rawLine in lines) {
+                val trimmed = rawLine.trim()
+                if (trimmed.isEmpty()) {
+                    cursorY += 8f
+                    continue
+                }
+                val isHeading = trimmed.startsWith("*") && trimmed.endsWith("*") && trimmed.length > 2 && !trimmed.startsWith("* ")
+                val printable = trimmed
+                    .replace(Regex("^\\*+|\\*+$"), "")
+                    .replace("**", "")
+                    .replace(Regex("^#+\\s*"), "")
+                    .trim()
+                if (printable.isEmpty()) continue
+
+                val paintToUse = if (isHeading) headingPaint else bodyPaint
+                val spacingExtra = if (isHeading) 4f else 3f
+                val layout = StaticLayout.Builder
+                    .obtain(printable, 0, printable.length, paintToUse, contentWidth)
+                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setLineSpacing(spacingExtra, 1.0f)
+                    .setIncludePad(false)
+                    .build()
+
+                val neededHeight = layout.height.toFloat() + if (isHeading) 10f else 5f
+                if (cursorY + neededHeight > pageHeight - marginBottom) {
+                    cursorY = startNewPage()
+                }
+
+                if (isHeading) {
+                    cursorY += 4f
+                }
+                canvas.save()
+                canvas.translate(marginX, cursorY)
+                layout.draw(canvas)
+                canvas.restore()
+                cursorY += layout.height.toFloat() + if (isHeading) 6f else 5f
+            }
+
+            drawFooter(canvas, pageNum)
+            pdfDocument.finishPage(page)
+
+            FileOutputStream(pdfFile).use { fos ->
+                pdfDocument.writeTo(fos)
+            }
+            if (pdfFile.exists() && pdfFile.length() > 500L) pdfFile else null
+        } catch (_: Exception) {
+            if (pdfFile.exists()) pdfFile.delete()
+            null
+        } finally {
+            try {
+                diagramBitmap?.recycle()
+            } catch (_: Exception) {}
+            try {
+                pdfDocument.close()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun dispatchStudyMediaSequentially(
+        last10Digits: String,
+        diagramFile: File?,
+        pdfFile: File?
+    ) {
+        val cleanDigits = normalizeLast10Digits(last10Digits)
+        if (cleanDigits.length < 10) return
+        if (AndroidBridge.isTelephonyOrAudioCallActive(applicationContext)) return
+        val jid = "91${cleanDigits}@s.whatsapp.net"
+        val authority = "${packageName}.fileprovider"
+
+        // 1. Send diagram image first (if downloaded), then wait 3000ms after Accessibility clicks Send
+        if (diagramFile != null && diagramFile.exists()) {
+            try {
+                val imgUri = FileProvider.getUriForFile(this@SachuNotificationListenerService, authority, diagramFile)
+                grantUriPermission("com.whatsapp", imgUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                val clickBaseline = SachuAccessibilityService.lastWhatsAppSendClickedAt
+                SachuAccessibilityService.pendingAutoSendWhatsApp = true
+                val imgIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "image/*"
+                    setPackage("com.whatsapp")
+                    putExtra(Intent.EXTRA_STREAM, imgUri)
+                    putExtra("jid", jid)
+                    clipData = ClipData.newRawUri("", imgUri)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(imgIntent)
+
+                // Wait for Accessibility to click Send (up to 8s), then pause 3000ms before sending the PDF
+                val waitStart = System.currentTimeMillis()
+                while (System.currentTimeMillis() - waitStart < 8_000L) {
+                    if (SachuAccessibilityService.lastWhatsAppSendClickedAt > clickBaseline) {
+                        break
+                    }
+                    try {
+                        Thread.sleep(250L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+                try {
+                    Thread.sleep(3_000L)
+                } catch (_: InterruptedException) {}
+            } catch (_: Exception) {
+                // Continue to attempt PDF send even if diagram intent fails
+            }
+        }
+
+        // 2. Send complete A4 study PDF
+        if (pdfFile != null && pdfFile.exists()) {
+            try {
+                val pdfUri = FileProvider.getUriForFile(this@SachuNotificationListenerService, authority, pdfFile)
+                grantUriPermission("com.whatsapp", pdfUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                SachuAccessibilityService.pendingAutoSendWhatsApp = true
+                val pdfIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/pdf"
+                    setPackage("com.whatsapp")
+                    putExtra(Intent.EXTRA_STREAM, pdfUri)
+                    putExtra("jid", jid)
+                    clipData = ClipData.newRawUri("", pdfUri)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(pdfIntent)
+            } catch (_: Exception) {
+                // ignore if WhatsApp rejects intent
+            }
+        }
+    }
+
+    private fun encodeBitmapToBase64DataUrl(bitmap: Bitmap): String? {
+        var scaled: Bitmap? = null
+        return try {
+            val maxDim = 1024f
+            val w = bitmap.width
+            val h = bitmap.height
+            if (w <= 0 || h <= 0) return null
+            val targetBitmap = if (w > maxDim || h > maxDim) {
+                val scale = minOf(maxDim / w.toFloat(), maxDim / h.toFloat())
+                val newW = maxOf(1, (w * scale).toInt())
+                val newH = maxOf(1, (h * scale).toInt())
+                scaled = Bitmap.createScaledBitmap(bitmap, newW, newH, true)
+                scaled
+            } else {
+                bitmap
+            }
+            val baos = ByteArrayOutputStream()
+            targetBitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+            val bytes = baos.toByteArray()
+            if (bytes.isEmpty()) return null
+            val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            "data:image/jpeg;base64,$encoded"
+        } catch (_: Exception) {
+            null
+        } finally {
+            if (scaled != null && scaled !== bitmap) {
+                try {
+                    scaled.recycle()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun extractNotificationPhotoDataUrl(
+        sbn: StatusBarNotification,
+        messagingStyle: NotificationCompat.MessagingStyle?
+    ): String? {
+        // 1. AndroidX MessagingStyle last message image URI
+        try {
+            val lastMsg = messagingStyle?.messages?.lastOrNull()
+            val mime = lastMsg?.dataMimeType.orEmpty()
+            val dataUri = lastMsg?.dataUri
+            if (dataUri != null && mime.startsWith("image/", ignoreCase = true)) {
+                contentResolver.openInputStream(dataUri)?.use { input ->
+                    val decoded = BitmapFactory.decodeStream(input)
+                    if (decoded != null) {
+                        return try {
+                            encodeBitmapToBase64DataUrl(decoded)
+                        } finally {
+                            try {
+                                decoded.recycle()
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Fall back to EXTRA_PICTURE
+        }
+
+        // 2. Android 15-safe BundleCompat fallback for Notification.EXTRA_PICTURE
+        return try {
+            val extras = sbn.notification?.extras ?: return null
+            val extraBitmap = BundleCompat.getParcelable(extras, Notification.EXTRA_PICTURE, Bitmap::class.java)
+            if (extraBitmap != null) {
+                encodeBitmapToBase64DataUrl(extraBitmap)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun callOpenRouterVisionAutoReply(
+        historyKey: String,
+        senderName: String,
+        firstName: String,
+        incomingMessage: String,
+        photoDataUrl: String,
+        openRouterKey: String,
+        geminiKey: String
+    ): String {
+        val fallback = "Got your image $firstName! Could you resend a clearer photo or tell me what part you want me to solve?"
+        if (!AndroidBridge.checkNetworkAvailable(applicationContext)) {
+            return fallback
+        }
+
+        val normalizedDataUrl = if (photoDataUrl.startsWith("data:", ignoreCase = true)) {
+            photoDataUrl
+        } else {
+            "data:image/jpeg;base64,$photoDataUrl"
+        }
+        val rawBase64 = normalizedDataUrl.substringAfter("base64,", normalizedDataUrl)
+        val memoryVaultContext = loadMemoryVaultContext()
+        val recentContext = getConversationHistorySnapshot(historyKey)
+        val userRequestText = incomingMessage
+            .replace(Regex("📷|🖼"), "")
+            .trim()
+            .ifBlank { "Analyze this image clearly and solve or explain what is shown." }
+
+        val prompt = buildString {
+            append(
+                """
+                You are Sachu AI replying to a 1-on-1 personal WhatsApp image from $senderName.
+                Inspect the attached photo carefully and respond in a clean, accurate, structured ChatGPT-style format suitable for WhatsApp:
+                - Start with *What I See* (brief 1-2 lines).
+                - If it is a question, MCQ, exam paper, equation, ECG/lab report, or medical/study diagram, solve or explain it accurately under *Solution / Explanation* with clear steps.
+                - End with *Key Takeaway* (1-2 concise bullet points).
+                - Drop Tanglish slang and keep formatting crisp (no markdown code fences).
+                """.trimIndent()
+            )
+            append("\n\n")
+            if (memoryVaultContext.isNotEmpty()) {
+                append(memoryVaultContext)
+                append("\n\n")
+            }
+            if (recentContext.isNotEmpty()) {
+                append("Recent chat (oldest to newest):\n")
+                append(recentContext)
+                append("\n\n")
+            }
+            append("Message from $firstName: \"")
+            append(userRequestText.take(600))
+            append("\"")
+        }
+
+        // 1. Primary: OpenRouter Vision models (NEVER amazon/ergo-1.0)
+        if (openRouterKey.isNotEmpty()) {
+            for (modelId in OPENROUTER_VISION_MODELS) {
+                try {
+                    val url = URL(OPENROUTER_AUTO_REPLY_URL)
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = AUTO_REPLY_CONNECT_TIMEOUT_MS
+                        readTimeout = VISION_READ_TIMEOUT_MS
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        setRequestProperty("Authorization", "Bearer $openRouterKey")
+                        setRequestProperty("HTTP-Referer", "https://sachu-ai.local")
+                        setRequestProperty("X-Title", "Sachu AI")
+                    }
+                    val contentArr = JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("type", "text")
+                            put("text", prompt)
+                        })
+                        put(JSONObject().apply {
+                            put("type", "image_url")
+                            put("image_url", JSONObject().apply {
+                                put("url", normalizedDataUrl)
+                            })
+                        })
+                    }
+                    val body = JSONObject().apply {
+                        put("model", modelId)
+                        put("max_tokens", 1500)
+                        put("temperature", 0.4)
+                        put("messages", JSONArray().apply {
+                            put(JSONObject().apply {
+                                put("role", "user")
+                                put("content", contentArr)
                             })
                         })
                     }
@@ -1578,34 +2635,39 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                         conn.disconnect()
                     }
                 } catch (_: Exception) {
-                    // try next model
+                    // try next vision model
                 }
             }
         }
 
-        // 2. Fallback: Direct Gemini API (gemini-3.5-flash-lite -> gemini-2.5-flash)
+        // 2. Fallback: Direct Gemini Multimodal API
         if (geminiKey.isNotEmpty()) {
-            for (modelId in GEMINI_AUTO_REPLY_MODELS) {
+            for (modelId in GEMINI_VISION_MODELS) {
                 try {
                     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent?key=$geminiKey")
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         connectTimeout = AUTO_REPLY_CONNECT_TIMEOUT_MS
-                        readTimeout = AUTO_REPLY_READ_TIMEOUT_MS
+                        readTimeout = VISION_READ_TIMEOUT_MS
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json")
                     }
-                    val body = JSONObject().apply {
-                        put("contents", JSONArray().apply {
-                            put(JSONObject().apply {
-                                put("parts", JSONArray().apply {
-                                    put(JSONObject().apply { put("text", prompt) })
-                                })
+                    val parts = JSONArray().apply {
+                        put(JSONObject().apply { put("text", prompt) })
+                        put(JSONObject().apply {
+                            put("inline_data", JSONObject().apply {
+                                put("mime_type", "image/jpeg")
+                                put("data", rawBase64)
                             })
                         })
+                    }
+                    val body = JSONObject().apply {
+                        put("contents", JSONArray().apply {
+                            put(JSONObject().apply { put("parts", parts) })
+                        })
                         put("generationConfig", JSONObject().apply {
-                            put("maxOutputTokens", 300)
-                            put("temperature", 0.85)
+                            put("maxOutputTokens", 1500)
+                            put("temperature", 0.4)
                         })
                     }
                     conn.outputStream.use { os ->
@@ -1684,18 +2746,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
 
         val plainText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
-        val messageText = (if (bigText.isNotEmpty()) bigText else plainText)
-        if (messageText.isEmpty() ||
-            NOISE_TEXT_REGEX.containsMatchIn(messageText) ||
-            STATUS_LINE_NOISE_REGEX.containsMatchIn(messageText)
-        ) {
-            return
-        }
-
-        val extracted = extractReplyAction(notif) ?: return
-        val replyAction = extracted.first
-        val remoteInput = extracted.second
-        val actionIntent = replyAction.actionIntent ?: return
+        val rawMessageText = (if (bigText.isNotEmpty()) bigText else plainText)
 
         val cleanedSender = cleanSenderTitle(rawTitle.ifBlank { rawConvTitle })
         if (cleanedSender.isEmpty()) return
@@ -1708,6 +2759,29 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
         ) ?: return
 
         val historyKey = "$pkg:$matchedNumber"
+        val now = System.currentTimeMillis()
+
+        // Android 15-safe photo extraction + 3-minute per-sender cache
+        val extractedPhotoDataUrl = extractNotificationPhotoDataUrl(sbn, messagingStyle)
+        if (extractedPhotoDataUrl != null) {
+            lastReceivedPhotoBySender[historyKey] = Pair(now, extractedPhotoDataUrl)
+        }
+
+        val messageText = rawMessageText.ifBlank {
+            if (extractedPhotoDataUrl != null) "Photo" else ""
+        }
+        if (messageText.isEmpty() ||
+            NOISE_TEXT_REGEX.containsMatchIn(messageText) ||
+            STATUS_LINE_NOISE_REGEX.containsMatchIn(messageText)
+        ) {
+            return
+        }
+
+        val extracted = extractReplyAction(notif) ?: return
+        val replyAction = extracted.first
+        val remoteInput = extracted.second
+        val actionIntent = replyAction.actionIntent ?: return
+
         val senderLowerKey = cleanedSender.lowercase(Locale.ROOT)
 
         // Anti-loop check: ignore notifications matching our last sent reply to this sender
@@ -1719,7 +2793,15 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             return
         }
 
-        val now = System.currentTimeMillis()
+        // Attach photo ONLY if it arrived in this notification OR cached photo (< 3 mins) + follow-up reference
+        val cachedPhotoEntry = lastReceivedPhotoBySender[historyKey]
+        val isFreshCachedPhoto = cachedPhotoEntry != null && (now - cachedPhotoEntry.first <= PHOTO_CACHE_TTL_MS)
+        val attachedPhotoDataUrl = when {
+            extractedPhotoDataUrl != null -> extractedPhotoDataUrl
+            isFreshCachedPhoto && PHOTO_FOLLOWUP_REGEX.containsMatchIn(messageText) -> cachedPhotoEntry!!.second
+            else -> null
+        }
+
         val lastSentAt = whatsAppAutoReplyCooldowns[historyKey] ?: 0L
         if (now - lastSentAt < WHATSAPP_AUTO_REPLY_COOLDOWN_MS) return
         whatsAppAutoReplyCooldowns[historyKey] = now
@@ -1736,7 +2818,7 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             if (!isMasterPowerOn()) return@execute
 
             // Exact regex fresh greeting shortcut (e.g., "Deiii" / "Deiiiiii" -> "Sollunga thalaivaaaaa 🔥🙌")
-            if (isFreshChat && FRESH_GREETING_REGEX.matches(messageText.trim())) {
+            if (attachedPhotoDataUrl == null && isFreshChat && FRESH_GREETING_REGEX.matches(messageText.trim())) {
                 val greetingReply = "Sollunga thalaivaaaaa 🔥🙌"
                 appendConversationHistory(historyKey, "$firstName: ${messageText.take(280)}")
                 appendConversationHistory(historyKey, "Me: $greetingReply")
@@ -1756,26 +2838,50 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
             }
 
             val isVoiceNote = isVoiceNoteNotification(messageText)
-            val rawReply = if (isVoiceNote) {
-                "Hey $firstName, I'm on text-only reply right now so I couldn't hear the voice note—can you type it out?"
-            } else {
-                appendConversationHistory(historyKey, "$firstName: ${messageText.take(280)}")
-                generateWhatsAppAutoReplyText(
-                    historyKey = historyKey,
-                    senderName = cleanedSender,
-                    firstName = firstName,
-                    incomingMessage = messageText,
-                    prevReply = prevReply,
-                    honorificLabel = honorificLabel,
-                    openRouterKey = freshOpenRouterKey,
-                    geminiKey = freshGeminiKey
-                )
+            val result = when {
+                attachedPhotoDataUrl != null -> {
+                    appendConversationHistory(historyKey, "$firstName: [Photo] ${messageText.take(200)}")
+                    val visionReply = callOpenRouterVisionAutoReply(
+                        historyKey = historyKey,
+                        senderName = cleanedSender,
+                        firstName = firstName,
+                        incomingMessage = messageText,
+                        photoDataUrl = attachedPhotoDataUrl,
+                        openRouterKey = freshOpenRouterKey,
+                        geminiKey = freshGeminiKey
+                    )
+                    AutoReplyResult(
+                        replyText = visionReply,
+                        isStudyMode = false,
+                        imageQuery = ""
+                    )
+                }
+                isVoiceNote -> {
+                    AutoReplyResult(
+                        replyText = "Hey $firstName, I'm on text-only reply right now so I couldn't hear the voice note—can you type it out?",
+                        isStudyMode = false,
+                        imageQuery = ""
+                    )
+                }
+                else -> {
+                    appendConversationHistory(historyKey, "$firstName: ${messageText.take(280)}")
+                    generateWhatsAppAutoReplyResult(
+                        historyKey = historyKey,
+                        senderName = cleanedSender,
+                        firstName = firstName,
+                        incomingMessage = messageText,
+                        prevReply = prevReply,
+                        honorificLabel = honorificLabel,
+                        openRouterKey = freshOpenRouterKey,
+                        geminiKey = freshGeminiKey
+                    )
+                }
             }
 
-            val finalReply = sanitizeAutoReplyText(rawReply)
+            val finalReply = sanitizeAutoReplyText(result.replyText)
                 ?: buildNaturalHumanFallback(firstName, honorificLabel)
 
-            if (isVoiceNote) {
+            if (isVoiceNote && attachedPhotoDataUrl == null) {
                 appendConversationHistory(historyKey, "$firstName: [Voice message]")
             }
             appendConversationHistory(historyKey, "Me: $finalReply")
@@ -1791,6 +2897,20 @@ class SachuNotificationListenerService : NotificationListenerService(), TextToSp
                 actionIntent.send(this@SachuNotificationListenerService, 0, fillInIntent)
             } catch (_: Exception) {
                 // ignore expired/cancelled PendingIntent
+            }
+
+            // Adaptive Study Mode: fetch web diagram (DDG -> Wikimedia) + build A4 PDF + send sequentially to WhatsApp
+            if (result.isStudyMode && !isVoiceNote && attachedPhotoDataUrl == null) {
+                val query = result.imageQuery.ifBlank { deriveFallbackImageQuery(messageText) }
+                val diagramFile = if (query.isNotBlank()) fetchWebDiagramImage(query) else null
+                val pdfTopic = query.ifBlank { messageText.take(40) }
+                val pdfFile = buildStudyPdfDocument(pdfTopic, finalReply, diagramFile)
+                if (diagramFile != null || pdfFile != null) {
+                    try {
+                        Thread.sleep(1_200L)
+                    } catch (_: InterruptedException) {}
+                    dispatchStudyMediaSequentially(matchedNumber, diagramFile, pdfFile)
+                }
             }
         }
     }

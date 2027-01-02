@@ -75,6 +75,23 @@ class SachuAccessibilityService : AccessibilityService() {
         var pendingWhatsAppAutoSendExpiryMs: Long = 0L
 
         @Volatile
+        var lastWhatsAppSendClickedAt: Long = 0L
+
+        var pendingAutoSendWhatsApp: Boolean
+            get() = pendingWhatsAppAutoSend
+            set(value) {
+                if (value) {
+                    pendingAutoSendText = null
+                    pendingAutoSendPackage = "com.whatsapp"
+                    pendingWhatsAppAutoSend = true
+                    pendingWhatsAppAutoSendExpiryMs = System.currentTimeMillis() + 12_000L
+                    instance?.scheduleWhatsAppAutoSendPoll()
+                } else {
+                    clearWhatsAppAutoSend()
+                }
+            }
+
+        @Volatile
         var pendingWhatsAppAutoSendText: String = ""
 
         @Volatile
@@ -613,6 +630,7 @@ class SachuAccessibilityService : AccessibilityService() {
             val clicked = clickNodeOrAncestor(sendBtn) ||
                 sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             if (clicked) {
+                lastWhatsAppSendClickedAt = System.currentTimeMillis()
                 clearWhatsAppAutoSend()
                 return true
             }
